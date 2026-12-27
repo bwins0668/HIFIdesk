@@ -1,0 +1,4328 @@
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use futures_util::future::join_all;
+use futures_util::stream::{self, StreamExt};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_TYPE};
+use reqwest::{Body, Client, StatusCode};
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+use crate::dap::{
+    compute_album_avg_bitrate, dap_track_meta_cache_key,
+    estimate_unprobed_track_bitrate_and_duration, format_badge_from_tracks,
+    infer_filename_metadata, infer_folder_metadata, is_appledouble_or_hidden_junk,
+    is_portable_dap_match, parse_spec_hint_for_track, sort_dap_tracks, stable_dap_id, tags,
+    SyncFileItem,
+};
+use crate::db::Database;
+use crate::error::{AppError, AppResult};
+use crate::models::{
+    CachedDapTrackMeta, DapAlbum, DapDeviceInfo, DapStorageInfo, DapStorageKind, DapTrack,
+    DapTransport, LanDiscoveredDap,
+};
+
+pub const LAN_DISCOVERY_PORT: u16 = 28921;
+pub const LAN_DEFAULT_HTTP_PORT: u16 = 28920;
+pub const LAN_DISCOVERY_MAGIC: &[u8] = b"HIRESDESK_DISCOVER_V1";
+pub const LAN_BEACON_MAGIC: &str = "HIRESDESK_DAP_V1";
+pub const LAN_ENDPOINTS_SECRET_KEY: &str = "lan_dap_endpoints_v1";
+pub const LAN_STORAGE_ID: &str = "lan_primary";
+pub const LAN_DEVICE_PREFIX: &str = "lan::";
+pub const LAN_ALBUM_OBJECT_PREFIX: &str = "lan_album::";
+pub const LAN_TRACK_OBJECT_PREFIX: &str = "lan_track::";
+pub const LAN_UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
+pub const LAN_UPLOAD_CONCURRENCY: usize = 2;
+
+const LAN_CONNECT_TIMEOUT_MS: u64 = 1800;
+const LAN_PROBE_TIMEOUT_MS: u64 = 800;
+const LAN_STATUS_TIMEOUT_MS: u64 = 2500;
+const LAN_LIBRARY_TIMEOUT_SECS: u64 = 10;
+const LAN_ALBUM_TIMEOUT_SECS: u64 = 10;
+const LAN_COVER_TIMEOUT_SECS: u64 = 10;
+const LAN_DIFF_TIMEOUT_SECS: u64 = 15;
+const LAN_SYNC_META_TIMEOUT_SECS: u64 = 12;
+
+/// Persisted paired wireless DAP endpoint stored in the encrypted local KV secret store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedLanEndpoint {
+    pub device_id: String,
+    pub device_name: String,
+    pub last_ip: String,
+    pub port: u16,
+    pub pin: String,
+    pub paired_at: i64,
+}
+
+/// Parsed response from `GET /api/status`.
+#[derive(Debug, Clone)]
+pub struct LanStatusInfo {
+    pub device: DapDeviceInfo,
+    pub target_dir: Option<String>,
+    pub protocol_version: u32,
+}
+
+/// Detailed probe result over saved paired endpoints distinguishing reachable, PIN-expired, and offline.
+#[derive(Debug, Default)]
+pub struct SavedLanProbeReport {
+    pub online_devices: Vec<DapDeviceInfo>,
+    pub pin_required_ids: HashSet<String>,
+    pub target_dirs: HashMap<String, String>,
+}
+
+/// Bridge async LAN HTTP calls from synchronous `DapService` methods without deadlocking Tokio.
+pub(crate) fn block_on_lan<F: Future>(fut: F) -> F::Output {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        tokio::task::block_in_place(|| handle.block_on(fut))
+    } else {
+        tauri::async_runtime::block_on(fut)
+    }
+}
+
+/// Build an async `reqwest::Client` strictly bypassing Windows system proxies (`.no_proxy()`)
+/// so local proxy tools never hijack private LAN IP traffic.
+pub(crate) fn build_lan_http_client(request_timeout: Option<Duration>) -> AppResult<Client> {
+    let mut builder = Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_millis(LAN_CONNECT_TIMEOUT_MS));
+    if let Some(timeout) = request_timeout {
+        builder = builder.timeout(timeout);
+    }
+    builder
+        .build()
+        .map_err(|e| AppError::Network(format!("初始化局域网客户端失败: {e}")))
+}
+
+/// Normalize a raw device ID or IP into canonical `lan::<id>` format.
+pub fn canonical_lan_device_id(raw_id_or_ip: &str) -> String {
+    let trimmed = raw_id_or_ip.trim();
+    if let Some(rest) = trimmed.strip_prefix(LAN_DEVICE_PREFIX) {
+        let clean = rest.trim();
+        if !clean.is_empty() {
+            return format!("{LAN_DEVICE_PREFIX}{clean}");
+        }
+    }
+    if trimmed.is_empty() {
+        format!("{LAN_DEVICE_PREFIX}unknown")
+    } else {
+        format!("{LAN_DEVICE_PREFIX}{trimmed}")
+    }
+}
+
+pub fn is_lan_device_id(device_id: &str) -> bool {
+    device_id.trim().starts_with(LAN_DEVICE_PREFIX)
+}
+
+/// Parse user-provided IP / host string (tolerant of `http://` prefix or `host:port`) and optional port.
+pub fn parse_lan_host_and_port(raw_ip: &str, port: Option<u16>) -> AppResult<(String, u16)> {
+    let mut s = raw_ip.trim();
+    if s.is_empty() {
+        return Err(AppError::InvalidInput("无线播放器 IP 地址不能为空".to_string()));
+    }
+    if let Some(rest) = s
+        .strip_prefix("http://")
+        .or_else(|| s.strip_prefix("HTTP://"))
+        .or_else(|| s.strip_prefix("https://"))
+        .or_else(|| s.strip_prefix("HTTPS://"))
+    {
+        s = rest;
+    }
+    if let Some((before_slash, _)) = s.split_once('/') {
+        s = before_slash;
+    }
+    s = s.trim();
+
+    let (host, embedded_port) = if s.starts_with('[') {
+        if let Some(end_bracket) = s.find(']') {
+            let h = &s[1..end_bracket];
+            let rest = &s[end_bracket + 1..];
+            let p = rest
+                .strip_prefix(':')
+                .and_then(|p_str| p_str.parse::<u16>().ok())
+                .filter(|&v| v > 0);
+            (h.trim().to_string(), p)
+        } else {
+            return Err(AppError::InvalidInput(format!("无效的主机地址: {raw_ip}")));
+        }
+    } else if s.matches(':').count() == 1 {
+        if let Some((h, p_str)) = s.split_once(':') {
+            let parsed = p_str.trim().parse::<u16>().ok().filter(|&v| v > 0);
+            (h.trim().to_string(), parsed)
+        } else {
+            (s.to_string(), None)
+        }
+    } else {
+        (s.to_string(), None)
+    };
+
+    if host.is_empty()
+        || host.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '?' | '#')
+        })
+    {
+        return Err(AppError::InvalidInput(format!("无效的局域网地址: {raw_ip}")));
+    }
+
+    let resolved_port = port
+        .filter(|&p| p > 0)
+        .or(embedded_port)
+        .unwrap_or(LAN_DEFAULT_HTTP_PORT);
+
+    Ok((host, resolved_port))
+}
+
+fn format_base_url(ip: &str, port: u16) -> String {
+    if ip.contains(':') && !ip.starts_with('[') {
+        format!("http://[{ip}]:{port}")
+    } else {
+        format!("http://{ip}:{port}")
+    }
+}
+
+pub(crate) fn join_lan_rel_path(target_rel_dir: &str, item_rel_path: &str) -> String {
+    let base = target_rel_dir.replace('\\', "/");
+    let base = base.trim().trim_matches('/');
+    let item = item_rel_path.replace('\\', "/");
+    let item = item.trim().trim_matches('/');
+    if base.is_empty() {
+        item.to_string()
+    } else if item.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}/{item}")
+    }
+}
+
+fn normalize_remote_rel_path(raw: &str) -> String {
+    raw.replace('\\', "/").trim().trim_matches('/').to_string()
+}
+
+/// Replace FAT/exFAT-forbidden characters (`:`, `?`, `*`, `"`, `<`, `>`, `|`) with `_`
+/// on each relative path segment, matching Android DAP `lan_sync::sanitize_exfat_segment` verbatim.
+pub fn sanitize_exfat_rel_path(raw: &str) -> String {
+    let unified = raw.replace('\\', "/");
+    let mut out_segments = Vec::new();
+    for seg in unified.split('/') {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut clean = String::with_capacity(trimmed.len());
+        for ch in trimmed.chars() {
+            match ch {
+                ':' | '?' | '*' | '"' | '<' | '>' | '|' => clean.push('_'),
+                _ => clean.push(ch),
+            }
+        }
+        if !clean.is_empty() {
+            out_segments.push(clean);
+        }
+    }
+    out_segments.join("/")
+}
+
+/// Resolve the effective relative root directory for LAN sync so we never double-prepend `Music/`
+/// when the remote Android DAP's `status.target_dir` already points to the DAP music root.
+pub fn resolve_lan_sync_root_dir(
+    configured_root: &str,
+    remote_target_dir: Option<&str>,
+) -> String {
+    let clean_cfg = normalize_remote_rel_path(configured_root);
+    let Some(remote_raw) = remote_target_dir.map(str::trim).filter(|s| !s.is_empty()) else {
+        return clean_cfg;
+    };
+    if clean_cfg.is_empty() {
+        return String::new();
+    }
+
+    let remote_norm = remote_raw.replace('\\', "/");
+    let remote_trimmed = remote_norm.trim_end_matches('/');
+    let remote_leaf = remote_trimmed.rsplit('/').next().unwrap_or("").trim();
+
+    let mut cfg_segs = clean_cfg.split('/').filter(|s| !s.is_empty());
+    let first_seg = cfg_segs.next().unwrap_or("");
+    let rest: Vec<&str> = cfg_segs.collect();
+
+    if !remote_leaf.is_empty() && first_seg.eq_ignore_ascii_case(remote_leaf) {
+        return rest.join("/");
+    }
+
+    let remote_is_rooted_dir = remote_trimmed.starts_with('/')
+        || (remote_trimmed.len() >= 2 && remote_trimmed.as_bytes()[1] == b':');
+    if remote_is_rooted_dir && first_seg.eq_ignore_ascii_case("music") {
+        return rest.join("/");
+    }
+
+    clean_cfg
+}
+
+/// Encode raw remote album ID + relative dir into `DapAlbum.folder_object_id`.
+pub fn encode_lan_album_object_id(raw_album_id: &str, rel_dir: &str) -> String {
+    let clean_id = raw_album_id.trim();
+    let clean_rel = normalize_remote_rel_path(rel_dir);
+    format!("{LAN_ALBUM_OBJECT_PREFIX}{clean_id}::{clean_rel}")
+}
+
+/// Decode `lan_album::<raw_album_id>::<rel_dir>` into `(raw_album_id, rel_dir)`.
+pub fn decode_lan_album_object_id(object_id: &str) -> Option<(String, String)> {
+    let rest = object_id.trim().strip_prefix(LAN_ALBUM_OBJECT_PREFIX)?;
+    let (raw_id, rel_dir) = rest.split_once("::")?;
+    let clean_id = raw_id.trim();
+    if clean_id.is_empty() {
+        return None;
+    }
+    Some((clean_id.to_string(), rel_dir.trim().to_string()))
+}
+
+/// Encode raw remote track ID + relative path into `DapTrack.object_id`.
+pub fn encode_lan_track_object_id(raw_track_id: &str, rel_path: &str) -> String {
+    let clean_id = raw_track_id.trim();
+    let clean_rel = normalize_remote_rel_path(rel_path);
+    format!("{LAN_TRACK_OBJECT_PREFIX}{clean_id}::{clean_rel}")
+}
+
+/// Decode `lan_track::<raw_track_id>::<rel_path>` into `(raw_track_id, rel_path)`.
+pub fn decode_lan_track_object_id(object_id: &str) -> Option<(String, String)> {
+    let rest = object_id.trim().strip_prefix(LAN_TRACK_OBJECT_PREFIX)?;
+    let (raw_id, rel_path) = rest.split_once("::")?;
+    let clean_id = raw_id.trim();
+    if clean_id.is_empty() {
+        return None;
+    }
+    Some((clean_id.to_string(), rel_path.trim().to_string()))
+}
+
+/// Build direct HTTP 206 Range streaming URL for a track on a paired LAN Wi-Fi DAP.
+pub fn build_lan_stream_url(endpoint: &SavedLanEndpoint, pin: &str, raw_track_id: &str) -> String {
+    let base = format_base_url(&endpoint.last_ip, endpoint.port);
+    let effective_pin = if !pin.trim().is_empty() {
+        pin.trim()
+    } else {
+        endpoint.pin.trim()
+    };
+    let encoded_track_id = urlencoding::encode(raw_track_id.trim());
+    let encoded_pin = urlencoding::encode(effective_pin);
+    format!("{base}/api/stream?trackId={encoded_track_id}&pin={encoded_pin}")
+}
+
+fn build_pin_headers(pin: &str) -> AppResult<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    let trimmed = pin.trim();
+    let val = HeaderValue::from_str(trimmed)
+        .map_err(|_| AppError::LanPinRequired("配对码包含无效字符".to_string()))?;
+    headers.insert(HeaderName::from_static("x-hires-pin"), val);
+    Ok(headers)
+}
+
+fn check_lan_auth_status(status: StatusCode) -> AppResult<()> {
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        return Err(AppError::LanPinRequired(
+            "配对码无效或已刷新，请重新输入 4 位配对码".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Encrypted Pairing Store (`kv_secrets` key `"lan_dap_endpoints_v1"`)
+// ============================================================================
+
+pub fn load_saved_lan_endpoints(db: &Database) -> Vec<SavedLanEndpoint> {
+    let raw = match db.get_secret(LAN_ENDPOINTS_SECRET_KEY) {
+        Ok(Some(json)) if !json.trim().is_empty() => json,
+        Ok(_) => return Vec::new(),
+        Err(err) => {
+            warn!("读取已配对无线播放器列表失败: {err}");
+            return Vec::new();
+        }
+    };
+
+    let parsed: Vec<SavedLanEndpoint> = match serde_json::from_str(&raw) {
+        Ok(list) => list,
+        Err(err) => {
+            warn!("解析已配对无线播放器列表失败，已忽略损坏记录: {err}");
+            return Vec::new();
+        }
+    };
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(parsed.len());
+    for mut ep in parsed {
+        ep.device_id = canonical_lan_device_id(&ep.device_id);
+        ep.last_ip = ep.last_ip.trim().to_string();
+        ep.pin = ep.pin.trim().to_string();
+        if ep.last_ip.is_empty() || ep.port == 0 {
+            continue;
+        }
+        if seen.insert(ep.device_id.clone()) {
+            out.push(ep);
+        }
+    }
+    out
+}
+
+pub fn save_lan_endpoints(db: &Database, endpoints: &[SavedLanEndpoint]) -> AppResult<()> {
+    let json = serde_json::to_string(endpoints)?;
+    db.set_secret(LAN_ENDPOINTS_SECRET_KEY, &json)
+}
+
+pub fn upsert_saved_lan_endpoint(
+    db: &Database,
+    mut endpoint: SavedLanEndpoint,
+) -> AppResult<Vec<SavedLanEndpoint>> {
+    endpoint.device_id = canonical_lan_device_id(&endpoint.device_id);
+    endpoint.last_ip = endpoint.last_ip.trim().to_string();
+    endpoint.pin = endpoint.pin.trim().to_string();
+    if endpoint.paired_at <= 0 {
+        endpoint.paired_at = Utc::now().timestamp();
+    }
+
+    let mut list = load_saved_lan_endpoints(db);
+    list.retain(|existing| {
+        existing.device_id != endpoint.device_id
+            && !(existing.last_ip.eq_ignore_ascii_case(&endpoint.last_ip)
+                && existing.port == endpoint.port)
+    });
+    list.push(endpoint);
+    save_lan_endpoints(db, &list)?;
+    Ok(list)
+}
+
+pub fn remove_saved_lan_endpoint(
+    db: &Database,
+    device_id: &str,
+) -> AppResult<Vec<SavedLanEndpoint>> {
+    let target = canonical_lan_device_id(device_id);
+    let raw_trimmed = device_id.trim();
+    let mut list = load_saved_lan_endpoints(db);
+    list.retain(|ep| ep.device_id != target && ep.device_id != raw_trimmed);
+    save_lan_endpoints(db, &list)?;
+    Ok(list)
+}
+
+pub fn find_saved_lan_endpoint(db: &Database, device_id: &str) -> Option<SavedLanEndpoint> {
+    let target = canonical_lan_device_id(device_id);
+    let raw_trimmed = device_id.trim();
+    load_saved_lan_endpoints(db)
+        .into_iter()
+        .find(|ep| ep.device_id == target || ep.device_id == raw_trimmed)
+}
+
+// ============================================================================
+// UDP Broadcast Discovery (`:28921`) + Saved Endpoint HTTP Probe
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+struct LanBeaconPayload {
+    #[serde(default)]
+    magic: String,
+    #[serde(default, alias = "deviceName", alias = "device_name", alias = "name")]
+    device_name: String,
+    #[serde(default, alias = "deviceId", alias = "device_id", alias = "id")]
+    device_id: String,
+    #[serde(default, alias = "httpPort", alias = "http_port", alias = "port")]
+    http_port: Option<u16>,
+    #[serde(
+        default,
+        alias = "protocolVersion",
+        alias = "protocol_version",
+        alias = "version"
+    )]
+    protocol_version: Option<u32>,
+    #[serde(default, alias = "requiresPin", alias = "requires_pin")]
+    requires_pin: Option<bool>,
+}
+
+fn primary_local_ipv4_broadcast_24() -> Option<Ipv4Addr> {
+    let probe = UdpSocket::bind("0.0.0.0:0").ok()?;
+    probe.connect("10.255.255.255:80").ok()?;
+    match probe.local_addr().ok()? {
+        SocketAddr::V4(v4) => {
+            let octets = v4.ip().octets();
+            if octets[0] == 127 || octets == [0, 0, 0, 0] {
+                None
+            } else {
+                Some(Ipv4Addr::new(octets[0], octets[1], octets[2], 255))
+            }
+        }
+        SocketAddr::V6(_) => None,
+    }
+}
+
+fn find_matching_saved<'a>(
+    saved: &'a [SavedLanEndpoint],
+    device_id: &str,
+    ip: &str,
+    port: u16,
+) -> Option<&'a SavedLanEndpoint> {
+    saved.iter().find(|ep| {
+        ep.device_id == device_id
+            || (ep.last_ip.eq_ignore_ascii_case(ip) && ep.port == port)
+    })
+}
+
+/// Discover LAN Wi-Fi DAPs via UDP `:28921` broadcast plus direct HTTP probing of saved paired endpoints.
+pub fn discover_lan_daps(
+    saved: &[SavedLanEndpoint],
+    timeout: Duration,
+) -> Vec<LanDiscoveredDap> {
+    discover_lan_daps_on_port(saved, LAN_DISCOVERY_PORT, timeout)
+}
+
+/// Parameterized UDP discovery helper supporting ephemeral local ports in unit tests.
+pub fn discover_lan_daps_on_port(
+    saved: &[SavedLanEndpoint],
+    target_port: u16,
+    timeout: Duration,
+) -> Vec<LanDiscoveredDap> {
+    let effective_timeout = if timeout.is_zero() {
+        Duration::from_millis(600)
+    } else {
+        timeout
+    };
+    let mut discovered_by_id: HashMap<String, LanDiscoveredDap> = HashMap::new();
+
+    if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
+        let _ = socket.set_broadcast(true);
+
+        let mut targets: Vec<SocketAddr> = Vec::with_capacity(3);
+        targets.push(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::BROADCAST,
+            target_port,
+        )));
+        if let Some(subnet_bcast) = primary_local_ipv4_broadcast_24() {
+            let addr = SocketAddr::V4(SocketAddrV4::new(subnet_bcast, target_port));
+            if !targets.contains(&addr) {
+                targets.push(addr);
+            }
+        }
+        // When invoked on a non-default ephemeral port (unit tests), also probe loopback directly.
+        if target_port != LAN_DISCOVERY_PORT {
+            let loopback = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, target_port));
+            if !targets.contains(&loopback) {
+                targets.push(loopback);
+            }
+        }
+
+        let send_probe_burst = |sock: &UdpSocket, addrs: &[SocketAddr]| {
+            for addr in addrs {
+                let _ = sock.send_to(LAN_DISCOVERY_MAGIC, addr);
+            }
+        };
+
+        let started = Instant::now();
+        let second_burst_at = Duration::from_millis(250);
+        send_probe_burst(&socket, &targets);
+        let mut second_sent = false;
+        let mut buf = [0u8; 2048];
+
+        while started.elapsed() < effective_timeout {
+            if !second_sent && started.elapsed() >= second_burst_at {
+                send_probe_burst(&socket, &targets);
+                second_sent = true;
+            }
+
+            let remaining = effective_timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            let wait_slice = if !second_sent {
+                second_burst_at
+                    .saturating_sub(started.elapsed())
+                    .min(remaining)
+                    .max(Duration::from_millis(15))
+            } else {
+                remaining.min(Duration::from_millis(100))
+            };
+            let _ = socket.set_read_timeout(Some(wait_slice));
+
+            match socket.recv_from(&mut buf) {
+                Ok((len, peer)) => {
+                    let slice = &buf[..len];
+                    let Ok(payload) = serde_json::from_slice::<LanBeaconPayload>(slice) else {
+                        continue;
+                    };
+                    if payload.magic.trim() != LAN_BEACON_MAGIC {
+                        continue;
+                    }
+                    let ip = peer.ip().to_string();
+                    let http_port = payload
+                        .http_port
+                        .filter(|&p| p > 0)
+                        .unwrap_or(LAN_DEFAULT_HTTP_PORT);
+                    let protocol_version = payload.protocol_version.unwrap_or(3);
+                    let raw_id = if !payload.device_id.trim().is_empty() {
+                        payload.device_id.trim()
+                    } else {
+                        ip.as_str()
+                    };
+                    let device_id = canonical_lan_device_id(raw_id);
+                    let device_name = if !payload.device_name.trim().is_empty() {
+                        payload.device_name.trim().to_string()
+                    } else {
+                        format!("无线播放器 ({ip})")
+                    };
+                    let matched_saved = find_matching_saved(saved, &device_id, &ip, http_port);
+                    let paired = matched_saved.is_some();
+                    let requires_pin = payload.requires_pin.unwrap_or(true);
+
+                    discovered_by_id.insert(
+                        device_id.clone(),
+                        LanDiscoveredDap {
+                            device_id,
+                            device_name,
+                            ip,
+                            http_port,
+                            protocol_version,
+                            paired,
+                            requires_pin,
+                        },
+                    );
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::WouldBlock
+                            | ErrorKind::TimedOut
+                            | ErrorKind::Interrupted
+                            | ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => {
+                    debug!("UDP 局域网发现读取中止: {err}");
+                    break;
+                }
+            }
+        }
+    }
+
+    // Probe saved paired endpoints directly via HTTP GET /api/status (800ms timeout)
+    // so AP-isolated Wi-Fi routers that block UDP broadcast still discover paired players.
+    if !saved.is_empty() {
+        let probe_results = block_on_lan(probe_saved_endpoints_for_discovery_async(
+            saved,
+            Duration::from_millis(LAN_PROBE_TIMEOUT_MS),
+        ));
+        for found in probe_results {
+            discovered_by_id
+                .entry(found.device_id.clone())
+                .and_modify(|existing| {
+                    existing.paired = true;
+                    if existing.device_name.trim().is_empty() {
+                        existing.device_name = found.device_name.clone();
+                    }
+                    if !found.requires_pin {
+                        existing.requires_pin = false;
+                    }
+                })
+                .or_insert(found);
+        }
+    }
+
+    let mut result: Vec<LanDiscoveredDap> = discovered_by_id.into_values().collect();
+    result.sort_by(|a, b| {
+        b.paired
+            .cmp(&a.paired)
+            .then_with(|| {
+                a.device_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.device_name.to_ascii_lowercase())
+            })
+            .then_with(|| a.ip.cmp(&b.ip))
+    });
+    result
+}
+
+async fn probe_saved_endpoints_for_discovery_async(
+    saved: &[SavedLanEndpoint],
+    timeout: Duration,
+) -> Vec<LanDiscoveredDap> {
+    let Ok(client) = build_lan_http_client(Some(timeout)) else {
+        return Vec::new();
+    };
+
+    let futs = saved.iter().map(|ep| {
+        let client = client.clone();
+        let ep = ep.clone();
+        async move {
+            match fetch_lan_status_with_client(
+                &client,
+                &ep.last_ip,
+                ep.port,
+                &ep.pin,
+                Some(&ep.device_name),
+                Some(&ep.device_id),
+                None,
+            )
+            .await
+            {
+                Ok(info) => Some(LanDiscoveredDap {
+                    device_id: info.device.device_id,
+                    device_name: info.device.name,
+                    ip: ep.last_ip,
+                    http_port: ep.port,
+                    protocol_version: info.protocol_version,
+                    paired: true,
+                    requires_pin: false,
+                }),
+                Err(AppError::LanPinRequired(_)) => Some(LanDiscoveredDap {
+                    device_id: ep.device_id,
+                    device_name: if ep.device_name.trim().is_empty() {
+                        format!("无线播放器 ({})", ep.last_ip)
+                    } else {
+                        ep.device_name
+                    },
+                    ip: ep.last_ip,
+                    http_port: ep.port,
+                    protocol_version: 3,
+                    paired: true,
+                    requires_pin: true,
+                }),
+                Err(_) => None,
+            }
+        }
+    });
+
+    join_all(futs).await.into_iter().flatten().collect()
+}
+
+/// Concurrently probe saved paired endpoints and return online `DapDeviceInfo`s plus any device IDs
+/// that responded with HTTP 401/403 (`LanPinRequired`).
+pub fn probe_saved_lan_endpoints(
+    saved: &[SavedLanEndpoint],
+    preferred_id: Option<&str>,
+    timeout: Duration,
+) -> SavedLanProbeReport {
+    if saved.is_empty() {
+        return SavedLanProbeReport::default();
+    }
+    let pref_owned = preferred_id.map(str::to_string);
+    block_on_lan(async move {
+        let Ok(client) = build_lan_http_client(Some(timeout)) else {
+            return SavedLanProbeReport::default();
+        };
+        let futs = saved.iter().map(|ep| {
+            let client = client.clone();
+            let ep = ep.clone();
+            let pref = pref_owned.clone();
+            async move {
+                let res = fetch_lan_status_with_client(
+                    &client,
+                    &ep.last_ip,
+                    ep.port,
+                    &ep.pin,
+                    Some(&ep.device_name),
+                    Some(&ep.device_id),
+                    pref.as_deref(),
+                )
+                .await;
+                (ep.device_id, res)
+            }
+        });
+
+        let mut report = SavedLanProbeReport::default();
+        for (saved_id, res) in join_all(futs).await {
+            match res {
+                Ok(info) => {
+                    if let Some(dir) = info.target_dir {
+                        report
+                            .target_dirs
+                            .insert(info.device.device_id.clone(), dir);
+                    }
+                    report.online_devices.push(info.device);
+                }
+                Err(AppError::LanPinRequired(_)) => {
+                    report.pin_required_ids.insert(saved_id);
+                }
+                Err(_) => {}
+            }
+        }
+        report
+    })
+}
+
+// ============================================================================
+// `:28920` HTTP Protocol — `GET /api/status`
+// ============================================================================
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct LanStatusPayload {
+    #[serde(default, alias = "deviceId", alias = "id")]
+    pub device_id: String,
+    #[serde(default, alias = "deviceName", alias = "name")]
+    pub device_name: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default, alias = "brand")]
+    pub manufacturer: String,
+    #[serde(
+        default,
+        alias = "freeBytes",
+        alias = "availableBytes",
+        alias = "available_bytes"
+    )]
+    pub free_bytes: u64,
+    #[serde(default, alias = "totalBytes")]
+    pub total_bytes: u64,
+    #[serde(default, alias = "usedBytes")]
+    pub used_bytes: Option<u64>,
+    #[serde(
+        default,
+        alias = "targetDir",
+        alias = "musicDir",
+        alias = "music_dir",
+        alias = "targetRootDir",
+        alias = "target_root_dir"
+    )]
+    pub target_dir: Option<String>,
+    #[serde(default, alias = "targetMusicDir")]
+    pub target_music_dir: Option<String>,
+    #[serde(default, alias = "storageName")]
+    pub storage_name: Option<String>,
+    #[serde(default, alias = "protocolVersion", alias = "version")]
+    pub protocol_version: Option<u32>,
+}
+
+pub fn fetch_lan_status(
+    ip: &str,
+    port: u16,
+    pin: &str,
+    fallback_name: Option<&str>,
+    fallback_device_id: Option<&str>,
+    preferred_id: Option<&str>,
+) -> AppResult<LanStatusInfo> {
+    let ip_owned = ip.to_string();
+    let pin_owned = pin.to_string();
+    let fb_name = fallback_name.map(str::to_string);
+    let fb_id = fallback_device_id.map(str::to_string);
+    let pref = preferred_id.map(str::to_string);
+    block_on_lan(async move {
+        let client = build_lan_http_client(Some(Duration::from_millis(LAN_STATUS_TIMEOUT_MS)))?;
+        fetch_lan_status_with_client(
+            &client,
+            &ip_owned,
+            port,
+            &pin_owned,
+            fb_name.as_deref(),
+            fb_id.as_deref(),
+            pref.as_deref(),
+        )
+        .await
+    })
+}
+
+async fn fetch_lan_status_with_client(
+    client: &Client,
+    ip: &str,
+    port: u16,
+    pin: &str,
+    fallback_name: Option<&str>,
+    fallback_device_id: Option<&str>,
+    preferred_id: Option<&str>,
+) -> AppResult<LanStatusInfo> {
+    let url = format!("{}/api/status", format_base_url(ip, port));
+    let headers = build_pin_headers(pin)?;
+
+    let resp = client
+        .get(&url)
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|e| AppError::Network(format!("无法连接无线播放器 {ip}:{port}: {e}")))?;
+
+    let status = resp.status();
+    check_lan_auth_status(status)?;
+    if !status.is_success() {
+        return Err(AppError::Network(format!(
+            "无线播放器状态接口返回异常 ({status})"
+        )));
+    }
+
+    let payload: LanStatusPayload = resp
+        .json()
+        .await
+        .map_err(|e| AppError::Parse(format!("解析无线播放器状态失败: {e}")))?;
+
+    let raw_id = if !payload.device_id.trim().is_empty() {
+        payload.device_id.trim()
+    } else if let Some(fb) = fallback_device_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        fb
+    } else {
+        ip
+    };
+    let device_id = canonical_lan_device_id(raw_id);
+
+    let name = if !payload.device_name.trim().is_empty() {
+        payload.device_name.trim().to_string()
+    } else if let Some(fb) = fallback_name.map(str::trim).filter(|s| !s.is_empty()) {
+        fb.to_string()
+    } else {
+        format!("无线播放器 ({ip})")
+    };
+
+    let model = if !payload.model.trim().is_empty() {
+        payload.model.trim().to_string()
+    } else {
+        "Wi-Fi 无线播放器".to_string()
+    };
+
+    let manufacturer = if !payload.manufacturer.trim().is_empty() {
+        payload.manufacturer.trim().to_string()
+    } else {
+        "LAN Wi-Fi".to_string()
+    };
+
+    let target_dir = payload
+        .target_dir
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            payload
+                .target_music_dir
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    let storage_name = payload
+        .storage_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if let Some(ref dir) = target_dir {
+                format!("无线存储 ({dir})")
+            } else {
+                "无线存储".to_string()
+            }
+        });
+
+    let used_bytes = payload
+        .used_bytes
+        .unwrap_or_else(|| payload.total_bytes.saturating_sub(payload.free_bytes));
+
+    let is_matched = is_portable_dap_match(&device_id, &name, &model, "", &manufacturer, preferred_id);
+
+    let device = DapDeviceInfo {
+        device_id,
+        name,
+        model,
+        manufacturer,
+        transport: DapTransport::LanWifi,
+        is_fiio_matched: is_matched,
+        connected: true,
+        root_path_hint: Some(format!("{ip}:{port}")),
+        storages: vec![DapStorageInfo {
+            storage_id: LAN_STORAGE_ID.to_string(),
+            name: storage_name,
+            kind: DapStorageKind::SdCard,
+            file_system: "Wi-Fi HTTP".to_string(),
+            total_bytes: payload.total_bytes,
+            free_bytes: payload.free_bytes,
+            used_bytes,
+            read_only: false,
+        }],
+    };
+
+    Ok(LanStatusInfo {
+        device,
+        target_dir,
+        protocol_version: payload.protocol_version.unwrap_or(3),
+    })
+}
+
+// ============================================================================
+// `:28920` HTTP Protocol — `GET /api/library` (with 404/501 graceful fallback)
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum LanLibraryWirePayload {
+    Structured(LanLibraryStructured),
+    FlatTracks(Vec<LanRemoteTrack>),
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LanLibraryStructured {
+    #[serde(default)]
+    albums: Vec<LanRemoteAlbum>,
+    #[serde(default, alias = "items", alias = "files")]
+    tracks: Vec<LanRemoteTrack>,
+    #[serde(default, alias = "targetDir")]
+    target_dir: Option<String>,
+    #[serde(default, alias = "targetMusicDir")]
+    target_music_dir: Option<String>,
+    #[serde(default, alias = "trackCount")]
+    track_count: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LanRemoteAlbum {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default, alias = "albumTitle", alias = "album_title")]
+    title: String,
+    #[serde(default, alias = "albumArtist", alias = "album_artist")]
+    artist: String,
+    #[serde(default, alias = "folderName")]
+    folder_name: String,
+    #[serde(default, alias = "relativeDir")]
+    relative_dir: String,
+    #[serde(
+        default,
+        alias = "relativePath",
+        alias = "relPath",
+        alias = "rel_path",
+        alias = "path"
+    )]
+    relative_path: String,
+    #[serde(default, alias = "folderPath")]
+    folder_path: String,
+    #[serde(default, alias = "formatBadge", alias = "format")]
+    format_badge: String,
+    #[serde(default, alias = "formatSpec")]
+    format_spec: String,
+    #[serde(default, alias = "hasCover")]
+    has_cover: bool,
+    #[serde(default, alias = "sampleRate")]
+    sample_rate: u32,
+    #[serde(default, alias = "bitDepth")]
+    bit_depth: u16,
+    #[serde(default, alias = "bitrateKbps")]
+    bitrate_kbps: u32,
+    #[serde(default, alias = "trackCount")]
+    track_count: u32,
+    #[serde(
+        default,
+        alias = "totalBytes",
+        alias = "sizeBytes",
+        alias = "size_bytes"
+    )]
+    total_bytes: u64,
+    #[serde(
+        default,
+        alias = "totalDurationSecs",
+        alias = "durationSecs",
+        alias = "duration_secs"
+    )]
+    total_duration_secs: f64,
+    #[serde(default)]
+    tracks: Vec<LanRemoteTrack>,
+}
+
+impl LanRemoteAlbum {
+    fn effective_relative_dir(&self) -> String {
+        let primary = normalize_remote_rel_path(&self.relative_dir);
+        if !primary.is_empty() {
+            return primary;
+        }
+        let secondary = normalize_remote_rel_path(&self.relative_path);
+        if !secondary.is_empty() {
+            return secondary;
+        }
+        if !self.folder_path.trim().is_empty() {
+            let norm_fp = self.folder_path.trim().replace('\\', "/");
+            return norm_fp
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+        }
+        String::new()
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LanRemoteTrack {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default, alias = "albumId")]
+    album_id: Option<String>,
+    #[serde(default, alias = "albumTitle", alias = "album")]
+    album_title: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    artist: String,
+    #[serde(default, alias = "fileName", alias = "name")]
+    file_name: String,
+    #[serde(
+        default,
+        alias = "relativePath",
+        alias = "relPath",
+        alias = "rel_path",
+        alias = "path"
+    )]
+    relative_path: String,
+    #[serde(default, alias = "filePath")]
+    file_path: String,
+    #[serde(default, alias = "discNo")]
+    disc_no: Option<u32>,
+    #[serde(default, alias = "trackNo")]
+    track_no: Option<u32>,
+    #[serde(default, alias = "durationSecs", alias = "duration")]
+    duration_secs: f64,
+    #[serde(default, alias = "sizeBytes", alias = "size")]
+    size_bytes: u64,
+    #[serde(default)]
+    format: String,
+    #[serde(default, alias = "sampleRate")]
+    sample_rate: u32,
+    #[serde(default, alias = "bitDepth")]
+    bit_depth: u16,
+    #[serde(default)]
+    channels: u16,
+    #[serde(default, alias = "bitrateKbps", alias = "bitrate")]
+    bitrate_kbps: u32,
+    #[serde(default, alias = "modifiedAt")]
+    modified_at: i64,
+}
+
+impl LanRemoteTrack {
+    fn effective_relative_path(&self) -> String {
+        let primary = normalize_remote_rel_path(&self.relative_path);
+        if !primary.is_empty() {
+            return primary;
+        }
+        normalize_remote_rel_path(&self.file_path)
+    }
+}
+
+/// Detailed result from `GET /api/library`, preserving remote `targetDir`, reported track count,
+/// and the list of `(canonical_album_id, raw_remote_album_id)` entries whose `hasCover == true`.
+#[derive(Debug, Clone, Default)]
+pub struct LanLibraryScanOutput {
+    pub albums: Vec<DapAlbum>,
+    pub tracks: Vec<DapTrack>,
+    pub total_tracks_reported: u32,
+    pub target_dir: Option<String>,
+    pub albums_with_remote_cover: Vec<(String, String)>,
+}
+
+/// Fetch remote wireless DAP library (`GET /api/library`).
+/// Returns `Ok((Vec::new(), Vec::new()))` seamlessly on HTTP `404` or `501` so older Android DAP
+/// firmware without `/api/library` still connects and supports `/api/diff` + `/api/upload`.
+pub fn scan_lan_library(
+    device: &DapDeviceInfo,
+    endpoint: &SavedLanEndpoint,
+    cached_meta: &HashMap<String, CachedDapTrackMeta>,
+) -> AppResult<(Vec<DapAlbum>, Vec<DapTrack>)> {
+    let detailed = scan_lan_library_detailed(device, endpoint, cached_meta)?;
+    Ok((detailed.albums, detailed.tracks))
+}
+
+pub fn scan_lan_library_detailed(
+    device: &DapDeviceInfo,
+    endpoint: &SavedLanEndpoint,
+    cached_meta: &HashMap<String, CachedDapTrackMeta>,
+) -> AppResult<LanLibraryScanOutput> {
+    let device_cloned = device.clone();
+    let ep_cloned = endpoint.clone();
+    let cache_cloned = cached_meta.clone();
+    block_on_lan(async move {
+        scan_lan_library_detailed_async(&device_cloned, &ep_cloned, &cache_cloned).await
+    })
+}
+
+pub async fn scan_lan_library_async(
+    device: &DapDeviceInfo,
+    endpoint: &SavedLanEndpoint,
+    cached_meta: &HashMap<String, CachedDapTrackMeta>,
+) -> AppResult<(Vec<DapAlbum>, Vec<DapTrack>)> {
+    let detailed = scan_lan_library_detailed_async(device, endpoint, cached_meta).await?;
+    Ok((detailed.albums, detailed.tracks))
+}
+
+pub async fn scan_lan_library_detailed_async(
+    device: &DapDeviceInfo,
+    endpoint: &SavedLanEndpoint,
+    cached_meta: &HashMap<String, CachedDapTrackMeta>,
+) -> AppResult<LanLibraryScanOutput> {
+    let client = build_lan_http_client(Some(Duration::from_secs(LAN_LIBRARY_TIMEOUT_SECS)))?;
+    let url = format!(
+        "{}/api/library",
+        format_base_url(&endpoint.last_ip, endpoint.port)
+    );
+    let headers = build_pin_headers(&endpoint.pin)?;
+
+    let resp = client
+        .get(&url)
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|e| AppError::Network(format!("读取无线播放器曲库失败: {e}")))?;
+
+    let status = resp.status();
+    check_lan_auth_status(status)?;
+    if status == StatusCode::NOT_FOUND || status == StatusCode::NOT_IMPLEMENTED {
+        info!(
+            "无线播放器 {} 暂未提供 /api/library ({status})，已降级为仅同步模式",
+            device.name
+        );
+        return Ok(LanLibraryScanOutput::default());
+    }
+    if !status.is_success() {
+        return Err(AppError::Network(format!(
+            "读取无线播放器曲库返回异常 ({status})"
+        )));
+    }
+
+    let raw_bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| AppError::Network(format!("读取无线播放器曲库内容失败: {e}")))?;
+    if raw_bytes.is_empty() {
+        return Ok(LanLibraryScanOutput::default());
+    }
+
+    let wire: LanLibraryWirePayload = serde_json::from_slice(&raw_bytes)
+        .map_err(|e| AppError::Parse(format!("解析无线播放器曲库 JSON 失败: {e}")))?;
+
+    Ok(convert_wire_library(device, wire, cached_meta))
+}
+
+fn convert_wire_library(
+    device: &DapDeviceInfo,
+    wire: LanLibraryWirePayload,
+    cached_meta: &HashMap<String, CachedDapTrackMeta>,
+) -> LanLibraryScanOutput {
+    let storage = device.storages.first();
+    let storage_id = storage
+        .map(|s| s.storage_id.clone())
+        .unwrap_or_else(|| LAN_STORAGE_ID.to_string());
+    let storage_name = storage
+        .map(|s| s.name.clone())
+        .unwrap_or_else(|| "无线存储".to_string());
+    let storage_kind = storage.map(|s| s.kind).unwrap_or(DapStorageKind::SdCard);
+
+    let (raw_albums, mut raw_tracks, target_dir, reported_track_count) = match wire {
+        LanLibraryWirePayload::Structured(s) => (
+            s.albums,
+            s.tracks,
+            s.target_dir
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty())
+                .or_else(|| {
+                    s.target_music_dir
+                        .map(|d| d.trim().to_string())
+                        .filter(|d| !d.is_empty())
+                }),
+            s.track_count.unwrap_or(0),
+        ),
+        LanLibraryWirePayload::FlatTracks(t) => (Vec::new(), t, None, 0),
+    };
+
+    let mut albums_by_id: HashMap<String, DapAlbum> = HashMap::new();
+    let mut album_id_by_rel_dir: HashMap<String, String> = HashMap::new();
+    let mut album_id_by_raw_id: HashMap<String, String> = HashMap::new();
+    let mut albums_with_remote_cover: Vec<(String, String)> = Vec::new();
+
+    for mut ra in raw_albums {
+        let rel_dir = ra.effective_relative_dir();
+        let folder_name = if !ra.folder_name.trim().is_empty() {
+            ra.folder_name.trim().to_string()
+        } else if !rel_dir.is_empty() {
+            rel_dir
+                .rsplit('/')
+                .next()
+                .unwrap_or(&storage_name)
+                .to_string()
+        } else if !ra.folder_path.trim().is_empty() {
+            Path::new(ra.folder_path.trim())
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&storage_name)
+                .to_string()
+        } else if !ra.title.trim().is_empty() {
+            ra.title.trim().to_string()
+        } else {
+            storage_name.clone()
+        };
+
+        let (dir_artist, dir_title, dir_hint) = infer_folder_metadata(&folder_name);
+        let raw_album_id = ra
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let folder_object_id = if let Some(ref raw_id) = raw_album_id {
+            let rel_for_oid = if rel_dir.is_empty() {
+                folder_name.as_str()
+            } else {
+                rel_dir.as_str()
+            };
+            encode_lan_album_object_id(raw_id, rel_for_oid)
+        } else if rel_dir.is_empty() {
+            format!("lan_dir::{folder_name}")
+        } else {
+            format!("lan_dir::{rel_dir}")
+        };
+        let parent_object_id = rel_dir
+            .rsplit_once('/')
+            .map(|(p, _)| format!("lan_dir::{p}"))
+            .unwrap_or_else(|| storage_id.clone());
+
+        let canonical_aid = raw_album_id
+            .as_deref()
+            .map(|raw| stable_dap_id(&format!("{}|alb|{}", device.device_id, raw)))
+            .unwrap_or_else(|| {
+                stable_dap_id(&format!(
+                    "{}|{}|{}",
+                    device.device_id, storage_id, folder_object_id
+                ))
+            });
+
+        if let Some(ref raw_id) = raw_album_id {
+            album_id_by_raw_id.insert(raw_id.clone(), canonical_aid.clone());
+            if ra.has_cover {
+                albums_with_remote_cover.push((canonical_aid.clone(), raw_id.clone()));
+            }
+        }
+        if !rel_dir.is_empty() {
+            album_id_by_rel_dir.insert(rel_dir.to_ascii_lowercase(), canonical_aid.clone());
+        }
+
+        let title = if !ra.title.trim().is_empty() {
+            ra.title.trim().to_string()
+        } else {
+            dir_title
+        };
+        let artist = if !ra.artist.trim().is_empty() {
+            ra.artist.trim().to_string()
+        } else {
+            dir_artist.unwrap_or_else(|| "Unknown Artist".to_string())
+        };
+        let format_badge = if !ra.format_badge.trim().is_empty() {
+            ra.format_badge.trim().to_string()
+        } else if !ra.format_spec.trim().is_empty() {
+            ra.format_spec.trim().to_string()
+        } else {
+            dir_hint.unwrap_or_default()
+        };
+
+        for mut nested_track in ra.tracks.drain(..) {
+            if nested_track.album_id.is_none() {
+                nested_track.album_id = Some(canonical_aid.clone());
+            }
+            if nested_track.album_title.trim().is_empty() {
+                nested_track.album_title = title.clone();
+            }
+            if nested_track.artist.trim().is_empty() {
+                nested_track.artist = artist.clone();
+            }
+            if nested_track.relative_path.trim().is_empty() && !nested_track.file_name.trim().is_empty()
+            {
+                nested_track.relative_path = join_lan_rel_path(&rel_dir, &nested_track.file_name);
+            }
+            raw_tracks.push(nested_track);
+        }
+
+        albums_by_id.insert(
+            canonical_aid.clone(),
+            DapAlbum {
+                id: canonical_aid,
+                device_id: device.device_id.clone(),
+                storage_id: storage_id.clone(),
+                storage_name: storage_name.clone(),
+                storage_kind,
+                folder_object_id,
+                parent_object_id,
+                title,
+                artist,
+                folder_name,
+                relative_path: rel_dir,
+                format_badge,
+                sample_rate: ra.sample_rate,
+                bit_depth: ra.bit_depth,
+                bitrate_kbps: ra.bitrate_kbps,
+                track_count: ra.track_count,
+                total_bytes: ra.total_bytes,
+                total_duration_secs: ra.total_duration_secs,
+                cover_path: None,
+                cover_updated_at: 0,
+            },
+        );
+    }
+
+    let mut tracks_by_album: HashMap<String, Vec<DapTrack>> = HashMap::new();
+    let mut cached_cover_by_album: HashMap<String, String> = HashMap::new();
+
+    for (idx, rt) in raw_tracks.into_iter().enumerate() {
+        let mut rel_path = rt.effective_relative_path();
+        let file_name = if !rt.file_name.trim().is_empty() {
+            rt.file_name.trim().to_string()
+        } else if !rel_path.is_empty() {
+            rel_path.rsplit('/').next().unwrap_or("track").to_string()
+        } else if !rt.title.trim().is_empty() {
+            rt.title.trim().to_string()
+        } else {
+            format!("track_{}", idx + 1)
+        };
+
+        if is_appledouble_or_hidden_junk(&file_name) {
+            continue;
+        }
+        if rel_path.is_empty() {
+            rel_path = file_name.clone();
+        }
+
+        let rel_dir = rel_path
+            .rsplit_once('/')
+            .map(|(dir, _)| dir.to_string())
+            .unwrap_or_default();
+        let folder_name = if !rel_dir.is_empty() {
+            rel_dir
+                .rsplit('/')
+                .next()
+                .unwrap_or(&storage_name)
+                .to_string()
+        } else if !rt.album_title.trim().is_empty() {
+            rt.album_title.trim().to_string()
+        } else {
+            storage_name.clone()
+        };
+
+        let (dir_artist, dir_album, _) = infer_folder_metadata(&folder_name);
+
+        let resolved_album_id = rt
+            .album_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|raw| {
+                if albums_by_id.contains_key(raw) {
+                    Some(raw.to_string())
+                } else {
+                    album_id_by_raw_id.get(raw).cloned()
+                }
+            })
+            .or_else(|| {
+                if !rel_dir.is_empty() {
+                    album_id_by_rel_dir.get(&rel_dir.to_ascii_lowercase()).cloned()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                let folder_oid = if rel_dir.is_empty() {
+                    format!("lan_dir::{folder_name}")
+                } else {
+                    format!("lan_dir::{rel_dir}")
+                };
+                let aid = stable_dap_id(&format!(
+                    "{}|{}|{}",
+                    device.device_id, storage_id, folder_oid
+                ));
+                if !rel_dir.is_empty() {
+                    album_id_by_rel_dir.insert(rel_dir.to_ascii_lowercase(), aid.clone());
+                }
+                albums_by_id.entry(aid.clone()).or_insert_with(|| {
+                    let parent_oid = rel_dir
+                        .rsplit_once('/')
+                        .map(|(p, _)| format!("lan_dir::{p}"))
+                        .unwrap_or_else(|| storage_id.clone());
+                    DapAlbum {
+                        id: aid.clone(),
+                        device_id: device.device_id.clone(),
+                        storage_id: storage_id.clone(),
+                        storage_name: storage_name.clone(),
+                        storage_kind,
+                        folder_object_id: folder_oid,
+                        parent_object_id: parent_oid,
+                        title: if !rt.album_title.trim().is_empty() {
+                            rt.album_title.trim().to_string()
+                        } else {
+                            dir_album.clone()
+                        },
+                        artist: if !rt.artist.trim().is_empty() {
+                            rt.artist.trim().to_string()
+                        } else {
+                            dir_artist
+                                .clone()
+                                .unwrap_or_else(|| "Unknown Artist".to_string())
+                        },
+                        folder_name: folder_name.clone(),
+                        relative_path: rel_dir.clone(),
+                        format_badge: String::new(),
+                        sample_rate: 0,
+                        bit_depth: 0,
+                        bitrate_kbps: 0,
+                        track_count: 0,
+                        total_bytes: 0,
+                        total_duration_secs: 0.0,
+                        cover_path: None,
+                        cover_updated_at: 0,
+                    }
+                });
+                aid
+            });
+
+        let (fname_track_no, fname_title, fname_fmt) = infer_filename_metadata(&file_name);
+        let title = if !rt.title.trim().is_empty() {
+            rt.title.trim().to_string()
+        } else {
+            fname_title
+        };
+        let artist = if !rt.artist.trim().is_empty() {
+            rt.artist.trim().to_string()
+        } else {
+            dir_artist.unwrap_or_else(|| "Unknown Artist".to_string())
+        };
+        let album_title = if !rt.album_title.trim().is_empty() {
+            rt.album_title.trim().to_string()
+        } else {
+            albums_by_id
+                .get(&resolved_album_id)
+                .map(|a| a.title.clone())
+                .unwrap_or(dir_album)
+        };
+        let format = if !rt.format.trim().is_empty() {
+            rt.format.trim().to_ascii_uppercase()
+        } else {
+            fname_fmt
+        };
+
+        let mut sample_rate = rt.sample_rate;
+        let mut bit_depth = rt.bit_depth;
+        let mut channels = if rt.channels > 0 { rt.channels } else { 2 };
+        let mut duration_secs = rt.duration_secs.max(0.0);
+        let mut bitrate_kbps = rt.bitrate_kbps;
+
+        let meta_key = dap_track_meta_cache_key(
+            &device.device_id,
+            &rel_path,
+            rt.size_bytes,
+            rt.modified_at,
+        );
+        if let Some(cached) = cached_meta.get(&meta_key) {
+            if sample_rate == 0 && cached.sample_rate > 0 {
+                sample_rate = cached.sample_rate;
+            }
+            if bit_depth == 0 && cached.bit_depth > 0 {
+                bit_depth = cached.bit_depth;
+            }
+            if channels == 0 && cached.channels > 0 {
+                channels = cached.channels;
+            }
+            if duration_secs <= 0.0 && cached.duration_secs > 0.0 {
+                duration_secs = cached.duration_secs;
+            }
+            if bitrate_kbps == 0 && cached.bitrate_kbps > 0 {
+                bitrate_kbps = cached.bitrate_kbps;
+            }
+            if let Some(ref cov) = cached.cover_path {
+                if Path::new(cov).is_file() {
+                    cached_cover_by_album
+                        .entry(resolved_album_id.clone())
+                        .or_insert_with(|| cov.clone());
+                }
+            }
+        }
+
+        if sample_rate == 0 && bit_depth == 0 {
+            if let Some((hsr, hbd)) = parse_spec_hint_for_track(
+                &rel_path,
+                &folder_name,
+                &artist,
+                &album_title,
+                &file_name,
+            ) {
+                sample_rate = hsr;
+                bit_depth = hbd;
+            }
+        }
+        if rt.size_bytes > 0 && (bitrate_kbps == 0 || duration_secs <= 0.0) {
+            let (est_sr, est_bd, est_br, est_dur) = estimate_unprobed_track_bitrate_and_duration(
+                &format,
+                rt.size_bytes,
+                sample_rate,
+                bit_depth,
+                channels,
+                duration_secs,
+            );
+            if sample_rate == 0 && est_sr > 0 {
+                sample_rate = est_sr;
+            }
+            if bit_depth == 0 && est_bd > 0 {
+                bit_depth = est_bd;
+            }
+            if bitrate_kbps == 0 && est_br > 0 {
+                bitrate_kbps = est_br;
+            }
+            if duration_secs <= 0.0 && est_dur > 0.0 {
+                duration_secs = est_dur;
+            }
+        }
+
+        let raw_track_id = rt
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let object_id = match raw_track_id {
+            Some(raw_id) => encode_lan_track_object_id(raw_id, &rel_path),
+            None => format!("lan_file::{rel_path}"),
+        };
+        let parent_object_id = albums_by_id
+            .get(&resolved_album_id)
+            .map(|a| a.folder_object_id.clone())
+            .unwrap_or_else(|| storage_id.clone());
+        let track_id = raw_track_id
+            .map(|raw| stable_dap_id(&format!("{}|trk|{}", device.device_id, raw)))
+            .unwrap_or_else(|| stable_dap_id(&format!("{}|{}", device.device_id, object_id)));
+
+        let track = DapTrack {
+            id: track_id,
+            device_id: device.device_id.clone(),
+            storage_id: storage_id.clone(),
+            storage_name: storage_name.clone(),
+            object_id,
+            parent_object_id,
+            album_id: resolved_album_id.clone(),
+            album_title,
+            title,
+            artist,
+            file_name,
+            relative_path: rel_path,
+            disc_no: rt.disc_no.unwrap_or(1).max(1),
+            track_no: rt
+                .track_no
+                .or(fname_track_no)
+                .unwrap_or((idx + 1) as u32),
+            duration_secs,
+            size_bytes: rt.size_bytes,
+            format,
+            sample_rate,
+            bit_depth,
+            channels,
+            bitrate_kbps,
+            modified_at: rt.modified_at,
+            can_delete: false,
+        };
+
+        tracks_by_album
+            .entry(resolved_album_id)
+            .or_default()
+            .push(track);
+    }
+
+    let mut albums: Vec<DapAlbum> = Vec::with_capacity(albums_by_id.len());
+    let mut tracks: Vec<DapTrack> = Vec::new();
+
+    for (aid, mut alb) in albums_by_id {
+        if let Some(cov) = cached_cover_by_album.get(&aid) {
+            alb.cover_path = Some(cov.clone());
+        }
+        if let Some(mut alb_tracks) = tracks_by_album.remove(&aid) {
+            sort_dap_tracks(&mut alb_tracks);
+            let (_, _, dir_hint) = infer_folder_metadata(&alb.folder_name);
+            let (badge, sr, bd) = format_badge_from_tracks(&alb_tracks, dir_hint.as_deref());
+            if alb.format_badge.trim().is_empty() {
+                alb.format_badge = badge;
+            }
+            if alb.sample_rate == 0 {
+                alb.sample_rate = sr;
+            }
+            if alb.bit_depth == 0 {
+                alb.bit_depth = bd;
+            }
+            if alb.bitrate_kbps == 0 {
+                alb.bitrate_kbps = compute_album_avg_bitrate(&alb_tracks);
+            }
+            alb.track_count = alb_tracks.len() as u32;
+            alb.total_bytes = alb_tracks.iter().map(|t| t.size_bytes).sum();
+            alb.total_duration_secs = alb_tracks.iter().map(|t| t.duration_secs.max(0.0)).sum();
+            tracks.extend(alb_tracks);
+        }
+        albums.push(alb);
+    }
+
+    albums.sort_by(|a, b| {
+        a.artist
+            .to_ascii_lowercase()
+            .cmp(&b.artist.to_ascii_lowercase())
+            .then_with(|| {
+                a.title
+                    .to_ascii_lowercase()
+                    .cmp(&b.title.to_ascii_lowercase())
+            })
+    });
+
+    let sum_album_tracks: u32 = albums.iter().map(|a| a.track_count).sum();
+    let total_tracks_reported = reported_track_count
+        .max(sum_album_tracks)
+        .max(tracks.len() as u32);
+
+    LanLibraryScanOutput {
+        albums,
+        tracks,
+        total_tracks_reported,
+        target_dir,
+        albums_with_remote_cover,
+    }
+}
+
+// ============================================================================
+// `:28920` HTTP Protocol — `GET /api/album`, `GET /api/cover`,
+// `POST /api/playlists/sync`, `POST /api/favorites/sync`
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum LanAlbumDetailWire {
+    Structured(LanAlbumDetailPayload),
+    FlatTracks(Vec<LanRemoteTrack>),
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LanAlbumDetailPayload {
+    #[serde(default)]
+    album: Option<LanRemoteAlbum>,
+    #[serde(default, alias = "items")]
+    tracks: Vec<LanRemoteTrack>,
+}
+
+/// Fetch full track list for a wireless DAP album (`GET /api/album?id=<urlencoded>`),
+/// preserving raw remote track IDs inside `object_id = lan_track::<raw_track_id>::<rel_path>`.
+pub fn fetch_lan_album_tracks(
+    endpoint: &SavedLanEndpoint,
+    pin: &str,
+    raw_album_id: &str,
+) -> AppResult<Vec<DapTrack>> {
+    let ep = endpoint.clone();
+    let pin_owned = pin.to_string();
+    let album_id_owned = raw_album_id.to_string();
+    block_on_lan(async move {
+        fetch_lan_album_tracks_async(&ep, &pin_owned, &album_id_owned).await
+    })
+}
+
+pub async fn fetch_lan_album_tracks_async(
+    endpoint: &SavedLanEndpoint,
+    pin: &str,
+    raw_album_id: &str,
+) -> AppResult<Vec<DapTrack>> {
+    let raw_aid = raw_album_id.trim();
+    if raw_aid.is_empty() {
+        return Err(AppError::InvalidInput("远端专辑 ID 不能为空".to_string()));
+    }
+    let effective_pin = if !pin.trim().is_empty() {
+        pin.trim()
+    } else {
+        endpoint.pin.trim()
+    };
+
+    let client = build_lan_http_client(Some(Duration::from_secs(LAN_ALBUM_TIMEOUT_SECS)))?;
+    let url = format!(
+        "{}/api/album?id={}",
+        format_base_url(&endpoint.last_ip, endpoint.port),
+        urlencoding::encode(raw_aid)
+    );
+    let headers = build_pin_headers(effective_pin)?;
+
+    let resp = client
+        .get(&url)
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|e| AppError::Network(format!("读取无线播放器专辑曲目失败: {e}")))?;
+
+    let status = resp.status();
+    check_lan_auth_status(status)?;
+    if status == StatusCode::NOT_FOUND {
+        return Err(AppError::NotFound(format!("无线播放器上未找到专辑: {raw_aid}")));
+    }
+    if !status.is_success() {
+        return Err(AppError::Network(format!(
+            "读取无线播放器专辑曲目返回异常 ({status})"
+        )));
+    }
+
+    let raw_bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| AppError::Network(format!("读取无线播放器专辑曲目响应失败: {e}")))?;
+    if raw_bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let wire: LanAlbumDetailWire = serde_json::from_slice(&raw_bytes)
+        .map_err(|e| AppError::Parse(format!("解析无线播放器专辑详情 JSON 失败: {e}")))?;
+
+    let (remote_album, raw_tracks) = match wire {
+        LanAlbumDetailWire::Structured(s) => (s.album, s.tracks),
+        LanAlbumDetailWire::FlatTracks(t) => (None, t),
+    };
+
+    let device_id = canonical_lan_device_id(&endpoint.device_id);
+    let storage_id = LAN_STORAGE_ID.to_string();
+    let storage_name = "无线存储".to_string();
+    let canonical_aid = stable_dap_id(&format!("{device_id}|alb|{raw_aid}"));
+
+    let alb_rel_dir = remote_album
+        .as_ref()
+        .map(LanRemoteAlbum::effective_relative_dir)
+        .unwrap_or_default();
+    let alb_title_fallback = remote_album
+        .as_ref()
+        .map(|a| a.title.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
+    let alb_artist_fallback = remote_album
+        .as_ref()
+        .map(|a| a.artist.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Unknown Artist".to_string());
+    let parent_object_id = encode_lan_album_object_id(raw_aid, &alb_rel_dir);
+
+    let mut out = Vec::with_capacity(raw_tracks.len());
+    for (idx, rt) in raw_tracks.into_iter().enumerate() {
+        let mut rel_path = rt.effective_relative_path();
+        let file_name = if !rt.file_name.trim().is_empty() {
+            rt.file_name.trim().to_string()
+        } else if !rel_path.is_empty() {
+            rel_path.rsplit('/').next().unwrap_or("track").to_string()
+        } else if !rt.title.trim().is_empty() {
+            rt.title.trim().to_string()
+        } else {
+            format!("track_{}", idx + 1)
+        };
+        if is_appledouble_or_hidden_junk(&file_name) {
+            continue;
+        }
+        if rel_path.is_empty() {
+            rel_path = join_lan_rel_path(&alb_rel_dir, &file_name);
+        }
+
+        let rel_dir = rel_path
+            .rsplit_once('/')
+            .map(|(dir, _)| dir.to_string())
+            .unwrap_or_else(|| alb_rel_dir.clone());
+        let folder_name = rel_dir
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&alb_title_fallback)
+            .to_string();
+
+        let (dir_artist, dir_album, _) = infer_folder_metadata(&folder_name);
+        let (fname_track_no, fname_title, fname_fmt) = infer_filename_metadata(&file_name);
+
+        let title = if !rt.title.trim().is_empty() {
+            rt.title.trim().to_string()
+        } else {
+            fname_title
+        };
+        let artist = if !rt.artist.trim().is_empty() {
+            rt.artist.trim().to_string()
+        } else if !alb_artist_fallback.is_empty() {
+            alb_artist_fallback.clone()
+        } else {
+            dir_artist.unwrap_or_else(|| "Unknown Artist".to_string())
+        };
+        let album_title = if !rt.album_title.trim().is_empty() {
+            rt.album_title.trim().to_string()
+        } else if !alb_title_fallback.is_empty() {
+            alb_title_fallback.clone()
+        } else {
+            dir_album
+        };
+        let format = if !rt.format.trim().is_empty() {
+            rt.format.trim().to_ascii_uppercase()
+        } else {
+            fname_fmt
+        };
+
+        let mut sample_rate = rt.sample_rate;
+        let mut bit_depth = rt.bit_depth;
+        let channels = if rt.channels > 0 { rt.channels } else { 2 };
+        let mut duration_secs = rt.duration_secs.max(0.0);
+        let mut bitrate_kbps = rt.bitrate_kbps;
+
+        if sample_rate == 0 && bit_depth == 0 {
+            if let Some((hsr, hbd)) = parse_spec_hint_for_track(
+                &rel_path,
+                &folder_name,
+                &artist,
+                &album_title,
+                &file_name,
+            ) {
+                sample_rate = hsr;
+                bit_depth = hbd;
+            }
+        }
+        if rt.size_bytes > 0 && (bitrate_kbps == 0 || duration_secs <= 0.0) {
+            let (est_sr, est_bd, est_br, est_dur) = estimate_unprobed_track_bitrate_and_duration(
+                &format,
+                rt.size_bytes,
+                sample_rate,
+                bit_depth,
+                channels,
+                duration_secs,
+            );
+            if sample_rate == 0 && est_sr > 0 {
+                sample_rate = est_sr;
+            }
+            if bit_depth == 0 && est_bd > 0 {
+                bit_depth = est_bd;
+            }
+            if bitrate_kbps == 0 && est_br > 0 {
+                bitrate_kbps = est_br;
+            }
+            if duration_secs <= 0.0 && est_dur > 0.0 {
+                duration_secs = est_dur;
+            }
+        }
+
+        let raw_track_id = rt.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let object_id = match raw_track_id {
+            Some(raw_id) => encode_lan_track_object_id(raw_id, &rel_path),
+            None => format!("lan_file::{rel_path}"),
+        };
+        let track_id = raw_track_id
+            .map(|raw| stable_dap_id(&format!("{device_id}|trk|{raw}")))
+            .unwrap_or_else(|| stable_dap_id(&format!("{device_id}|{object_id}")));
+
+        out.push(DapTrack {
+            id: track_id,
+            device_id: device_id.clone(),
+            storage_id: storage_id.clone(),
+            storage_name: storage_name.clone(),
+            object_id,
+            parent_object_id: parent_object_id.clone(),
+            album_id: canonical_aid.clone(),
+            album_title,
+            title,
+            artist,
+            file_name,
+            relative_path: rel_path,
+            disc_no: rt.disc_no.unwrap_or(1).max(1),
+            track_no: rt
+                .track_no
+                .or(fname_track_no)
+                .unwrap_or((idx + 1) as u32),
+            duration_secs,
+            size_bytes: rt.size_bytes,
+            format,
+            sample_rate,
+            bit_depth,
+            channels,
+            bitrate_kbps,
+            modified_at: rt.modified_at,
+            can_delete: false,
+        });
+    }
+
+    sort_dap_tracks(&mut out);
+    Ok(out)
+}
+
+/// Download a remote album cover from `GET /api/cover?albumId=<urlencoded>&pin=<urlencoded>`
+/// (also sending `X-HiRes-Pin` header), validate JPEG/PNG/WebP magic bytes, and atomically write
+/// via temp file -> rename to `dest_path` (appending the detected image extension when `dest_path`
+/// has no extension). Returns `Ok(None)` cleanly on HTTP `404` / `204`.
+pub fn download_lan_album_cover(
+    endpoint: &SavedLanEndpoint,
+    pin: &str,
+    raw_album_id: &str,
+    dest_path: &Path,
+) -> AppResult<Option<PathBuf>> {
+    let ep = endpoint.clone();
+    let pin_owned = pin.to_string();
+    let aid_owned = raw_album_id.to_string();
+    let dest_owned = dest_path.to_path_buf();
+    block_on_lan(async move {
+        download_lan_album_cover_async(&ep, &pin_owned, &aid_owned, &dest_owned).await
+    })
+}
+
+pub async fn download_lan_album_cover_async(
+    endpoint: &SavedLanEndpoint,
+    pin: &str,
+    raw_album_id: &str,
+    dest_path: &Path,
+) -> AppResult<Option<PathBuf>> {
+    let raw_aid = raw_album_id.trim();
+    if raw_aid.is_empty() {
+        return Ok(None);
+    }
+    let effective_pin = if !pin.trim().is_empty() {
+        pin.trim()
+    } else {
+        endpoint.pin.trim()
+    };
+
+    let client = build_lan_http_client(Some(Duration::from_secs(LAN_COVER_TIMEOUT_SECS)))?;
+    let url = format!(
+        "{}/api/cover?albumId={}&pin={}",
+        format_base_url(&endpoint.last_ip, endpoint.port),
+        urlencoding::encode(raw_aid),
+        urlencoding::encode(effective_pin),
+    );
+    let headers = build_pin_headers(effective_pin)?;
+
+    let resp = client
+        .get(&url)
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|e| AppError::Network(format!("拉取无线播放器专辑封面失败: {e}")))?;
+
+    let status = resp.status();
+    check_lan_auth_status(status)?;
+    if status == StatusCode::NOT_FOUND || status == StatusCode::NO_CONTENT {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(AppError::Network(format!(
+            "拉取无线播放器专辑封面返回异常 ({status})"
+        )));
+    }
+
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| AppError::Network(format!("读取无线播放器封面字节失败: {e}")))?;
+
+    let Some(detected_ext) = tags::detect_valid_image_magic(&bytes) else {
+        return Err(AppError::Parse(
+            "无线播放器返回的封面不是有效的 JPEG/PNG/WebP 图片".to_string(),
+        ));
+    };
+
+    let final_path = if dest_path.extension().is_some() {
+        dest_path.to_path_buf()
+    } else {
+        dest_path.with_extension(detected_ext)
+    };
+
+    let Some(parent) = final_path.parent() else {
+        return Err(AppError::InvalidInput("无效的封面缓存路径".to_string()));
+    };
+    std::fs::create_dir_all(parent)?;
+    let tmp_path = parent.join(format!(".hrd_lan_cov_{}.tmp", Uuid::new_v4().simple()));
+    std::fs::write(&tmp_path, &bytes)?;
+    if final_path.exists() {
+        let _ = std::fs::remove_file(&final_path);
+    }
+    std::fs::rename(&tmp_path, &final_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        AppError::Io(format!("写入无线播放器封面缓存失败: {e}"))
+    })?;
+
+    Ok(Some(final_path))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LanPlaylistTrackPayload {
+    pub rel: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub track_no: u32,
+}
+
+#[derive(Debug, Serialize)]
+struct LanPlaylistSyncRequestWire<'a> {
+    name: &'a str,
+    m3u8: &'a str,
+    tracks: &'a [LanPlaylistTrackPayload],
+    replace: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LanPlaylistSyncItemResult {
+    #[serde(default, alias = "matchedTracks")]
+    matched_tracks: u32,
+    #[serde(default, alias = "unmatchedTracks")]
+    unmatched_tracks: u32,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LanPlaylistSyncResponseWire {
+    #[serde(default, alias = "syncedPlaylists")]
+    synced_playlists: Vec<LanPlaylistSyncItemResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LanPlaylistSyncOutcome {
+    SyncedNative {
+        matched_tracks: u32,
+        unmatched_tracks: u32,
+    },
+    UnsupportedFallback,
+}
+
+/// Sync a playlist natively via `POST /api/playlists/sync`, returning
+/// `Ok(LanPlaylistSyncOutcome::UnsupportedFallback)` when an older Android DAP returns 404/405/501
+/// so the caller can seamlessly fall back to `PUT /api/upload`.
+pub fn sync_lan_playlist(
+    endpoint: &SavedLanEndpoint,
+    pin: &str,
+    name: &str,
+    m3u8: &str,
+    tracks: &[LanPlaylistTrackPayload],
+    replace: bool,
+) -> AppResult<LanPlaylistSyncOutcome> {
+    let ep = endpoint.clone();
+    let pin_owned = pin.to_string();
+    let name_owned = name.to_string();
+    let m3u8_owned = m3u8.to_string();
+    let tracks_owned = tracks.to_vec();
+    block_on_lan(async move {
+        sync_lan_playlist_async(&ep, &pin_owned, &name_owned, &m3u8_owned, &tracks_owned, replace)
+            .await
+    })
+}
+
+pub async fn sync_lan_playlist_async(
+    endpoint: &SavedLanEndpoint,
+    pin: &str,
+    name: &str,
+    m3u8: &str,
+    tracks: &[LanPlaylistTrackPayload],
+    replace: bool,
+) -> AppResult<LanPlaylistSyncOutcome> {
+    let effective_pin = if !pin.trim().is_empty() {
+        pin.trim()
+    } else {
+        endpoint.pin.trim()
+    };
+
+    let client = build_lan_http_client(Some(Duration::from_secs(LAN_SYNC_META_TIMEOUT_SECS)))?;
+    let url = format!(
+        "{}/api/playlists/sync",
+        format_base_url(&endpoint.last_ip, endpoint.port)
+    );
+    let headers = build_pin_headers(effective_pin)?;
+    let req_body = LanPlaylistSyncRequestWire {
+        name,
+        m3u8,
+        tracks,
+        replace,
+    };
+
+    let resp = client
+        .post(&url)
+        .headers(headers)
+        .json(&req_body)
+        .send()
+        .await
+        .map_err(|e| AppError::Network(format!("同步无线歌单失败: {e}")))?;
+
+    let status = resp.status();
+    check_lan_auth_status(status)?;
+    if status == StatusCode::NOT_FOUND
+        || status == StatusCode::METHOD_NOT_ALLOWED
+        || status == StatusCode::NOT_IMPLEMENTED
+    {
+        return Ok(LanPlaylistSyncOutcome::UnsupportedFallback);
+    }
+    if !status.is_success() {
+        return Err(AppError::Network(format!(
+            "无线歌单同步接口返回异常 ({status})"
+        )));
+    }
+
+    let parsed = resp
+        .json::<LanPlaylistSyncResponseWire>()
+        .await
+        .unwrap_or_default();
+    let first = parsed.synced_playlists.into_iter().next().unwrap_or_default();
+    Ok(LanPlaylistSyncOutcome::SyncedNative {
+        matched_tracks: first.matched_tracks,
+        unmatched_tracks: first.unmatched_tracks,
+    })
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanFavoriteTrackPayload {
+    #[serde(default, alias = "path", alias = "filePath", alias = "rel")]
+    pub relative_path: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub artist: Option<String>,
+    #[serde(default)]
+    pub album: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanFavoriteAlbumPayload {
+    #[serde(default, alias = "path", alias = "folderPath", alias = "relative_path")]
+    pub relative_path: Option<String>,
+    #[serde(default, skip_serializing, alias = "relative_dir")]
+    pub relative_dir: Option<String>,
+    #[serde(default, alias = "folder_name")]
+    pub folder_name: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub artist: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanFavoritesSyncPayload {
+    #[serde(default)]
+    pub tracks: Vec<LanFavoriteTrackPayload>,
+    #[serde(default)]
+    pub albums: Vec<LanFavoriteAlbumPayload>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanFavoritesSyncResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(skip)]
+    pub supported: bool,
+    #[serde(default, alias = "added_tracks")]
+    pub added_tracks: Option<u32>,
+    #[serde(default, alias = "added_albums")]
+    pub added_albums: Option<u32>,
+    #[serde(default)]
+    pub tracks: Vec<LanFavoriteTrackPayload>,
+    #[serde(default)]
+    pub albums: Vec<LanFavoriteAlbumPayload>,
+}
+
+/// Bidirectional favorites exchange via `POST /api/favorites/sync`.
+/// Handles HTTP `404`/`405`/`501` gracefully (`supported = false`) for older Android builds.
+pub fn sync_lan_favorites(
+    endpoint: &SavedLanEndpoint,
+    pin: &str,
+    local_favorites_payload: &LanFavoritesSyncPayload,
+) -> AppResult<LanFavoritesSyncResponse> {
+    let ep = endpoint.clone();
+    let pin_owned = pin.to_string();
+    let payload_owned = local_favorites_payload.clone();
+    block_on_lan(async move {
+        sync_lan_favorites_async(&ep, &pin_owned, &payload_owned).await
+    })
+}
+
+pub async fn sync_lan_favorites_async(
+    endpoint: &SavedLanEndpoint,
+    pin: &str,
+    local_favorites_payload: &LanFavoritesSyncPayload,
+) -> AppResult<LanFavoritesSyncResponse> {
+    let effective_pin = if !pin.trim().is_empty() {
+        pin.trim()
+    } else {
+        endpoint.pin.trim()
+    };
+
+    let client = build_lan_http_client(Some(Duration::from_secs(LAN_SYNC_META_TIMEOUT_SECS)))?;
+    let url = format!(
+        "{}/api/favorites/sync",
+        format_base_url(&endpoint.last_ip, endpoint.port)
+    );
+    let headers = build_pin_headers(effective_pin)?;
+
+    let resp = client
+        .post(&url)
+        .headers(headers)
+        .json(local_favorites_payload)
+        .send()
+        .await
+        .map_err(|e| AppError::Network(format!("同步无线收藏失败: {e}")))?;
+
+    let status = resp.status();
+    check_lan_auth_status(status)?;
+    if status == StatusCode::NOT_FOUND
+        || status == StatusCode::METHOD_NOT_ALLOWED
+        || status == StatusCode::NOT_IMPLEMENTED
+    {
+        return Ok(LanFavoritesSyncResponse {
+            ok: false,
+            supported: false,
+            ..Default::default()
+        });
+    }
+    if !status.is_success() {
+        return Err(AppError::Network(format!(
+            "无线收藏同步接口返回异常 ({status})"
+        )));
+    }
+
+    let mut parsed: LanFavoritesSyncResponse = resp
+        .json()
+        .await
+        .map_err(|e| AppError::Parse(format!("解析无线收藏同步响应失败: {e}")))?;
+    parsed.supported = true;
+    Ok(parsed)
+}
+
+// ============================================================================
+// `:28920` HTTP Protocol — `POST /api/diff` & `PUT /api/upload` (64 KiB stream)
+// ============================================================================
+
+#[derive(Debug, Serialize)]
+struct LanDiffFileWireItem {
+    rel: String,
+    size: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct LanDiffRequestWire {
+    albums: Vec<String>,
+    files: Vec<LanDiffFileWireItem>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum LanDiffWireResponse {
+    Paths(Vec<String>),
+    Object(LanDiffObject),
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LanDiffObject {
+    #[serde(default, alias = "missingFiles")]
+    missing_files: Option<Vec<String>>,
+    #[serde(default, alias = "missingAlbums", alias = "missing_albums")]
+    _missing_albums: Option<Vec<String>>,
+    #[serde(default, alias = "invalidFiles", alias = "invalid_files")]
+    _invalid_files: Option<Vec<String>>,
+    #[serde(default, alias = "existingCount", alias = "existing_count")]
+    _existing_count: Option<u32>,
+    #[serde(default, alias = "targetDir", alias = "target_dir")]
+    _target_dir: Option<String>,
+    #[serde(default)]
+    missing: Option<Vec<String>>,
+    #[serde(default, rename = "needUpload", alias = "need_upload")]
+    need_upload: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone)]
+struct PreparedLanUpload {
+    src_path: PathBuf,
+    full_rel_path: String,
+    display_name: String,
+    size_bytes: u64,
+}
+
+struct ChunkedFileState {
+    file: tokio::fs::File,
+    cancel_flag: Arc<AtomicBool>,
+    abort_flag: Arc<AtomicBool>,
+    transferred_shared: Arc<AtomicU64>,
+    files_done_shared: Arc<AtomicU32>,
+    display_name: String,
+    prog_tx: mpsc::UnboundedSender<(String, u32, u64)>,
+    chunk_size: usize,
+    eof_or_err: bool,
+}
+
+async fn read_up_to_chunk(
+    file: &mut tokio::fs::File,
+    chunk_size: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; chunk_size];
+    let mut filled = 0usize;
+    while filled < chunk_size {
+        let n = file.read(&mut buf[filled..]).await?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    buf.truncate(filled);
+    Ok(buf)
+}
+
+/// Filter `SyncFileItem`s against `POST /api/diff`, returning only files that need to be uploaded
+/// plus the count of skipped files already present on the wireless DAP.
+pub async fn diff_lan_files_async(
+    endpoint: &SavedLanEndpoint,
+    target_rel_dir: &str,
+    files: &[SyncFileItem],
+) -> AppResult<(Vec<SyncFileItem>, u32)> {
+    if files.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let client = build_lan_http_client(Some(Duration::from_secs(LAN_DIFF_TIMEOUT_SECS)))?;
+    let prepared: Vec<(usize, PreparedLanUpload)> = files
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let full_rel = sanitize_exfat_rel_path(&join_lan_rel_path(target_rel_dir, &item.rel_path));
+            let display_name = Path::new(&item.rel_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&item.rel_path)
+                .to_string();
+            (
+                idx,
+                PreparedLanUpload {
+                    src_path: item.src_path.clone(),
+                    full_rel_path: full_rel,
+                    display_name,
+                    size_bytes: item.size_bytes,
+                },
+            )
+        })
+        .collect();
+
+    let (needed_indices, skipped) =
+        post_lan_diff_indices(&client, endpoint, &prepared).await?;
+    let needed_items: Vec<SyncFileItem> = needed_indices
+        .into_iter()
+        .filter_map(|i| files.get(i).cloned())
+        .collect();
+    Ok((needed_items, skipped))
+}
+
+async fn post_lan_diff_indices(
+    client: &Client,
+    endpoint: &SavedLanEndpoint,
+    prepared: &[(usize, PreparedLanUpload)],
+) -> AppResult<(Vec<usize>, u32)> {
+    let url = format!(
+        "{}/api/diff",
+        format_base_url(&endpoint.last_ip, endpoint.port)
+    );
+    let headers = build_pin_headers(&endpoint.pin)?;
+    let req_body = LanDiffRequestWire {
+        albums: Vec::new(),
+        files: prepared
+            .iter()
+            .map(|(_, item)| LanDiffFileWireItem {
+                rel: sanitize_exfat_rel_path(&item.full_rel_path),
+                size: item.size_bytes,
+            })
+            .collect(),
+    };
+
+    let resp = client
+        .post(&url)
+        .headers(headers)
+        .json(&req_body)
+        .send()
+        .await
+        .map_err(|e| AppError::Network(format!("校验无线播放器差异清单失败: {e}")))?;
+
+    let status = resp.status();
+    check_lan_auth_status(status)?;
+    if status == StatusCode::NOT_FOUND || status == StatusCode::NOT_IMPLEMENTED {
+        return Ok((prepared.iter().map(|(i, _)| *i).collect(), 0));
+    }
+    if !status.is_success() {
+        return Err(AppError::Network(format!(
+            "无线播放器差异接口返回异常 ({status})"
+        )));
+    }
+
+    let wire: LanDiffWireResponse = resp
+        .json()
+        .await
+        .map_err(|e| AppError::Parse(format!("解析无线播放器差异清单失败: {e}")))?;
+
+    let raw_missing: Vec<String> = match wire {
+        LanDiffWireResponse::Paths(v) => v,
+        LanDiffWireResponse::Object(obj) => obj
+            .missing_files
+            .or(obj.missing)
+            .or(obj.need_upload)
+            .unwrap_or_default(),
+    };
+
+    let mut exact_set: HashSet<String> = HashSet::with_capacity(raw_missing.len() * 2);
+    let mut lower_set: HashSet<String> = HashSet::with_capacity(raw_missing.len() * 2);
+    for raw in raw_missing {
+        let norm = normalize_remote_rel_path(&raw);
+        if !norm.is_empty() {
+            lower_set.insert(norm.to_ascii_lowercase());
+            exact_set.insert(norm.clone());
+        }
+        let san = sanitize_exfat_rel_path(&raw);
+        if !san.is_empty() {
+            lower_set.insert(san.to_ascii_lowercase());
+            exact_set.insert(san);
+        }
+    }
+
+    let mut needed = Vec::with_capacity(prepared.len());
+    let mut skipped: u32 = 0;
+    for (idx, item) in prepared {
+        let norm_full = sanitize_exfat_rel_path(&item.full_rel_path);
+        if exact_set.contains(&norm_full) || lower_set.contains(&norm_full.to_ascii_lowercase()) {
+            needed.push(*idx);
+        } else {
+            skipped = skipped.saturating_add(1);
+        }
+    }
+
+    Ok((needed, skipped))
+}
+
+/// Sync a batch of local files to a paired LAN Wi-Fi DAP (`POST /api/diff` + concurrent 2-way
+/// `PUT /api/upload` streaming in `64 KiB` chunks with per-chunk cancellation checks).
+pub fn sync_files_to_lan<F>(
+    endpoint: &SavedLanEndpoint,
+    target_rel_dir: &str,
+    files: &[SyncFileItem],
+    overwrite_existing: bool,
+    available_free_bytes: Option<u64>,
+    cancel_flag: Arc<AtomicBool>,
+    on_progress: F,
+) -> AppResult<(u32, u32, u64)>
+where
+    F: FnMut(&str, u32, u64),
+{
+    block_on_lan(sync_files_to_lan_async(
+        endpoint,
+        target_rel_dir,
+        files,
+        overwrite_existing,
+        available_free_bytes,
+        cancel_flag,
+        on_progress,
+    ))
+}
+
+pub async fn sync_files_to_lan_async<F>(
+    endpoint: &SavedLanEndpoint,
+    target_rel_dir: &str,
+    files: &[SyncFileItem],
+    overwrite_existing: bool,
+    available_free_bytes: Option<u64>,
+    cancel_flag: Arc<AtomicBool>,
+    mut on_progress: F,
+) -> AppResult<(u32, u32, u64)>
+where
+    F: FnMut(&str, u32, u64),
+{
+    if files.is_empty() {
+        return Ok((0, 0, 0));
+    }
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err(AppError::Cancelled);
+    }
+
+    let all_prepared: Vec<(usize, PreparedLanUpload)> = files
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let full_rel = sanitize_exfat_rel_path(&join_lan_rel_path(target_rel_dir, &item.rel_path));
+            let display_name = Path::new(&item.rel_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&item.rel_path)
+                .to_string();
+            (
+                idx,
+                PreparedLanUpload {
+                    src_path: item.src_path.clone(),
+                    full_rel_path: full_rel,
+                    display_name,
+                    size_bytes: item.size_bytes,
+                },
+            )
+        })
+        .collect();
+
+    let (items_to_upload, files_skipped) = if overwrite_existing {
+        let all: Vec<PreparedLanUpload> = all_prepared.into_iter().map(|(_, p)| p).collect();
+        (all, 0u32)
+    } else {
+        let diff_client = build_lan_http_client(Some(Duration::from_secs(LAN_DIFF_TIMEOUT_SECS)))?;
+        let (needed_indices, skipped) =
+            post_lan_diff_indices(&diff_client, endpoint, &all_prepared).await?;
+        let needed_set: HashSet<usize> = needed_indices.into_iter().collect();
+        let to_upload: Vec<PreparedLanUpload> = all_prepared
+            .into_iter()
+            .filter(|(idx, _)| needed_set.contains(idx))
+            .map(|(_, p)| p)
+            .collect();
+        (to_upload, skipped)
+    };
+
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err(AppError::Cancelled);
+    }
+
+    if items_to_upload.is_empty() {
+        let last_name = files
+            .last()
+            .and_then(|f| Path::new(&f.rel_path).file_name().and_then(|n| n.to_str()))
+            .unwrap_or("");
+        on_progress(last_name, files_skipped, 0);
+        return Ok((0, files_skipped, 0));
+    }
+
+    if let Some(free_bytes) = available_free_bytes {
+        let required_bytes: u64 = items_to_upload.iter().map(|i| i.size_bytes).sum();
+        if required_bytes > free_bytes {
+            return Err(AppError::DiskSpaceInsufficient {
+                required_bytes,
+                available_bytes: free_bytes,
+            });
+        }
+    }
+
+    // No total request timeout for large lossless/DSD uploads; connect_timeout(1800ms) + no_proxy() remain enforced.
+    let upload_client = build_lan_http_client(None)?;
+    let base_url = format_base_url(&endpoint.last_ip, endpoint.port);
+    let pin_owned = endpoint.pin.clone();
+
+    let abort_flag = Arc::new(AtomicBool::new(false));
+    let transferred_bytes = Arc::new(AtomicU64::new(0));
+    let files_done = Arc::new(AtomicU32::new(files_skipped));
+    let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<(String, u32, u64)>();
+
+    let cancel_for_stream = Arc::clone(&cancel_flag);
+    let abort_for_stream = Arc::clone(&abort_flag);
+    let transferred_for_stream = Arc::clone(&transferred_bytes);
+    let done_for_stream = Arc::clone(&files_done);
+
+    let mut upload_stream = stream::iter(items_to_upload)
+        .map(move |item| {
+            let client = upload_client.clone();
+            let base_url = base_url.clone();
+            let pin = pin_owned.clone();
+            let cancel = Arc::clone(&cancel_for_stream);
+            let abort = Arc::clone(&abort_for_stream);
+            let transferred = Arc::clone(&transferred_for_stream);
+            let done_counter = Arc::clone(&done_for_stream);
+            let tx = prog_tx.clone();
+            async move {
+                upload_single_file_chunked(
+                    &client,
+                    &base_url,
+                    &pin,
+                    item,
+                    cancel,
+                    abort,
+                    transferred,
+                    done_counter,
+                    tx,
+                )
+                .await
+            }
+        })
+        .buffer_unordered(LAN_UPLOAD_CONCURRENCY);
+
+    let mut files_copied: u32 = 0;
+    let mut first_err: Option<AppError> = None;
+    let mut prog_closed = false;
+
+    loop {
+        tokio::select! {
+            biased;
+            maybe_prog = prog_rx.recv(), if !prog_closed => {
+                match maybe_prog {
+                    Some((fname, done, bytes)) => on_progress(&fname, done, bytes),
+                    None => prog_closed = true,
+                }
+            }
+            next_res = upload_stream.next() => {
+                match next_res {
+                    Some(Ok(fname)) => {
+                        files_copied = files_copied.saturating_add(1);
+                        let done_now = files_done.load(Ordering::SeqCst);
+                        let bytes_now = transferred_bytes.load(Ordering::SeqCst);
+                        on_progress(&fname, done_now, bytes_now);
+                    }
+                    Some(Err(err)) => {
+                        abort_flag.store(true, Ordering::SeqCst);
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        break;
+                    }
+                    None => {
+                        while let Ok((fname, done, bytes)) = prog_rx.try_recv() {
+                            on_progress(&fname, done, bytes);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err(AppError::Cancelled);
+    }
+
+    let final_bytes = transferred_bytes.load(Ordering::SeqCst);
+    Ok((files_copied, files_skipped, final_bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_single_file_chunked(
+    client: &Client,
+    base_url: &str,
+    pin: &str,
+    item: PreparedLanUpload,
+    cancel_flag: Arc<AtomicBool>,
+    abort_flag: Arc<AtomicBool>,
+    transferred_shared: Arc<AtomicU64>,
+    files_done_shared: Arc<AtomicU32>,
+    prog_tx: mpsc::UnboundedSender<(String, u32, u64)>,
+) -> AppResult<String> {
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err(AppError::Cancelled);
+    }
+    if abort_flag.load(Ordering::SeqCst) {
+        return Err(AppError::Cancelled);
+    }
+
+    let file = tokio::fs::File::open(&item.src_path).await.map_err(|e| {
+        AppError::Io(format!("无法打开待上传文件 {}: {e}", item.src_path.display()))
+    })?;
+    let actual_size = file
+        .metadata()
+        .await
+        .map(|m| m.len())
+        .unwrap_or(item.size_bytes);
+
+    let forward_rel = sanitize_exfat_rel_path(&item.full_rel_path);
+    let encoded_rel = urlencoding::encode(&forward_rel).into_owned();
+    let rel_header = HeaderValue::from_str(&encoded_rel)
+        .map_err(|e| AppError::InvalidInput(format!("无效的目标路径编码: {e}")))?;
+
+    let mut headers = build_pin_headers(pin)?;
+    headers.insert(HeaderName::from_static("x-hires-rel"), rel_header);
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    let len_header = HeaderValue::from_str(&actual_size.to_string())
+        .map_err(|e| AppError::InvalidInput(format!("无效的文件长度头: {e}")))?;
+    headers.insert(CONTENT_LENGTH, len_header);
+
+    let stream_state = ChunkedFileState {
+        file,
+        cancel_flag: Arc::clone(&cancel_flag),
+        abort_flag: Arc::clone(&abort_flag),
+        transferred_shared,
+        files_done_shared: Arc::clone(&files_done_shared),
+        display_name: item.display_name.clone(),
+        prog_tx,
+        chunk_size: LAN_UPLOAD_CHUNK_BYTES,
+        eof_or_err: false,
+    };
+
+    let chunk_stream = stream::unfold(stream_state, |mut st| async move {
+        if st.eof_or_err {
+            return None;
+        }
+        if st.cancel_flag.load(Ordering::SeqCst) || st.abort_flag.load(Ordering::SeqCst) {
+            st.eof_or_err = true;
+            return Some((
+                Err(std::io::Error::new(
+                    ErrorKind::Interrupted,
+                    "UPLOAD_CANCELLED",
+                )),
+                st,
+            ));
+        }
+
+        match read_up_to_chunk(&mut st.file, st.chunk_size).await {
+            Ok(chunk) if chunk.is_empty() => None,
+            Ok(chunk) => {
+                let n = chunk.len() as u64;
+                let total_now = st
+                    .transferred_shared
+                    .fetch_add(n, Ordering::SeqCst)
+                    .saturating_add(n);
+                let done_now = st.files_done_shared.load(Ordering::SeqCst);
+                let _ = st
+                    .prog_tx
+                    .send((st.display_name.clone(), done_now, total_now));
+                Some((Ok::<Vec<u8>, std::io::Error>(chunk), st))
+            }
+            Err(err) => {
+                st.eof_or_err = true;
+                Some((Err(err), st))
+            }
+        }
+    });
+
+    let url = format!("{base_url}/api/upload");
+    let send_res = client
+        .put(&url)
+        .headers(headers)
+        .body(Body::wrap_stream(chunk_stream))
+        .send()
+        .await;
+
+    let resp = match send_res {
+        Ok(r) => r,
+        Err(err) => {
+            if cancel_flag.load(Ordering::SeqCst) {
+                return Err(AppError::Cancelled);
+            }
+            return Err(AppError::Network(format!(
+                "上传 {} 失败: {err}",
+                item.display_name
+            )));
+        }
+    };
+
+    let status = resp.status();
+    check_lan_auth_status(status)?;
+    if !status.is_success() {
+        return Err(AppError::Network(format!(
+            "上传 {} 失败（状态码 {status}）",
+            item.display_name
+        )));
+    }
+
+    files_done_shared.fetch_add(1, Ordering::SeqCst);
+    Ok(item.display_name)
+}
+
+// ============================================================================
+// Comprehensive Offline Unit Tests (Ephemeral Loopback UDP + Mock TCP `:28920`)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+    use tokio::io::AsyncWriteExt as _;
+    use tokio::net::TcpListener;
+
+    use crate::audio::scanner::LibraryService;
+    use crate::audio::AudioService;
+    use crate::dap::DapService;
+    use crate::models::{DapSyncRequest, LanPairRequest, LocalAlbum, LocalTrack};
+
+    #[derive(Clone)]
+    struct MockLanServerState {
+        expected_pin: String,
+        device_id: String,
+        device_name: String,
+        free_bytes: u64,
+        total_bytes: u64,
+        target_dir: Option<String>,
+        protocol_version: u32,
+        library_status: u16,
+        library_json: String,
+        diff_mode: String, // "android_v4" | "array" | "missing_obj" | "need_upload_obj"
+        existing_rel_paths: Arc<Mutex<HashSet<String>>>,
+        last_diff_request: Arc<Mutex<Option<serde_json::Value>>>,
+        uploaded_files: Arc<Mutex<Vec<(String, usize, Vec<u8>)>>>,
+        upload_chunk_delay_ms: u64,
+        album_details: Arc<Mutex<HashMap<String, String>>>,
+        cover_bytes: Arc<Mutex<HashMap<String, (Vec<u8>, String)>>>,
+        playlists_sync_enabled: bool,
+        received_playlists_sync: Arc<Mutex<Vec<serde_json::Value>>>,
+        favorites_sync_enabled: bool,
+        favorites_response_json: String,
+        received_favorites_sync: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+
+    impl MockLanServerState {
+        fn new(pin: &str) -> Self {
+            Self {
+                expected_pin: pin.to_string(),
+                device_id: "fiio-m21-wifi".to_string(),
+                device_name: "FiiO M21 Wireless".to_string(),
+                free_bytes: 256_000_000_000,
+                total_bytes: 512_000_000_000,
+                target_dir: Some("/storage/emulated/0/Music".to_string()),
+                protocol_version: 4,
+                library_status: 200,
+                library_json: r#"{
+                    "ok": true,
+                    "protocolVersion": 4,
+                    "targetDir": "/storage/emulated/0/Music",
+                    "albums": [
+                        {
+                            "id": "alb-1",
+                            "title": "Kind of Blue",
+                            "artist": "Miles Davis",
+                            "folderName": "Miles Davis - Kind of Blue [24-96]",
+                            "relativeDir": "Miles Davis - Kind of Blue [24-96]",
+                            "relativePath": "Miles Davis - Kind of Blue [24-96]",
+                            "folderPath": "/storage/emulated/0/Music/Miles Davis - Kind of Blue [24-96]",
+                            "formatSpec": "FLAC · 24-bit / 96 kHz",
+                            "formatBadge": "FLAC · 24-bit / 96 kHz",
+                            "hasCover": true,
+                            "trackCount": 1,
+                            "tracks": [
+                                {
+                                    "id": "trk-1",
+                                    "title": "So What",
+                                    "artist": "Miles Davis",
+                                    "fileName": "01 - So What.flac",
+                                    "relativePath": "Miles Davis - Kind of Blue [24-96]/01 - So What.flac",
+                                    "trackNo": 1,
+                                    "sizeBytes": 42000000,
+                                    "sampleRate": 96000,
+                                    "bitDepth": 24,
+                                    "durationSecs": 562.0
+                                }
+                            ]
+                        }
+                    ],
+                    "tracks": []
+                }"#
+                .to_string(),
+                diff_mode: "android_v4".to_string(),
+                existing_rel_paths: Arc::new(Mutex::new(HashSet::new())),
+                last_diff_request: Arc::new(Mutex::new(None)),
+                uploaded_files: Arc::new(Mutex::new(Vec::new())),
+                upload_chunk_delay_ms: 0,
+                album_details: Arc::new(Mutex::new(HashMap::new())),
+                cover_bytes: Arc::new(Mutex::new(HashMap::new())),
+                playlists_sync_enabled: false,
+                received_playlists_sync: Arc::new(Mutex::new(Vec::new())),
+                favorites_sync_enabled: false,
+                favorites_response_json: r#"{"ok":true,"addedTracks":0,"addedAlbums":0,"tracks":[],"albums":[]}"#.to_string(),
+                received_favorites_sync: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    fn extract_mock_query_param(query: &str, key: &str) -> Option<String> {
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == key {
+                    return urlencoding::decode(v).ok().map(|c| c.into_owned());
+                }
+            }
+        }
+        None
+    }
+
+    async fn spawn_mock_lan_server(
+        state: MockLanServerState,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock tcp server");
+        let port = listener.local_addr().expect("mock tcp local addr").port();
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = state.clone();
+                tokio::spawn(async move {
+                    let _ = handle_mock_http_conn(&mut stream, st).await;
+                });
+            }
+        });
+
+        (port, handle)
+    }
+
+    async fn handle_mock_http_conn(
+        stream: &mut tokio::net::TcpStream,
+        state: MockLanServerState,
+    ) -> std::io::Result<()> {
+        let mut header_buf = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 1024];
+        let header_end;
+        loop {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            header_buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = header_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+            if header_buf.len() > 64 * 1024 {
+                return Ok(());
+            }
+        }
+
+        let header_text = String::from_utf8_lossy(&header_buf[..header_end]).to_string();
+        let mut lines = header_text.lines();
+        let req_line = lines.next().unwrap_or("");
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let raw_target = parts.next().unwrap_or("/");
+        let (path, query) = match raw_target.split_once('?') {
+            Some((p, q)) => (p, q),
+            None => (raw_target, ""),
+        };
+
+        let mut headers: HashMap<String, String> = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+
+        let provided_pin = headers
+            .get("x-hires-pin")
+            .cloned()
+            .or_else(|| extract_mock_query_param(query, "pin"))
+            .unwrap_or_default();
+        if provided_pin != state.expected_pin {
+            write_http_response(stream, 401, r#"{"error":"invalid pin"}"#).await?;
+            return Ok(());
+        }
+
+        let content_length: usize = headers
+            .get("content-length")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+
+        let mut body = header_buf[header_end..].to_vec();
+        if content_length > 0 {
+            let mut read_buf = [0u8; 16 * 1024];
+            while body.len() < content_length {
+                if state.upload_chunk_delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(state.upload_chunk_delay_ms)).await;
+                }
+                let to_read = (content_length - body.len()).min(read_buf.len());
+                let n = stream.read(&mut read_buf[..to_read]).await?;
+                if n == 0 {
+                    // Client cancelled mid-upload!
+                    return Ok(());
+                }
+                body.extend_from_slice(&read_buf[..n]);
+            }
+        }
+
+        match (method, path) {
+            ("GET", "/api/status") => {
+                let mut payload = serde_json::json!({
+                    "deviceId": state.device_id,
+                    "deviceName": state.device_name,
+                    "freeBytes": state.free_bytes,
+                    "totalBytes": state.total_bytes,
+                    "protocolVersion": state.protocol_version,
+                });
+                if let Some(ref td) = state.target_dir {
+                    payload["targetMusicDir"] = serde_json::json!(td);
+                    payload["targetDir"] = serde_json::json!(td);
+                }
+                write_http_response(stream, 200, &payload.to_string()).await?;
+            }
+            ("GET", "/api/library") => {
+                if state.library_status == 200 {
+                    write_http_response(stream, 200, &state.library_json).await?;
+                } else {
+                    write_http_response(stream, state.library_status, r#"{"error":"not supported"}"#)
+                        .await?;
+                }
+            }
+            ("GET", "/api/album") => {
+                let req_id = extract_mock_query_param(query, "id").unwrap_or_default();
+                let found = state.album_details.lock().unwrap().get(&req_id).cloned();
+                match found {
+                    Some(json) => write_http_response(stream, 200, &json).await?,
+                    None => write_http_response(stream, 404, r#"{"error":"album not found"}"#).await?,
+                }
+            }
+            ("GET", "/api/cover") => {
+                let req_id = extract_mock_query_param(query, "albumId").unwrap_or_default();
+                let found = state.cover_bytes.lock().unwrap().get(&req_id).cloned();
+                match found {
+                    Some((bytes, mime)) => {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        );
+                        stream.write_all(hdr.as_bytes()).await?;
+                        stream.write_all(&bytes).await?;
+                        stream.flush().await?;
+                    }
+                    None => {
+                        write_http_response(stream, 404, r#"{"error":"cover not found"}"#).await?;
+                    }
+                }
+            }
+            ("POST", "/api/diff") => {
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                *state.last_diff_request.lock().unwrap() = Some(parsed.clone());
+
+                let files_arr = parsed
+                    .get("files")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut existing_count: u32 = 0;
+                let missing = {
+                    let existing = state.existing_rel_paths.lock().unwrap();
+                    let mut list = Vec::new();
+                    for item in files_arr {
+                        if let Some(rel) = item.get("rel").and_then(|v| v.as_str()) {
+                            if existing.contains(rel) {
+                                existing_count += 1;
+                            } else {
+                                list.push(rel.to_string());
+                            }
+                        }
+                    }
+                    list
+                };
+                let resp_json = match state.diff_mode.as_str() {
+                    "array" => serde_json::to_string(&missing).unwrap(),
+                    "need_upload_obj" => {
+                        serde_json::json!({ "needUpload": missing }).to_string()
+                    }
+                    "missing_obj" => serde_json::json!({ "missing": missing }).to_string(),
+                    _ => serde_json::json!({
+                        "missingAlbums": [],
+                        "missingFiles": missing,
+                        "invalidFiles": [],
+                        "existingCount": existing_count,
+                        "targetDir": state.target_dir.clone().unwrap_or_default(),
+                    })
+                    .to_string(),
+                };
+                write_http_response(stream, 200, &resp_json).await?;
+            }
+            ("POST", "/api/playlists/sync") => {
+                if !state.playlists_sync_enabled {
+                    write_http_response(stream, 404, r#"{"error":"not supported"}"#).await?;
+                } else {
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                    let track_cnt = parsed
+                        .get("tracks")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    let name = parsed
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Playlist")
+                        .to_string();
+                    state.received_playlists_sync.lock().unwrap().push(parsed);
+                    let resp = serde_json::json!({
+                        "ok": true,
+                        "syncedPlaylists": [{
+                            "id": "pl-remote-1",
+                            "name": name,
+                            "trackCount": track_cnt,
+                            "matchedTracks": track_cnt,
+                            "unmatchedTracks": 0,
+                            "unmatched": []
+                        }]
+                    });
+                    write_http_response(stream, 200, &resp.to_string()).await?;
+                }
+            }
+            ("POST", "/api/favorites/sync") => {
+                if !state.favorites_sync_enabled {
+                    write_http_response(stream, 404, r#"{"error":"not supported"}"#).await?;
+                } else {
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                    state.received_favorites_sync.lock().unwrap().push(parsed);
+                    write_http_response(stream, 200, &state.favorites_response_json).await?;
+                }
+            }
+            ("PUT", "/api/upload") => {
+                let raw_rel = headers.get("x-hires-rel").cloned().unwrap_or_default();
+                state
+                    .uploaded_files
+                    .lock()
+                    .unwrap()
+                    .push((raw_rel, content_length, body));
+                write_http_response(stream, 200, r#"{"ok":true}"#).await?;
+            }
+            _ => {
+                write_http_response(stream, 404, r#"{"error":"not found"}"#).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn write_http_response(
+        stream: &mut tokio::net::TcpStream,
+        status: u16,
+        body: &str,
+    ) -> std::io::Result<()> {
+        let reason = match status {
+            200 => "OK",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            501 => "Not Implemented",
+            _ => "Error",
+        };
+        let resp = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).await?;
+        stream.flush().await
+    }
+
+    #[test]
+    fn pairing_store_roundtrip_and_canonical_ids() {
+        let db = Database::new_in_memory().unwrap();
+        assert!(load_saved_lan_endpoints(&db).is_empty());
+        assert_eq!(canonical_lan_device_id("m21-wifi"), "lan::m21-wifi");
+        assert_eq!(canonical_lan_device_id("lan::m21-wifi"), "lan::m21-wifi");
+
+        let ep = SavedLanEndpoint {
+            device_id: "m21-wifi".to_string(),
+            device_name: "FiiO M21".to_string(),
+            last_ip: "192.168.1.88".to_string(),
+            port: 28920,
+            pin: "4829".to_string(),
+            paired_at: 1_700_000_000,
+        };
+        upsert_saved_lan_endpoint(&db, ep).unwrap();
+        let loaded = load_saved_lan_endpoints(&db);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].device_id, "lan::m21-wifi");
+        assert_eq!(loaded[0].pin, "4829");
+
+        remove_saved_lan_endpoint(&db, "lan::m21-wifi").unwrap();
+        assert!(load_saved_lan_endpoints(&db).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn udp_discovery_and_saved_ap_isolation_probe() {
+        // 1) Ephemeral 127.0.0.1:0 UDP responder answering HIRESDESK_DISCOVER_V1 -> HIRESDESK_DAP_V1
+        let responder = UdpSocket::bind("127.0.0.1:0").expect("bind udp responder");
+        let udp_port = responder.local_addr().unwrap().port();
+        responder
+            .set_read_timeout(Some(Duration::from_millis(1200)))
+            .unwrap();
+
+        let udp_thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            if let Ok((n, src)) = responder.recv_from(&mut buf) {
+                if &buf[..n] == LAN_DISCOVERY_MAGIC {
+                    let beacon = r#"{"magic":"HIRESDESK_DAP_V1","deviceName":"FiiO M21 UDP","deviceId":"m21-udp-01","httpPort":28920,"protocolVersion":4}"#;
+                    let _ = responder.send_to(beacon.as_bytes(), src);
+                }
+            }
+        });
+
+        // 2) Saved endpoint on a separate mock TCP port (simulating AP-isolated router where UDP didn't reach it)
+        let mut ap_state = MockLanServerState::new("2468");
+        ap_state.device_id = "m21-ap-isolated".to_string();
+        ap_state.device_name = "FiiO M21 AP Probe".to_string();
+        let (http_port, server_handle) = spawn_mock_lan_server(ap_state).await;
+
+        let saved = vec![
+            SavedLanEndpoint {
+                device_id: "lan::m21-udp-01".to_string(),
+                device_name: "FiiO M21 UDP".to_string(),
+                last_ip: "127.0.0.1".to_string(),
+                port: 28920,
+                pin: "1234".to_string(),
+                paired_at: 100,
+            },
+            SavedLanEndpoint {
+                device_id: "lan::m21-ap-isolated".to_string(),
+                device_name: "FiiO M21 AP Probe".to_string(),
+                last_ip: "127.0.0.1".to_string(),
+                port: http_port,
+                pin: "2468".to_string(),
+                paired_at: 100,
+            },
+        ];
+
+        let discovered = discover_lan_daps_on_port(&saved, udp_port, Duration::from_millis(550));
+        let _ = udp_thread.join();
+        server_handle.abort();
+
+        let udp_hit = discovered
+            .iter()
+            .find(|d| d.device_id == "lan::m21-udp-01")
+            .expect("UDP beacon must be discovered");
+        assert_eq!(udp_hit.device_name, "FiiO M21 UDP");
+        assert_eq!(udp_hit.http_port, 28920);
+        assert_eq!(udp_hit.protocol_version, 4);
+        assert!(udp_hit.paired);
+
+        let ap_hit = discovered
+            .iter()
+            .find(|d| d.device_id == "lan::m21-ap-isolated")
+            .expect("saved paired endpoint must be discovered via HTTP fallback");
+        assert_eq!(ap_hit.device_name, "FiiO M21 AP Probe");
+        assert_eq!(ap_hit.http_port, http_port);
+        assert!(ap_hit.paired);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn http_status_auth_library_404_fallback_and_diff_shapes() {
+        let mut state = MockLanServerState::new("7788");
+        state.diff_mode = "missing_obj".to_string();
+        state
+            .existing_rel_paths
+            .lock()
+            .unwrap()
+            .insert("Music/Album A/01.flac".to_string());
+        let (port, handle) = spawn_mock_lan_server(state.clone()).await;
+
+        // 401 -> AppError::LanPinRequired
+        let bad_pin = fetch_lan_status("127.0.0.1", port, "0000", None, None, None);
+        assert!(matches!(bad_pin, Err(AppError::LanPinRequired(_))));
+
+        // Valid GET /api/status
+        let status_info = fetch_lan_status("127.0.0.1", port, "7788", None, None, None)
+            .expect("GET /api/status should succeed");
+        assert_eq!(status_info.device.transport, DapTransport::LanWifi);
+        assert_eq!(status_info.device.device_id, "lan::fiio-m21-wifi");
+        assert_eq!(
+            status_info.target_dir.as_deref(),
+            Some("/storage/emulated/0/Music")
+        );
+        assert_eq!(status_info.protocol_version, 4);
+        assert_eq!(status_info.device.storages[0].storage_id, LAN_STORAGE_ID);
+        assert_eq!(status_info.device.storages[0].free_bytes, 256_000_000_000);
+
+        let ep = SavedLanEndpoint {
+            device_id: status_info.device.device_id.clone(),
+            device_name: status_info.device.name.clone(),
+            last_ip: "127.0.0.1".to_string(),
+            port,
+            pin: "7788".to_string(),
+            paired_at: Utc::now().timestamp(),
+        };
+
+        // Valid GET /api/library
+        let (albums, tracks) =
+            scan_lan_library(&status_info.device, &ep, &HashMap::new()).expect("scan_lan_library");
+        assert_eq!(albums.len(), 1);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(albums[0].title, "Kind of Blue");
+        assert_eq!(
+            decode_lan_album_object_id(&albums[0].folder_object_id),
+            Some((
+                "alb-1".to_string(),
+                "Miles Davis - Kind of Blue [24-96]".to_string()
+            ))
+        );
+        assert_eq!(
+            decode_lan_track_object_id(&tracks[0].object_id),
+            Some((
+                "trk-1".to_string(),
+                "Miles Davis - Kind of Blue [24-96]/01 - So What.flac".to_string()
+            ))
+        );
+        assert_eq!(tracks[0].sample_rate, 96_000);
+        assert!(!tracks[0].can_delete);
+
+        // POST /api/diff with legacy {"missing":[...]} fallback
+        let tmp = TempDir::new().unwrap();
+        let f1 = tmp.path().join("01.flac");
+        let f2 = tmp.path().join("02.flac");
+        std::fs::write(&f1, b"aaa").unwrap();
+        std::fs::write(&f2, b"bbbb").unwrap();
+        let items = vec![
+            SyncFileItem {
+                src_path: f1.clone(),
+                rel_path: "01.flac".to_string(),
+                size_bytes: 3,
+            },
+            SyncFileItem {
+                src_path: f2.clone(),
+                rel_path: "02.flac".to_string(),
+                size_bytes: 4,
+            },
+        ];
+        let (needed, skipped) = diff_lan_files_async(&ep, "Music/Album A", &items)
+            .await
+            .expect("diff should succeed");
+        assert_eq!(skipped, 1);
+        assert_eq!(needed.len(), 1);
+        assert_eq!(needed[0].rel_path, "02.flac");
+        handle.abort();
+
+        // Test 404 fallback on GET /api/library + Vec<String> diff shape
+        let mut legacy_state = MockLanServerState::new("7788");
+        legacy_state.library_status = 404;
+        legacy_state.diff_mode = "array".to_string();
+        let (port2, handle2) = spawn_mock_lan_server(legacy_state).await;
+        let ep2 = SavedLanEndpoint {
+            port: port2,
+            ..ep.clone()
+        };
+        let (empty_albums, empty_tracks) =
+            scan_lan_library(&status_info.device, &ep2, &HashMap::new())
+                .expect("404 /api/library should fall back to empty cleanly");
+        assert!(empty_albums.is_empty());
+        assert!(empty_tracks.is_empty());
+
+        let (needed2, skipped2) = diff_lan_files_async(&ep2, "Music/Album A", &items)
+            .await
+            .expect("array diff response should parse");
+        assert_eq!(skipped2, 0);
+        assert_eq!(needed2.len(), 2);
+        handle2.abort();
+
+        // Test {"needUpload":[...]} diff shape
+        let mut nu_state = MockLanServerState::new("7788");
+        nu_state.diff_mode = "need_upload_obj".to_string();
+        nu_state
+            .existing_rel_paths
+            .lock()
+            .unwrap()
+            .insert("Music/Album A/02.flac".to_string());
+        let (port3, handle3) = spawn_mock_lan_server(nu_state).await;
+        let ep3 = SavedLanEndpoint {
+            port: port3,
+            ..ep
+        };
+        let (needed3, skipped3) = diff_lan_files_async(&ep3, "Music/Album A", &items)
+            .await
+            .expect("needUpload diff response should parse");
+        assert_eq!(skipped3, 1);
+        assert_eq!(needed3.len(), 1);
+        assert_eq!(needed3[0].rel_path, "01.flac");
+        handle3.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn chunked_64kib_upload_utf8_header_and_mid_transfer_cancel() {
+        let state = MockLanServerState::new("5566");
+        let (port, handle) = spawn_mock_lan_server(state.clone()).await;
+
+        let tmp = TempDir::new().unwrap();
+        // >128 KiB payload (200 KiB + 321 bytes = 4 chunks: 64K + 64K + 64K + 8.3K)
+        let payload_len = 200 * 1024 + 321;
+        let payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
+        let audio_file = tmp.path().join("01 富士山下.flac");
+        std::fs::write(&audio_file, &payload).unwrap();
+
+        let ep = SavedLanEndpoint {
+            device_id: "lan::fiio-m21-wifi".to_string(),
+            device_name: "FiiO M21 Wireless".to_string(),
+            last_ip: "127.0.0.1".to_string(),
+            port,
+            pin: "5566".to_string(),
+            paired_at: Utc::now().timestamp(),
+        };
+
+        let items = vec![SyncFileItem {
+            src_path: audio_file.clone(),
+            rel_path: "01 富士山下.flac".to_string(),
+            size_bytes: payload.len() as u64,
+        }];
+
+        let progress_bytes: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+        let pb_clone = Arc::clone(&progress_bytes);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let (copied, skipped, bytes) = sync_files_to_lan(
+            &ep,
+            "陈奕迅 - H3M",
+            &items,
+            false,
+            Some(1024 * 1024 * 1024),
+            cancel_flag,
+            move |_fname, _done, transferred| {
+                pb_clone.lock().unwrap().push(transferred);
+            },
+        )
+        .expect("chunked upload should succeed");
+
+        assert_eq!(copied, 1);
+        assert_eq!(skipped, 0);
+        assert_eq!(bytes, payload.len() as u64);
+
+        // Verify 64 KiB streaming increments (at least 3 intermediate chunk reports before full EOF)
+        let recorded = progress_bytes.lock().unwrap();
+        assert!(
+            recorded.iter().any(|&b| b == LAN_UPLOAD_CHUNK_BYTES as u64),
+            "expected first 64 KiB chunk progress report, got: {:?}",
+            *recorded
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|&b| b == (LAN_UPLOAD_CHUNK_BYTES * 2) as u64),
+            "expected second 64 KiB chunk progress report, got: {:?}",
+            *recorded
+        );
+        drop(recorded);
+
+        // Verify X-HiRes-Rel UTF-8 URL encoding and exact uploaded bytes
+        let uploaded = state.uploaded_files.lock().unwrap();
+        assert_eq!(uploaded.len(), 1);
+        let expected_rel = "陈奕迅 - H3M/01 富士山下.flac";
+        let expected_encoded = urlencoding::encode(expected_rel);
+        assert_eq!(uploaded[0].0, expected_encoded.as_ref());
+        assert_eq!(uploaded[0].1, payload.len());
+        assert_eq!(uploaded[0].2, payload);
+        drop(uploaded);
+        handle.abort();
+
+        // Mid-transfer cancellation test: 2 MiB file + throttled server so cancel fires on chunk 1
+        let mut slow_state = MockLanServerState::new("5566");
+        slow_state.upload_chunk_delay_ms = 20;
+        let (slow_port, slow_handle) = spawn_mock_lan_server(slow_state.clone()).await;
+        let slow_ep = SavedLanEndpoint {
+            port: slow_port,
+            ..ep
+        };
+
+        let large_file = tmp.path().join("02 大文件.flac");
+        let large_data = vec![0x5Au8; 2 * 1024 * 1024];
+        std::fs::write(&large_file, &large_data).unwrap();
+        let cancel_items = vec![SyncFileItem {
+            src_path: large_file,
+            rel_path: "02 大文件.flac".to_string(),
+            size_bytes: large_data.len() as u64,
+        }];
+
+        let mid_cancel = Arc::new(AtomicBool::new(false));
+        let mid_cancel_cb = Arc::clone(&mid_cancel);
+        let cancel_res = sync_files_to_lan(
+            &slow_ep,
+            "CancelTest",
+            &cancel_items,
+            true,
+            None,
+            mid_cancel,
+            move |_fname, _done, transferred| {
+                if transferred >= LAN_UPLOAD_CHUNK_BYTES as u64 {
+                    mid_cancel_cb.store(true, Ordering::SeqCst);
+                }
+            },
+        );
+        slow_handle.abort();
+
+        assert!(
+            matches!(cancel_res, Err(AppError::Cancelled)),
+            "mid-transfer cancellation must return AppError::Cancelled, got: {cancel_res:?}"
+        );
+        assert!(
+            slow_state.uploaded_files.lock().unwrap().is_empty(),
+            "cancelled upload must not complete on server"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pair_disconnect_and_sync_playlist_to_lan_player_with_404_upload_fallback() {
+        let state = MockLanServerState::new("1357");
+        let (port, handle) = spawn_mock_lan_server(state.clone()).await;
+
+        let tmp = TempDir::new().unwrap();
+        let album_dir = tmp.path().join("Miles Davis - Kind of Blue");
+        std::fs::create_dir_all(&album_dir).unwrap();
+        let track_path = album_dir.join("01 - So What.flac");
+        std::fs::write(&track_path, vec![0xABu8; 70 * 1024]).unwrap();
+
+        let db = Database::new_in_memory().unwrap();
+        let album = LocalAlbum {
+            id: "alb-local-1".to_string(),
+            title: "Kind of Blue".to_string(),
+            artist: "Miles Davis".to_string(),
+            format_badge: "FLAC · 24-bit / 96 kHz".to_string(),
+            sample_rate: 96_000,
+            bit_depth: 24,
+            cover_path: None,
+            cover_updated_at: 0,
+            folder_path: album_dir.to_string_lossy().into_owned(),
+            track_count: 1,
+            total_duration_secs: 562.0,
+            is_favorite: false,
+            added_at: 100,
+        };
+        db.upsert_local_album(&album).unwrap();
+        db.replace_album_tracks(
+            &album.id,
+            &[LocalTrack {
+                id: "trk-local-1".to_string(),
+                album_id: album.id.clone(),
+                disc_no: 1,
+                track_no: 1,
+                title: "So What".to_string(),
+                artist: "Miles Davis".to_string(),
+                file_path: track_path.to_string_lossy().into_owned(),
+                cue_path: None,
+                start_secs: 0.0,
+                end_secs: None,
+                duration_secs: 562.0,
+                format: "FLAC".to_string(),
+                sample_rate: 96_000,
+                bit_depth: 24,
+                channels: 2,
+                bitrate_kbps: 2800,
+                is_favorite: false,
+                cover_path: None,
+            }],
+        )
+        .unwrap();
+
+        let pl = db.create_playlist("深夜爵士").unwrap();
+        db.add_to_playlist(&pl.id, "trk-local-1").unwrap();
+
+        let library = LibraryService::with_covers_dir(db.clone(), tmp.path().join("covers"));
+        let audio = Arc::new(AudioService::new(db.clone()));
+        let dap = DapService::with_cache_dir(db.clone(), library, audio, tmp.path().join("cache"));
+
+        // Pair with wrong PIN -> LanPinRequired
+        let bad_pair = dap.pair_lan_device(LanPairRequest {
+            ip: "127.0.0.1".to_string(),
+            port: Some(port),
+            pin: "9999".to_string(),
+            device_name: None,
+        });
+        assert!(matches!(bad_pair, Err(AppError::LanPinRequired(_))));
+
+        // Pair with valid PIN
+        let snap = dap
+            .pair_lan_device(LanPairRequest {
+                ip: "127.0.0.1".to_string(),
+                port: Some(port),
+                pin: "1357".to_string(),
+                device_name: None,
+            })
+            .expect("pair_lan_device should succeed");
+        let dev = snap.device.expect("paired device should be active");
+        assert_eq!(dev.transport, DapTransport::LanWifi);
+        assert_eq!(dev.device_id, "lan::fiio-m21-wifi");
+
+        // Sync playlist to paired wireless DAP (server returns 404 on /api/playlists/sync -> PUT /api/upload fallback, no double Music/)
+        let sync_res = dap
+            .sync_playlist_to_player(&pl.id, Some(&dev.device_id))
+            .expect("sync_playlist_to_player should succeed");
+        assert_eq!(sync_res.files_copied, 2); // 1 audio track + 1 .m3u8 playlist
+
+        let uploaded = state.uploaded_files.lock().unwrap();
+        assert_eq!(uploaded.len(), 2);
+        let m3u_entry = uploaded
+            .iter()
+            .find(|(rel, _, _)| rel.ends_with(".m3u8"))
+            .expect("uploaded playlist .m3u8 must exist");
+        let m3u_rel = urlencoding::decode(&m3u_entry.0).unwrap().into_owned();
+        assert_eq!(m3u_rel, "Playlists/深夜爵士.m3u8");
+        let m3u_text = String::from_utf8(m3u_entry.2.clone()).unwrap();
+        assert!(m3u_text.starts_with("#EXTM3U\n"));
+        assert!(m3u_text.contains("#PLAYLIST:深夜爵士\n"));
+        assert!(m3u_text.contains("../Miles Davis - Kind of Blue/01 - So What.flac\n"));
+        drop(uploaded);
+
+        // Disconnect wireless DAP removes it cleanly (safe even if a physical USB DAP is attached)
+        let after_disc = dap
+            .disconnect_lan_device(&dev.device_id)
+            .expect("disconnect_lan_device should succeed");
+        assert!(
+            after_disc
+                .device
+                .as_ref()
+                .is_none_or(|d| d.device_id != dev.device_id)
+        );
+        assert!(
+            !after_disc
+                .available_devices
+                .iter()
+                .any(|d| d.device_id == dev.device_id)
+        );
+        assert!(load_saved_lan_endpoints(&db).is_empty());
+
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v9_post_diff_wire_exfat_sanitization_and_no_double_music_prefix() {
+        // Pure helper assertions for exFAT sanitization and double-prefix avoidance
+        assert_eq!(
+            sanitize_exfat_rel_path(r#"Mahler: Sym 5/01? "Adagietto"*<1>|2.flac"#),
+            "Mahler_ Sym 5/01_ _Adagietto___1__2.flac"
+        );
+        assert_eq!(
+            resolve_lan_sync_root_dir("Music", Some("/storage/1234-5678/Music")),
+            ""
+        );
+        assert_eq!(
+            resolve_lan_sync_root_dir("Music/Classical", Some("/storage/1234-5678/Music")),
+            "Classical"
+        );
+        assert_eq!(
+            resolve_lan_sync_root_dir("Music", Some("/storage/1234-5678/HiRes")),
+            ""
+        );
+        assert_eq!(
+            resolve_lan_sync_root_dir("DSD", Some("/storage/1234-5678/Music")),
+            "DSD"
+        );
+        assert_eq!(resolve_lan_sync_root_dir("Music", None), "Music");
+
+        let state = MockLanServerState::new("4242");
+        state
+            .existing_rel_paths
+            .lock()
+            .unwrap()
+            .insert("Mahler_ Symphony No. 5/01_ Part I_.flac".to_string());
+        let (port, handle) = spawn_mock_lan_server(state.clone()).await;
+
+        let tmp = TempDir::new().unwrap();
+        let f1 = tmp.path().join("track1.flac");
+        let f2 = tmp.path().join("track2.flac");
+        std::fs::write(&f1, b"11111").unwrap();
+        std::fs::write(&f2, b"22222222").unwrap();
+
+        let ep = SavedLanEndpoint {
+            device_id: "lan::fiio-m21-wifi".to_string(),
+            device_name: "FiiO M21 Wireless".to_string(),
+            last_ip: "127.0.0.1".to_string(),
+            port,
+            pin: "4242".to_string(),
+            paired_at: Utc::now().timestamp(),
+        };
+
+        let items = vec![
+            SyncFileItem {
+                src_path: f1.clone(),
+                rel_path: "01: Part I?.flac".to_string(),
+                size_bytes: 5,
+            },
+            SyncFileItem {
+                src_path: f2.clone(),
+                rel_path: "02: Part II*.flac".to_string(),
+                size_bytes: 8,
+            },
+        ];
+
+        let (needed, skipped) = diff_lan_files_async(&ep, "Mahler: Symphony No. 5", &items)
+            .await
+            .expect("Android v4 POST /api/diff should succeed");
+        assert_eq!(skipped, 1);
+        assert_eq!(needed.len(), 1);
+        assert_eq!(needed[0].rel_path, "02: Part II*.flac");
+
+        // Verify exact Android wire request body: {"albums": [], "files": [{"rel": ..., "size": ...}]}
+        let captured = state
+            .last_diff_request
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("mock must capture POST /api/diff body");
+        assert_eq!(captured["albums"], serde_json::json!([]));
+        assert_eq!(
+            captured["files"],
+            serde_json::json!([
+                { "rel": "Mahler_ Symphony No. 5/01_ Part I_.flac", "size": 5 },
+                { "rel": "Mahler_ Symphony No. 5/02_ Part II_.flac", "size": 8 }
+            ])
+        );
+
+        // Full DapService::sync_to_player test verifying NO double `Music/` prefix when targetDir is `/storage/emulated/0/Music`
+        let album_dir = tmp.path().join("Bill Evans - Waltz for Debby");
+        std::fs::create_dir_all(&album_dir).unwrap();
+        let audio_path = album_dir.join("01 - My Foolish Heart.flac");
+        std::fs::write(&audio_path, b"fLaC_payload_bytes").unwrap();
+
+        let db = Database::new_in_memory().unwrap();
+        let library = LibraryService::with_covers_dir(db.clone(), tmp.path().join("covers"));
+        let audio = Arc::new(AudioService::new(db.clone()));
+        let dap = DapService::with_cache_dir(db.clone(), library, audio, tmp.path().join("cache"));
+
+        let snap = dap
+            .pair_lan_device(LanPairRequest {
+                ip: "127.0.0.1".to_string(),
+                port: Some(port),
+                pin: "4242".to_string(),
+                device_name: None,
+            })
+            .expect("pair LAN DAP");
+        let dev = snap.device.unwrap();
+
+        let sync_res = dap
+            .sync_to_player(DapSyncRequest {
+                device_id: Some(dev.device_id.clone()),
+                storage_id: None,
+                target_root_dir: Some("Music".to_string()),
+                local_album_id: None,
+                local_track_ids: None,
+                download_task_id: None,
+                local_paths: Some(vec![album_dir.to_string_lossy().into_owned()]),
+                dest_subfolder_name: None,
+                overwrite_existing: false,
+            })
+            .expect("LAN album sync should succeed without double Music/ prefix");
+        assert_eq!(sync_res.files_copied, 1);
+
+        let uploaded = state.uploaded_files.lock().unwrap();
+        assert_eq!(uploaded.len(), 1);
+        let decoded_rel = urlencoding::decode(&uploaded[0].0).unwrap().into_owned();
+        assert_eq!(
+            decoded_rel,
+            "Bill Evans - Waltz for Debby/01 - My Foolish Heart.flac"
+        );
+        assert!(
+            !decoded_rel.starts_with("Music/"),
+            "must never double-prepend Music/ when remote targetDir already points to Music root"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v9_get_album_lazy_tracks_raw_ids_and_direct_stream_local_track() {
+        // Roundtrip encode/decode checks
+        let enc_alb = encode_lan_album_object_id("raw-alb-99", "Jazz/Miles Davis - Sketches");
+        assert_eq!(enc_alb, "lan_album::raw-alb-99::Jazz/Miles Davis - Sketches");
+        assert_eq!(
+            decode_lan_album_object_id(&enc_alb),
+            Some((
+                "raw-alb-99".to_string(),
+                "Jazz/Miles Davis - Sketches".to_string()
+            ))
+        );
+        let enc_trk = encode_lan_track_object_id("raw-trk-77", "Jazz/01 Concierto.flac");
+        assert_eq!(enc_trk, "lan_track::raw-trk-77::Jazz/01 Concierto.flac");
+        assert_eq!(
+            decode_lan_track_object_id(&enc_trk),
+            Some((
+                "raw-trk-77".to_string(),
+                "Jazz/01 Concierto.flac".to_string()
+            ))
+        );
+
+        let mut state = MockLanServerState::new("3690");
+        // Lightweight Android v4 /api/library response with empty tracks!
+        state.library_json = r#"{
+            "ok": true,
+            "protocolVersion": 4,
+            "targetDir": "/storage/emulated/0/Music",
+            "albumCount": 1,
+            "trackCount": 2,
+            "albums": [
+                {
+                    "id": "android-alb-uuid-1",
+                    "title": "Blue Train",
+                    "artist": "John Coltrane",
+                    "folderName": "John Coltrane - Blue Train",
+                    "relativeDir": "John Coltrane - Blue Train",
+                    "relativePath": "John Coltrane - Blue Train",
+                    "folderPath": "/storage/emulated/0/Music/John Coltrane - Blue Train",
+                    "formatSpec": "FLAC · 24-bit / 192 kHz",
+                    "formatBadge": "FLAC 24/192",
+                    "sampleRate": 192000,
+                    "bitDepth": 24,
+                    "trackCount": 2,
+                    "totalBytes": 180000000,
+                    "totalDurationSecs": 1200.0,
+                    "hasCover": false
+                }
+            ]
+        }"#
+        .to_string();
+
+        state.album_details.lock().unwrap().insert(
+            "android-alb-uuid-1".to_string(),
+            r#"{
+                "ok": true,
+                "album": {
+                    "id": "android-alb-uuid-1",
+                    "title": "Blue Train",
+                    "artist": "John Coltrane",
+                    "relativeDir": "John Coltrane - Blue Train",
+                    "relativePath": "John Coltrane - Blue Train"
+                },
+                "tracks": [
+                    {
+                        "id": "android-trk-uuid-1",
+                        "albumId": "android-alb-uuid-1",
+                        "title": "Blue Train",
+                        "artist": "John Coltrane",
+                        "album": "Blue Train",
+                        "discNo": 1,
+                        "trackNo": 1,
+                        "fileName": "01 Blue Train.flac",
+                        "relativePath": "John Coltrane - Blue Train/01 Blue Train.flac",
+                        "format": "FLAC",
+                        "sampleRate": 192000,
+                        "bitDepth": 24,
+                        "channels": 2,
+                        "bitrateKbps": 5400,
+                        "durationSecs": 643.0,
+                        "sizeBytes": 100000000
+                    },
+                    {
+                        "id": "android-trk-uuid-2",
+                        "albumId": "android-alb-uuid-1",
+                        "title": "Moment's Notice",
+                        "artist": "John Coltrane",
+                        "album": "Blue Train",
+                        "discNo": 1,
+                        "trackNo": 2,
+                        "fileName": "02 Moment's Notice.flac",
+                        "relativePath": "John Coltrane - Blue Train/02 Moment's Notice.flac",
+                        "format": "FLAC",
+                        "sampleRate": 192000,
+                        "bitDepth": 24,
+                        "channels": 2,
+                        "bitrateKbps": 5200,
+                        "durationSecs": 557.0,
+                        "sizeBytes": 80000000
+                    }
+                ]
+            }"#
+            .to_string(),
+        );
+
+        let (port, handle) = spawn_mock_lan_server(state).await;
+
+        let tmp = TempDir::new().unwrap();
+        let db = Database::new_in_memory().unwrap();
+        let library = LibraryService::with_covers_dir(db.clone(), tmp.path().join("covers"));
+        let audio = Arc::new(AudioService::new(db.clone()));
+        let dap = DapService::with_cache_dir(db.clone(), library, audio, tmp.path().join("cache"));
+
+        let snap = dap
+            .pair_lan_device(LanPairRequest {
+                ip: "127.0.0.1".to_string(),
+                port: Some(port),
+                pin: "3690".to_string(),
+                device_name: None,
+            })
+            .expect("pair LAN DAP");
+        let dev = snap.device.clone().unwrap();
+        assert_eq!(snap.albums.len(), 1);
+        assert!(snap.tracks.is_empty(), "summary response has lazy tracks");
+        assert_eq!(snap.total_tracks, 2);
+
+        let alb = &snap.albums[0];
+        assert_eq!(
+            decode_lan_album_object_id(&alb.folder_object_id),
+            Some((
+                "android-alb-uuid-1".to_string(),
+                "John Coltrane - Blue Train".to_string()
+            ))
+        );
+
+        // Lazily hydrate tracks via DapService::load_lan_album_tracks
+        let hydrated = dap
+            .load_lan_album_tracks(&dev.device_id, &alb.id)
+            .expect("load_lan_album_tracks should succeed");
+        assert_eq!(hydrated.len(), 2);
+        assert_eq!(hydrated[0].title, "Blue Train");
+        assert_eq!(hydrated[0].sample_rate, 192_000);
+        assert_eq!(hydrated[0].bit_depth, 24);
+        assert_eq!(
+            hydrated[0].object_id,
+            "lan_track::android-trk-uuid-1::John Coltrane - Blue Train/01 Blue Train.flac"
+        );
+        assert_eq!(
+            hydrated[1].object_id,
+            "lan_track::android-trk-uuid-2::John Coltrane - Blue Train/02 Moment's Notice.flac"
+        );
+
+        // Verify live snapshot and SQLite cache both hold the merged tracks
+        let live_snap = dap.get_snapshot().expect("snapshot after lazy load");
+        assert_eq!(live_snap.tracks.len(), 2);
+        let cached_snap = db
+            .load_dap_snapshot_cache(&dev.device_id)
+            .unwrap()
+            .expect("SQLite snapshot cache must be updated");
+        assert_eq!(cached_snap.tracks.len(), 2);
+
+        // Verify LocalTrack constructed for LAN playback uses direct HTTP 206 streaming URL
+        let local_stream_track = dap.build_lazy_local_track(&dev, &hydrated[0], None);
+        assert_eq!(
+            local_stream_track.id,
+            format!("dap::{}::{}", dev.device_id, hydrated[0].object_id)
+        );
+        assert_eq!(
+            local_stream_track.file_path,
+            format!("http://127.0.0.1:{port}/api/stream?trackId=android-trk-uuid-1&pin=3690")
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v9_get_cover_magic_validation_and_atomic_cache_write() {
+        let state = MockLanServerState::new("8080");
+        let jpeg_bytes: Vec<u8> = {
+            let mut b = vec![0xFF, 0xD8, 0xFF, 0xE0];
+            b.extend_from_slice(&[0x11u8; 64]);
+            b
+        };
+        let png_bytes: Vec<u8> = {
+            let mut b = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+            b.extend_from_slice(&[0x22u8; 64]);
+            b
+        };
+        let webp_bytes: Vec<u8> = {
+            let mut b = Vec::new();
+            b.extend_from_slice(b"RIFF");
+            b.extend_from_slice(&40u32.to_le_bytes());
+            b.extend_from_slice(b"WEBP");
+            b.extend_from_slice(&[0x33u8; 40]);
+            b
+        };
+        {
+            let mut map = state.cover_bytes.lock().unwrap();
+            map.insert(
+                "alb jpg/1".to_string(),
+                (jpeg_bytes.clone(), "image/jpeg".to_string()),
+            );
+            map.insert(
+                "alb-png".to_string(),
+                (png_bytes.clone(), "image/png".to_string()),
+            );
+            map.insert(
+                "alb-webp".to_string(),
+                (webp_bytes.clone(), "image/webp".to_string()),
+            );
+            map.insert(
+                "alb-invalid".to_string(),
+                (b"<html>not an image payload!</html>".to_vec(), "text/html".to_string()),
+            );
+        }
+
+        let (port, handle) = spawn_mock_lan_server(state).await;
+        let ep = SavedLanEndpoint {
+            device_id: "lan::fiio-m21-wifi".to_string(),
+            device_name: "FiiO M21 Wireless".to_string(),
+            last_ip: "127.0.0.1".to_string(),
+            port,
+            pin: "8080".to_string(),
+            paired_at: Utc::now().timestamp(),
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let covers_dir = tmp.path().join("dap_covers");
+
+        // JPEG (auto-appended .jpg extension from magic bytes, URL-encoded albumId)
+        let jpg_saved = download_lan_album_cover(&ep, "8080", "alb jpg/1", &covers_dir.join("lan_a1"))
+            .expect("jpeg cover download should succeed")
+            .expect("jpeg path returned");
+        assert_eq!(jpg_saved.extension().and_then(|e| e.to_str()), Some("jpg"));
+        assert_eq!(std::fs::read(&jpg_saved).unwrap(), jpeg_bytes);
+
+        // PNG
+        let png_saved = download_lan_album_cover(&ep, "8080", "alb-png", &covers_dir.join("lan_a2"))
+            .expect("png cover download should succeed")
+            .expect("png path returned");
+        assert_eq!(png_saved.extension().and_then(|e| e.to_str()), Some("png"));
+        assert_eq!(std::fs::read(&png_saved).unwrap(), png_bytes);
+
+        // WebP
+        let webp_saved =
+            download_lan_album_cover(&ep, "8080", "alb-webp", &covers_dir.join("lan_a3"))
+                .expect("webp cover download should succeed")
+                .expect("webp path returned");
+        assert_eq!(webp_saved.extension().and_then(|e| e.to_str()), Some("webp"));
+        assert_eq!(std::fs::read(&webp_saved).unwrap(), webp_bytes);
+
+        // Missing 404 -> Ok(None)
+        let missing =
+            download_lan_album_cover(&ep, "8080", "alb-missing", &covers_dir.join("lan_a4"))
+                .expect("404 cover must return Ok(None)");
+        assert!(missing.is_none());
+
+        // Invalid magic bytes -> rejected cleanly
+        let invalid =
+            download_lan_album_cover(&ep, "8080", "alb-invalid", &covers_dir.join("lan_a5"));
+        assert!(matches!(invalid, Err(AppError::Parse(_))));
+
+        handle.abort();
+    }
+
+    #[test]
+    fn v9_build_lan_stream_url_format_and_encoding() {
+        let ep_v4 = SavedLanEndpoint {
+            device_id: "lan::fiio-m21".to_string(),
+            device_name: "FiiO M21".to_string(),
+            last_ip: "192.168.1.50".to_string(),
+            port: 28920,
+            pin: "1234".to_string(),
+            paired_at: 0,
+        };
+        assert_eq!(
+            build_lan_stream_url(&ep_v4, "5678", "trk-01"),
+            "http://192.168.1.50:28920/api/stream?trackId=trk-01&pin=5678"
+        );
+        // Empty explicit pin falls back to endpoint.pin, special chars URL-encoded
+        assert_eq!(
+            build_lan_stream_url(&ep_v4, "", "alb/01 富士山下&a=1"),
+            "http://192.168.1.50:28920/api/stream?trackId=alb%2F01%20%E5%AF%8C%E5%A3%AB%E5%B1%B1%E4%B8%8B%26a%3D1&pin=1234"
+        );
+
+        let ep_v6 = SavedLanEndpoint {
+            last_ip: "::1".to_string(),
+            ..ep_v4
+        };
+        assert_eq!(
+            build_lan_stream_url(&ep_v6, "9012", "id+1"),
+            "http://[::1]:28920/api/stream?trackId=id%2B1&pin=9012"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v9_native_playlists_sync_and_bidirectional_favorites_sync() {
+        let mut state = MockLanServerState::new("2468");
+        state.playlists_sync_enabled = true;
+        state.favorites_sync_enabled = true;
+        state.favorites_response_json = serde_json::json!({
+            "ok": true,
+            "addedTracks": 1,
+            "addedAlbums": 0,
+            "tracks": [
+                {
+                    "id": "rem-1",
+                    "relativePath": "Miles Davis - Kind of Blue/01 - So What.flac",
+                    "title": "So What",
+                    "artist": "Miles Davis",
+                    "album": "Kind of Blue"
+                },
+                {
+                    "id": "rem-2",
+                    "relativePath": "Miles Davis - Kind of Blue/02 - Freddie Freeloader.flac",
+                    "title": "Freddie Freeloader",
+                    "artist": "Miles Davis",
+                    "album": "Kind of Blue"
+                },
+                {
+                    "id": "rem-3",
+                    "relativePath": "DifferentDir/unmatched_name.flac",
+                    "title": "Blue in Green",
+                    "artist": "Miles Davis",
+                    "album": "Kind of Blue"
+                }
+            ],
+            "albums": [
+                {
+                    "id": "rem-alb-1",
+                    "relativeDir": "Miles Davis - Kind of Blue",
+                    "relativePath": "Miles Davis - Kind of Blue",
+                    "folderName": "Miles Davis - Kind of Blue",
+                    "title": "Kind of Blue",
+                    "artist": "Miles Davis"
+                }
+            ]
+        })
+        .to_string();
+
+        let (port, handle) = spawn_mock_lan_server(state.clone()).await;
+
+        let tmp = TempDir::new().unwrap();
+        let album_dir = tmp.path().join("Miles Davis - Kind of Blue");
+        std::fs::create_dir_all(&album_dir).unwrap();
+        let t1_path = album_dir.join("01 - So What.flac");
+        let t2_path = album_dir.join("02 - Freddie Freeloader.flac");
+        let t3_path = album_dir.join("03 - Blue in Green.flac");
+        std::fs::write(&t1_path, vec![0xAAu8; 4096]).unwrap();
+        std::fs::write(&t2_path, vec![0xBBu8; 4096]).unwrap();
+        std::fs::write(&t3_path, vec![0xCCu8; 4096]).unwrap();
+
+        let db = Database::new_in_memory().unwrap();
+        let album = LocalAlbum {
+            id: "alb-kob".to_string(),
+            title: "Kind of Blue".to_string(),
+            artist: "Miles Davis".to_string(),
+            format_badge: "FLAC 24/96".to_string(),
+            sample_rate: 96_000,
+            bit_depth: 24,
+            cover_path: None,
+            cover_updated_at: 0,
+            folder_path: album_dir.to_string_lossy().into_owned(),
+            track_count: 3,
+            total_duration_secs: 1500.0,
+            is_favorite: false,
+            added_at: 100,
+        };
+        db.upsert_local_album(&album).unwrap();
+        db.replace_album_tracks(
+            &album.id,
+            &[
+                LocalTrack {
+                    id: "loc-t1".to_string(),
+                    album_id: album.id.clone(),
+                    disc_no: 1,
+                    track_no: 1,
+                    title: "So What".to_string(),
+                    artist: "Miles Davis".to_string(),
+                    file_path: t1_path.to_string_lossy().into_owned(),
+                    cue_path: None,
+                    start_secs: 0.0,
+                    end_secs: None,
+                    duration_secs: 562.0,
+                    format: "FLAC".to_string(),
+                    sample_rate: 96_000,
+                    bit_depth: 24,
+                    channels: 2,
+                    bitrate_kbps: 2800,
+                    is_favorite: true, // Already favorited on PC
+                    cover_path: None,
+                },
+                LocalTrack {
+                    id: "loc-t2".to_string(),
+                    album_id: album.id.clone(),
+                    disc_no: 1,
+                    track_no: 2,
+                    title: "Freddie Freeloader".to_string(),
+                    artist: "Miles Davis".to_string(),
+                    file_path: t2_path.to_string_lossy().into_owned(),
+                    cue_path: None,
+                    start_secs: 0.0,
+                    end_secs: None,
+                    duration_secs: 586.0,
+                    format: "FLAC".to_string(),
+                    sample_rate: 96_000,
+                    bit_depth: 24,
+                    channels: 2,
+                    bitrate_kbps: 2800,
+                    is_favorite: false, // Will be pulled by relative path
+                    cover_path: None,
+                },
+                LocalTrack {
+                    id: "loc-t3".to_string(),
+                    album_id: album.id.clone(),
+                    disc_no: 1,
+                    track_no: 3,
+                    title: "Blue in Green".to_string(),
+                    artist: "Miles Davis".to_string(),
+                    file_path: t3_path.to_string_lossy().into_owned(),
+                    cue_path: None,
+                    start_secs: 0.0,
+                    end_secs: None,
+                    duration_secs: 327.0,
+                    format: "FLAC".to_string(),
+                    sample_rate: 96_000,
+                    bit_depth: 24,
+                    channels: 2,
+                    bitrate_kbps: 2800,
+                    is_favorite: false, // Will be pulled by (title, artist, album) fallback
+                    cover_path: None,
+                },
+            ],
+        )
+        .unwrap();
+
+        let pl = db.create_playlist("夜间爵士精选").unwrap();
+        db.add_to_playlist(&pl.id, "loc-t1").unwrap();
+        db.add_to_playlist(&pl.id, "loc-t2").unwrap();
+
+        let library = LibraryService::with_covers_dir(db.clone(), tmp.path().join("covers"));
+        let audio = Arc::new(AudioService::new(db.clone()));
+        let dap = DapService::with_cache_dir(db.clone(), library, audio, tmp.path().join("cache"));
+
+        let snap = dap
+            .pair_lan_device(LanPairRequest {
+                ip: "127.0.0.1".to_string(),
+                port: Some(port),
+                pin: "2468".to_string(),
+                device_name: None,
+            })
+            .expect("pair LAN DAP");
+        let dev = snap.device.unwrap();
+
+        // 1. Native POST /api/playlists/sync
+        let pl_sync = dap
+            .sync_playlist_to_player(&pl.id, Some(&dev.device_id))
+            .expect("native playlist sync should succeed");
+        assert_eq!(pl_sync.files_copied, 3); // 2 audio tracks + 1 native playlist
+
+        let received_pls = state.received_playlists_sync.lock().unwrap();
+        assert_eq!(received_pls.len(), 1);
+        let pl_json = &received_pls[0];
+        assert_eq!(pl_json["name"], "夜间爵士精选");
+        assert_eq!(pl_json["replace"], true);
+        assert!(pl_json["m3u8"].as_str().unwrap().contains("#PLAYLIST:夜间爵士精选\n"));
+        assert_eq!(
+            pl_json["tracks"],
+            serde_json::json!([
+                {
+                    "rel": "Miles Davis - Kind of Blue/01 - So What.flac",
+                    "title": "So What",
+                    "artist": "Miles Davis",
+                    "album": "Kind of Blue",
+                    "track_no": 1
+                },
+                {
+                    "rel": "Miles Davis - Kind of Blue/02 - Freddie Freeloader.flac",
+                    "title": "Freddie Freeloader",
+                    "artist": "Miles Davis",
+                    "album": "Kind of Blue",
+                    "track_no": 2
+                }
+            ])
+        );
+        drop(received_pls);
+
+        // Verify NO redundant .m3u8 file upload occurred when native POST /api/playlists/sync succeeded
+        assert!(
+            !state
+                .uploaded_files
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(rel, _, _)| rel.ends_with(".m3u8"))
+        );
+
+        // 2. Bidirectional POST /api/favorites/sync
+        let fav_res = dap
+            .sync_favorites_with_player(Some(&dev.device_id))
+            .expect("favorites sync should succeed");
+        assert_eq!(fav_res.device_name, "FiiO M21 Wireless");
+        assert_eq!(fav_res.pushed_count, 1);
+        assert_eq!(fav_res.pulled_count, 2);
+        assert_eq!(fav_res.matched_local_count, 3);
+        assert_eq!(fav_res.total_remote_count, 3);
+
+        let sent_favs = state.received_favorites_sync.lock().unwrap();
+        assert_eq!(sent_favs.len(), 1);
+        assert_eq!(sent_favs[0]["tracks"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            sent_favs[0]["tracks"][0]["relativePath"],
+            "Miles Davis - Kind of Blue/01 - So What.flac"
+        );
+        drop(sent_favs);
+
+        // Verify SQLite now has all 3 local tracks + album marked favorite
+        let favs_after = db.list_favorite_tracks().unwrap();
+        assert_eq!(favs_after.len(), 3);
+        assert!(favs_after.iter().any(|t| t.id == "loc-t1"));
+        assert!(favs_after.iter().any(|t| t.id == "loc-t2"));
+        assert!(favs_after.iter().any(|t| t.id == "loc-t3"));
+        assert!(db.get_local_album("alb-kob").unwrap().unwrap().is_favorite);
+        handle.abort();
+
+        // 3. Graceful 404 fallback on POST /api/favorites/sync for older Android builds
+        let legacy_state = MockLanServerState::new("2468");
+        let (port2, handle2) = spawn_mock_lan_server(legacy_state).await;
+        let ep_legacy = SavedLanEndpoint {
+            device_id: dev.device_id.clone(),
+            device_name: dev.name.clone(),
+            last_ip: "127.0.0.1".to_string(),
+            port: port2,
+            pin: "2468".to_string(),
+            paired_at: Utc::now().timestamp(),
+        };
+        upsert_saved_lan_endpoint(&db, ep_legacy).unwrap();
+
+        let fallback_res = dap
+            .sync_favorites_with_player(Some(&dev.device_id))
+            .expect("404 /api/favorites/sync must degrade gracefully without error");
+        assert_eq!(fallback_res.pushed_count, 0);
+        assert_eq!(fallback_res.pulled_count, 0);
+        assert!(!fallback_res.note.is_empty());
+        handle2.abort();
+    }
+}

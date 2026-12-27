@@ -1,0 +1,91 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: #0c0d10;
+    color: #eceef2;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: rgba(255, 255, 255, 0.12);
+    border-radius: 9999px;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: rgba(255, 255, 255, 0.24);
+  }
+}
+
+@layer utilities {
+  .hires-badge {
+    @apply inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-mono font-medium tracking-wide bg-[#D4A853]/12 text-[#D4A853] border border-[#D4A853]/25;
+  }
+
+  .surface-card {
+    @apply bg-[#121419] border border-white/[0.07] rounded-xl;
+  }
+
+  .surface-elevated {
+    @apply bg-[#161920] border border-white/[0.1] rounded-xl;
+  }
+
+  .tabular-metrics {
+    @apply font-mono tabular-nums;
+  }
+}
+
+/* Precision range sliders for player volume */
+input[type="range"].hires-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].hires-slider::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+input[type="range"].hires-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 11px;
+  width: 11px;
+  border-radius: 9999px;
+  background: #d4a853;
+  margin-top: -4px;
+  transition: transform 0.12s ease, background-color 0.12s ease;
+}
+
+input[type="range"].hires-slider:hover::-webkit-slider-thumb {
+  background: #dfb968;
+  transform: scale(1.15);
+}

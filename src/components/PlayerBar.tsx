@@ -1,0 +1,1527 @@
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  Check,
+  Cloud,
+  Download,
+  ListMusic,
+  Loader2,
+  Lock,
+  Maximize2,
+  Minimize2,
+  Pause,
+  Play,
+  Radio,
+  Repeat,
+  Repeat1,
+  Shuffle,
+  SkipBack,
+  SkipForward,
+  Timer,
+  Unlock,
+  Volume1,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import {
+  formatAudioSpec,
+  formatBitrate,
+  formatDuration,
+  formatSpeed,
+  resolveCoverSrc,
+} from '../api/tauri';
+import type { GracefulStopMode, LocalTrack } from '../types/ipc';
+import { useAppStore } from '../store/useAppStore';
+import {
+  TOP_MODAL_SELECTOR,
+  clampTrackSeekPosition,
+  formatFriendlyDeviceName,
+  formatGracefulStopLabel,
+  isVirtualCueTrack,
+  resolveEffectiveTrackDuration,
+  sanitizeFallbackReason,
+} from '../utils/audioFormat';
+import { VinylCoverPlaceholder } from './AlbumCard';
+import { QueueDrawer } from './QueueDrawer';
+import { UnifiedAudioOutputPopover } from './UnifiedAudioOutputPopover';
+
+const SLEEP_TIMER_PRIMARY_OPTIONS: readonly { mode: GracefulStopMode; label: string }[] = [
+  { mode: 'off', label: '关闭' },
+  { mode: 'afterTrack', label: '播完当前曲停止' },
+  { mode: 'afterAlbum', label: '播完本张专辑停止' },
+];
+
+const SLEEP_TIMER_DURATION_OPTIONS: readonly { mode: GracefulStopMode; label: string }[] = [
+  { mode: 'timer15', label: '15 分钟' },
+  { mode: 'timer30', label: '30 分钟' },
+  { mode: 'timer60', label: '60 分钟' },
+  { mode: 'timer90', label: '90 分钟' },
+];
+
+interface SleepTimerPopoverProps {
+  open: boolean;
+  onClose: () => void;
+  triggerRef: React.RefObject<HTMLButtonElement | null>;
+  currentMode: GracefulStopMode;
+  waitTrackEnd: boolean;
+  countdownLabel: string | null;
+  onSelectMode: (mode: GracefulStopMode, waitTrackEnd?: boolean) => Promise<void>;
+}
+
+const SleepTimerPopover: React.FC<SleepTimerPopoverProps> = ({
+  open,
+  onClose,
+  triggerRef,
+  currentMode,
+  waitTrackEnd,
+  countdownLabel,
+  onSelectMode,
+}) => {
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const [rightOffsetPx, setRightOffsetPx] = useState(16);
+  const [updating, setUpdating] = useState(false);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const clampPosition = () => {
+      const el = popoverRef.current;
+      const trigger = triggerRef.current;
+      if (!el || typeof window === 'undefined') return;
+      const pad = 12;
+      const width = el.offsetWidth || 248;
+      let desiredRight = 16;
+      if (trigger) {
+        const rect = trigger.getBoundingClientRect();
+        desiredRight = Math.max(pad, Math.round(window.innerWidth - rect.right));
+      }
+      const leftEdge = window.innerWidth - desiredRight - width;
+      if (leftEdge < pad) {
+        desiredRight = Math.max(pad, window.innerWidth - width - pad);
+      }
+      setRightOffsetPx(desiredRight);
+    };
+    clampPosition();
+    window.addEventListener('resize', clampPosition);
+    return () => window.removeEventListener('resize', clampPosition);
+  }, [open, triggerRef]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onCaptureKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      const s = useAppStore.getState();
+      const hasHigherModal = Boolean(
+        s.opticalRipModalOpen ||
+          s.cueSplitModalOpen ||
+          s.purityModalOpen ||
+          s.batchPurityModalOpen ||
+          s.duplicateEditionsModalOpen ||
+          s.coverRematchModalOpen ||
+          s.commandPaletteOpen ||
+          s.passwordPromptTask ||
+          s.loginModalOpen ||
+          s.baiduWizardModalOpen ||
+          s.detailOpen ||
+          document.querySelector(TOP_MODAL_SELECTOR),
+      );
+      if (hasHigherModal) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+    };
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (popoverRef.current?.contains(target)) return;
+      if (triggerRef.current?.contains(target)) return;
+      onClose();
+    };
+    window.addEventListener('keydown', onCaptureKeyDown, true);
+    document.addEventListener('mousedown', onMouseDown);
+    return () => {
+      window.removeEventListener('keydown', onCaptureKeyDown, true);
+      document.removeEventListener('mousedown', onMouseDown);
+    };
+  }, [open, onClose, triggerRef]);
+
+  if (!open) return null;
+
+  const handleChooseMode = async (mode: GracefulStopMode) => {
+    if (updating) return;
+    setUpdating(true);
+    try {
+      await onSelectMode(mode, waitTrackEnd);
+      onClose();
+    } finally {
+      setUpdating(false);
+    }
+  };
+
+  const handleToggleWaitTrackEnd = async (nextWait: boolean) => {
+    if (updating) return;
+    setUpdating(true);
+    try {
+      await onSelectMode(currentMode, nextWait);
+    } finally {
+      setUpdating(false);
+    }
+  };
+
+  return (
+    <div
+      ref={popoverRef}
+      role="dialog"
+      aria-label="定时停止播放"
+      style={{ right: `${rightOffsetPx}px` }}
+      className="fixed bottom-[90px] z-[42] w-[248px] max-w-[calc(100vw-24px)] rounded-xl bg-[#121419]/98 backdrop-blur-xl border border-white/[0.09] shadow-panel p-2 select-none"
+    >
+      <div className="px-2.5 py-1.5 flex items-center justify-between gap-2">
+        <span className="text-[12px] font-medium text-[#ECEEF2]">定时停止</span>
+        {countdownLabel && (
+          <span className="text-[11px] font-mono tabular-nums text-[#D4A853]">
+            {countdownLabel}
+          </span>
+        )}
+      </div>
+
+      <div className="space-y-0.5 py-1">
+        {SLEEP_TIMER_PRIMARY_OPTIONS.map((opt) => {
+          const active = currentMode === opt.mode;
+          return (
+            <button
+              key={opt.mode}
+              type="button"
+              disabled={updating}
+              onClick={() => void handleChooseMode(opt.mode)}
+              className={`w-full px-2.5 py-1.5 rounded-lg text-[12px] flex items-center justify-between gap-2 transition-colors disabled:opacity-50 ${
+                active
+                  ? 'bg-[#D4A853]/14 text-[#D4A853] font-medium'
+                  : 'text-[#ECEEF2] hover:bg-white/[0.06]'
+              }`}
+            >
+              <span>{opt.label}</span>
+              {active && <Check className="w-3.5 h-3.5 text-[#D4A853] shrink-0" />}
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="my-1 border-t border-white/[0.07]" />
+
+      <div className="space-y-0.5 py-1">
+        {SLEEP_TIMER_DURATION_OPTIONS.map((opt) => {
+          const active = currentMode === opt.mode;
+          return (
+            <button
+              key={opt.mode}
+              type="button"
+              disabled={updating}
+              onClick={() => void handleChooseMode(opt.mode)}
+              className={`w-full px-2.5 py-1.5 rounded-lg text-[12px] flex items-center justify-between gap-2 transition-colors disabled:opacity-50 ${
+                active
+                  ? 'bg-[#D4A853]/14 text-[#D4A853] font-medium'
+                  : 'text-[#ECEEF2] hover:bg-white/[0.06]'
+              }`}
+            >
+              <span className="tabular-nums">{opt.label}</span>
+              {active && <Check className="w-3.5 h-3.5 text-[#D4A853] shrink-0" />}
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="my-1 border-t border-white/[0.07]" />
+
+      <label className="px-2.5 py-2 flex items-center justify-between gap-2.5 rounded-lg hover:bg-white/[0.04] cursor-pointer transition-colors">
+        <span className="text-[12px] text-[#9BA1AE]">到点后等待当前曲播完</span>
+        <input
+          type="checkbox"
+          checked={waitTrackEnd}
+          disabled={updating}
+          onChange={(e) => void handleToggleWaitTrackEnd(e.target.checked)}
+          className="w-3.5 h-3.5 accent-[#D4A853] shrink-0"
+        />
+      </label>
+    </div>
+  );
+};
+
+interface PlaybackSeekSectionProps {
+  hasTrack: boolean;
+  trackKey: string;
+  currentTrack: LocalTrack | null;
+  isAudition: boolean;
+  fallbackPosition: number;
+  fallbackDuration: number;
+  seekPlayer: (positionSecs: number) => Promise<void>;
+}
+
+const PlaybackSeekSection = React.memo<PlaybackSeekSectionProps>(
+  ({
+    hasTrack,
+    trackKey,
+    currentTrack,
+    isAudition,
+    fallbackPosition,
+    fallbackDuration,
+    seekPlayer,
+  }) => {
+    const playbackProgress = useAppStore((s) => s.playbackProgress);
+    const currentWaveform = useAppStore((s) => s.currentWaveform);
+
+    const [isScrubbing, setIsScrubbing] = useState(false);
+    const [scrubPosition, setScrubPosition] = useState(0);
+    const [hoverTime, setHoverTime] = useState<number | null>(null);
+    const [hoverPercent, setHoverPercent] = useState(0);
+    const railRef = useRef<HTMLDivElement | null>(null);
+
+    useEffect(() => {
+      setIsScrubbing(false);
+      setHoverTime(null);
+    }, [trackKey]);
+
+    const waveformBars = useMemo(() => {
+      if (!hasTrack || !currentWaveform || currentWaveform.peaks.length < 16) {
+        return null;
+      }
+      const raw = currentWaveform.peaks;
+      const targetCount = 180;
+      const bars: number[] = new Array(targetCount);
+      const maxIdx = raw.length - 1;
+      for (let i = 0; i < targetCount; i++) {
+        const pos = (i / (targetCount - 1)) * maxIdx;
+        const lo = Math.floor(pos);
+        const hi = Math.min(maxIdx, lo + 1);
+        const t = pos - lo;
+        const vLo = Number.isFinite(raw[lo]) ? raw[lo] : 0;
+        const vHi = Number.isFinite(raw[hi]) ? raw[hi] : 0;
+        const interp = vLo * (1 - t) + vHi * t;
+        bars[i] = Math.min(1, Math.max(0, interp));
+      }
+      return bars;
+    }, [hasTrack, currentWaveform]);
+
+    const hasLiveProgress =
+      playbackProgress.positionSecs > 0 ||
+      playbackProgress.durationSecs > 0 ||
+      playbackProgress.isPlaying;
+
+    const reportedDur =
+      (hasLiveProgress && playbackProgress.durationSecs > 0
+        ? playbackProgress.durationSecs
+        : 0) || fallbackDuration;
+    const duration = resolveEffectiveTrackDuration(currentTrack, reportedDur, isAudition);
+    const strictCue = !isAudition && isVirtualCueTrack(currentTrack);
+    const livePos = hasLiveProgress ? playbackProgress.positionSecs : fallbackPosition;
+    const clampedLivePos = clampTrackSeekPosition(livePos, duration, strictCue);
+    const displayedPos = isScrubbing
+      ? clampTrackSeekPosition(scrubPosition, duration, strictCue)
+      : clampedLivePos;
+    const progressPct =
+      duration > 0 ? Math.min(100, Math.max(0, (displayedPos / duration) * 100)) : 0;
+
+    const computeTimeFromClientX = useCallback(
+      (clientX: number): { time: number; pct: number } => {
+        const rail = railRef.current;
+        if (!rail || duration <= 0) return { time: 0, pct: 0 };
+        const rect = rail.getBoundingClientRect();
+        if (rect.width <= 0) return { time: 0, pct: 0 };
+        const pct = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+        return {
+          time: clampTrackSeekPosition(pct * duration, duration, strictCue),
+          pct: pct * 100,
+        };
+      },
+      [duration, strictCue],
+    );
+
+    useEffect(() => {
+      if (!isScrubbing) return;
+      const onMove = (e: MouseEvent) => {
+        const { time } = computeTimeFromClientX(e.clientX);
+        setScrubPosition(time);
+      };
+      const onUp = (e: MouseEvent) => {
+        const { time } = computeTimeFromClientX(e.clientX);
+        setIsScrubbing(false);
+        void seekPlayer(clampTrackSeekPosition(time, duration, strictCue));
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+      return () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+      };
+    }, [isScrubbing, computeTimeFromClientX, seekPlayer, duration, strictCue]);
+
+    return (
+      <>
+        {/* Top Precision Interactive Scrub Bar (anchored to relative <footer>) */}
+        <div
+          ref={railRef}
+          role="slider"
+          aria-label="播放进度"
+          aria-valuemin={0}
+          aria-valuemax={Math.round(duration)}
+          aria-valuenow={Math.round(displayedPos)}
+          onMouseDown={(e) => {
+            if (!hasTrack || duration <= 0) return;
+            const { time } = computeTimeFromClientX(e.clientX);
+            setIsScrubbing(true);
+            setScrubPosition(time);
+          }}
+          onMouseMove={(e) => {
+            if (!hasTrack || duration <= 0) return;
+            const { time, pct } = computeTimeFromClientX(e.clientX);
+            setHoverTime(time);
+            setHoverPercent(pct);
+          }}
+          onMouseLeave={() => setHoverTime(null)}
+          className={`group absolute inset-x-0 -top-[5px] h-[11px] flex items-center ${
+            hasTrack && duration > 0 ? 'cursor-pointer' : 'cursor-default'
+          }`}
+        >
+          {waveformBars ? (
+            <div className="relative w-full h-[11px] px-0.5 flex items-center">
+              <div className="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 h-[1px] bg-white/[0.06]">
+                <div
+                  className="h-full bg-[#D4A853]/75 relative"
+                  style={{ width: `${progressPct}%` }}
+                >
+                  {duration > 0 && (
+                    <span className="absolute right-0 top-1/2 -translate-y-1/2 translate-x-1/2 w-2 h-2 rounded-full bg-[#DFB968] opacity-0 group-hover:opacity-100 transition-opacity" />
+                  )}
+                </div>
+              </div>
+              <div className="relative w-full h-full flex items-center justify-between">
+                {waveformBars.map((peak, idx) => {
+                  const barPct = ((idx + 0.5) / waveformBars.length) * 100;
+                  const isPlayed = progressPct > 0 && barPct <= progressPct;
+                  const heightPx = Math.round((2 + peak * 8) * 10) / 10;
+                  return (
+                    <span
+                      key={idx}
+                      className={`w-[2px] shrink-0 rounded-full transition-colors duration-150 ${
+                        isPlayed ? 'bg-[#D4A853]' : 'bg-white/[0.13]'
+                      }`}
+                      style={{ height: `${heightPx}px` }}
+                    />
+                  );
+                })}
+              </div>
+            </div>
+          ) : (
+            <div className="w-full h-[2.5px] group-hover:h-[4px] transition-all bg-white/[0.08] overflow-visible relative">
+              <div
+                className="h-full bg-[#D4A853] relative"
+                style={{ width: `${progressPct}%` }}
+              >
+                {hasTrack && duration > 0 && (
+                  <span className="absolute right-0 top-1/2 -translate-y-1/2 translate-x-1/2 w-2.5 h-2.5 rounded-full bg-[#DFB968] opacity-0 group-hover:opacity-100 transition-opacity" />
+                )}
+              </div>
+            </div>
+          )}
+          {hoverTime !== null && hasTrack && duration > 0 && (
+            <div
+              className="pointer-events-none absolute -top-7 -translate-x-1/2 px-2 py-0.5 rounded bg-[#161920] border border-white/[0.12] text-[11px] font-mono tabular-nums text-[#ECEEF2] shadow-panel"
+              style={{ left: `${Math.min(96, Math.max(4, hoverPercent))}%` }}
+            >
+              {formatDuration(hoverTime)}
+            </div>
+          )}
+        </div>
+
+        {/* Tabular Playback Timestamps */}
+        <div className="flex items-center gap-1.5 text-[11px] font-mono tabular-nums text-[#636978]">
+          <span className="text-[#9BA1AE]">{formatDuration(displayedPos)}</span>
+          <span>/</span>
+          <span>{formatDuration(duration)}</span>
+        </div>
+      </>
+    );
+  },
+);
+PlaybackSeekSection.displayName = 'PlaybackSeekSection';
+
+interface LiveBitrateTextProps {
+  fallbackBitrateKbps?: number | null;
+  withLeadingDot?: boolean;
+  onClick?: () => void;
+  title?: string;
+}
+
+function isReadableLocalFilePath(filePath?: string | null): filePath is string {
+  if (!filePath) return false;
+  const trimmed = filePath.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.startsWith('http://') ||
+    lower.startsWith('https://') ||
+    lower.startsWith('dap::') ||
+    lower.startsWith('dap://') ||
+    lower.startsWith('dap-pending://')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+const LiveBitrateText = React.memo<LiveBitrateTextProps>(
+  ({ fallbackBitrateKbps, withLeadingDot = false, onClick, title }) => {
+    const liveBitrateKbps = useAppStore((s) => s.playbackProgress.bitrateKbps);
+    const label = formatBitrate(
+      liveBitrateKbps > 0 ? liveBitrateKbps : fallbackBitrateKbps,
+    );
+    if (!label) return null;
+    if (withLeadingDot) {
+      return (
+        <>
+          <span className="text-[#636978] shrink-0">·</span>
+          <span className="tabular-nums shrink-0">{label}</span>
+        </>
+      );
+    }
+    if (onClick) {
+      return (
+        <button
+          type="button"
+          onClick={onClick}
+          title={title}
+          className="inline-flex items-center text-[11px] font-mono tabular-nums text-[#9BA1AE] hover:text-[#ECEEF2] transition-colors shrink-0 whitespace-nowrap cursor-pointer"
+        >
+          {label}
+        </button>
+      );
+    }
+    return (
+      <span className="inline-flex items-center text-[11px] font-mono tabular-nums text-[#9BA1AE] shrink-0 whitespace-nowrap">
+        {label}
+      </span>
+    );
+  },
+);
+LiveBitrateText.displayName = 'LiveBitrateText';
+
+export const PlayerBar: React.FC = () => {
+  const playback = useAppStore((s) => s.playback);
+  const localAlbums = useAppStore((s) => s.localAlbums);
+  const dapAlbums = useAppStore((s) => s.dapSnapshot.albums);
+  const dapCacheProgress = useAppStore((s) => s.dapCacheProgress);
+  const opticalCoverPath = useAppStore((s) => s.opticalSnapshot?.coverPath ?? null);
+  const opticalCoverUpdatedAt = useAppStore((s) => s.opticalSnapshot?.coverUpdatedAt ?? 0);
+  const opticalDiscId = useAppStore((s) => s.opticalSnapshot?.discId ?? null);
+  const audioDevices = useAppStore((s) => s.audioDevices);
+  const cloudStreamQueue = useAppStore((s) => s.cloudStreamQueue);
+  const cloudStreamLoadingFsId = useAppStore((s) => s.cloudStreamLoadingFsId);
+  const queueDrawerOpen = useAppStore((s) => s.queueDrawerOpen);
+  const setQueueDrawerOpen = useAppStore((s) => s.setQueueDrawerOpen);
+  const setNowPlayingOpen = useAppStore((s) => s.setNowPlayingOpen);
+  const setWorkspace = useAppStore((s) => s.setWorkspace);
+  const inspectTrackPurity = useAppStore((s) => s.inspectTrackPurity);
+  const setMiniMode = useAppStore((s) => s.setMiniMode);
+  const togglePlay = useAppStore((s) => s.togglePlay);
+  const seekPlayer = useAppStore((s) => s.seekPlayer);
+  const nextTrack = useAppStore((s) => s.nextTrack);
+  const prevTrack = useAppStore((s) => s.prevTrack);
+  const setVolume = useAppStore((s) => s.setVolume);
+  const setMuted = useAppStore((s) => s.setMuted);
+  const cycleLoopMode = useAppStore((s) => s.cycleLoopMode);
+  const downloadCurrentCloudTrack = useAppStore((s) => s.downloadCurrentCloudTrack);
+  const setBitPerfectMode = useAppStore((s) => s.setBitPerfectMode);
+  const locateCurrentTrackAlbum = useAppStore((s) => s.locateCurrentTrackAlbum);
+  const setGracefulStopMode = useAppStore((s) => s.setGracefulStopMode);
+
+  const [coverErr, setCoverErr] = useState(false);
+  const [downloadingCurrent, setDownloadingCurrent] = useState(false);
+  const [audioPopoverOpen, setAudioPopoverOpen] = useState(false);
+  const [sleepTimerOpen, setSleepTimerOpen] = useState(false);
+  const [togglingBitPerfect, setTogglingBitPerfect] = useState(false);
+  const [, setGracefulStopTick] = useState(0);
+  const sleepTimerButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!playback.gracefulStopTargetAt) return;
+    const timer = window.setInterval(() => {
+      setGracefulStopTick((t) => (t + 1) % 1_000_000);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [playback.gracefulStopTargetAt]);
+
+  useEffect(() => {
+    if (queueDrawerOpen) {
+      setAudioPopoverOpen(false);
+      setSleepTimerOpen(false);
+    }
+  }, [queueDrawerOpen]);
+
+  const isCloudStream = Boolean(playback.isAudition && playback.auditionTrack?.isCloudStream);
+  const isCloudLoading = cloudStreamLoadingFsId !== null;
+  const isDapCaching = Boolean(dapCacheProgress?.running);
+  const isBuffering = Boolean(playback.buffering || isCloudLoading || isDapCaching);
+  const bufferingLabel = dapCacheProgress?.running
+    ? `正在缓存 ${Math.round(dapCacheProgress.progress)}% · ${formatSpeed(dapCacheProgress.speedBytesPerSec)}`
+    : playback.bufferingText || '正在缓存曲目...';
+  const hasCloudQueueNav = Boolean(
+    isCloudStream && cloudStreamQueue && cloudStreamQueue.items.length > 1,
+  );
+  const canDownloadCurrentCloud = Boolean(
+    isCloudStream &&
+      (playback.auditionTrack?.fsId != null ||
+        cloudStreamQueue?.items[cloudStreamQueue.currentIndex]?.fsId != null),
+  );
+
+  const activeTitle = playback.isAudition
+    ? playback.auditionTrack?.title || (isCloudStream ? '云端播放' : '在线试听')
+    : playback.currentTrack?.title || '未播放';
+
+  const activeArtist = playback.isAudition
+    ? [
+        playback.auditionTrack?.artist || cloudStreamQueue?.artist || '',
+        isCloudStream && cloudStreamQueue?.albumTitle ? cloudStreamQueue.albumTitle : '',
+      ]
+        .filter(Boolean)
+        .join(' · ') || (isCloudStream ? '百度网盘' : '在线试听')
+    : playback.currentTrack?.artist || '选择曲目开始播放';
+
+  const activeLocalTrack = !playback.isAudition ? playback.currentTrack : null;
+  const isOpticalTrack = Boolean(
+    activeLocalTrack &&
+      (activeLocalTrack.id.startsWith('optical::') ||
+        activeLocalTrack.albumId.startsWith('optical::')),
+  );
+
+  // Build unified album cover lookup map for both local and portable player (dap::*) tracks
+  const albumCoverLookup = useMemo(() => {
+    const map = new Map<string, { coverPath: string | null; coverUpdatedAt?: number }>();
+    for (const album of localAlbums) {
+      map.set(album.id, {
+        coverPath: album.coverPath,
+        coverUpdatedAt: album.coverUpdatedAt,
+      });
+    }
+    for (const dapAlbum of dapAlbums) {
+      const entry = {
+        coverPath: dapAlbum.coverPath ?? null,
+        coverUpdatedAt: dapAlbum.coverUpdatedAt,
+      };
+      map.set(dapAlbum.id, entry);
+      if (!dapAlbum.id.startsWith('dap::')) {
+        map.set(`dap::${dapAlbum.id}`, entry);
+      }
+    }
+    return map;
+  }, [localAlbums, dapAlbums]);
+
+  const matchedAlbumCover = useMemo(() => {
+    if (playback.isAudition) {
+      return resolveCoverSrc(playback.auditionTrack?.coverUrl);
+    }
+    const track = playback.currentTrack;
+    if (!track) return null;
+
+    if (track.id.startsWith('optical::') || track.albumId.startsWith('optical::')) {
+      const trackOpticalDiscId = track.albumId.startsWith('optical::')
+        ? track.albumId.slice('optical::'.length)
+        : track.id.startsWith('optical::')
+          ? (track.id.split('::')[1] ?? null)
+          : null;
+      const matchesLoadedDisc =
+        !opticalDiscId || !trackOpticalDiscId || trackOpticalDiscId === opticalDiscId;
+      const rawOpticalCover = matchesLoadedDisc
+        ? opticalCoverPath || track.coverPath || null
+        : track.coverPath || null;
+      const cacheBust =
+        matchesLoadedDisc && opticalCoverUpdatedAt > 0 ? opticalCoverUpdatedAt : undefined;
+      return resolveCoverSrc(rawOpticalCover, cacheBust);
+    }
+
+    const fromAlbum = albumCoverLookup.get(track.albumId);
+    const rawCover = track.coverPath || fromAlbum?.coverPath || null;
+    return resolveCoverSrc(rawCover, fromAlbum?.coverUpdatedAt);
+  }, [
+    playback.isAudition,
+    playback.auditionTrack,
+    playback.currentTrack,
+    albumCoverLookup,
+    opticalCoverPath,
+    opticalCoverUpdatedAt,
+    opticalDiscId,
+  ]);
+
+  useEffect(() => {
+    setCoverErr(false);
+  }, [matchedAlbumCover]);
+
+  const fallbackDuration = resolveEffectiveTrackDuration(
+    playback.currentTrack,
+    playback.durationSecs,
+    playback.isAudition,
+  );
+  const activeTrackKey = playback.isAudition
+    ? `audition::${playback.auditionTrack?.fsId ?? playback.auditionTrack?.url ?? ''}`
+    : `local::${playback.currentTrack?.id ?? ''}`;
+
+  // True source specification (never mixer output)
+  const specBadge = useMemo(() => {
+    const sp = playback.signalPath;
+    const opticalCddaFormat =
+      isOpticalTrack &&
+      playback.currentTrack?.format &&
+      playback.currentTrack.format.toUpperCase().includes('CD-DA')
+        ? playback.currentTrack.format
+        : null;
+
+    if (
+      sp &&
+      (sp.sourceSampleRate > 0 ||
+        sp.sourceBitDepth > 0 ||
+        (sp.sourceCodec && sp.sourceCodec.trim().length > 0))
+    ) {
+      return formatAudioSpec(
+        sp.sourceSampleRate,
+        sp.sourceBitDepth,
+        opticalCddaFormat || sp.sourceCodec,
+      );
+    }
+    if (!playback.isAudition && playback.currentTrack) {
+      const t = playback.currentTrack;
+      if (t.sampleRate > 0 || t.bitDepth > 0 || t.format) {
+        return formatAudioSpec(t.sampleRate, t.bitDepth, t.format);
+      }
+    }
+    if (playback.sampleRate > 0 || playback.bitDepth > 0) {
+      return formatAudioSpec(
+        playback.sampleRate,
+        playback.bitDepth,
+        playback.currentTrack?.format,
+      );
+    }
+    if (playback.codecInfo && playback.codecInfo.trim()) {
+      return playback.codecInfo.trim();
+    }
+    return null;
+  }, [
+    playback.signalPath,
+    playback.isAudition,
+    playback.currentTrack,
+    playback.sampleRate,
+    playback.bitDepth,
+    playback.codecInfo,
+    isOpticalTrack,
+  ]);
+
+  const specAlreadyHasBitrate = Boolean(specBadge && /(kbps|mbps)/i.test(specBadge));
+  const fallbackBitrateKbps =
+    playback.signalPath?.sourceBitrateKbps ||
+    playback.bitrateKbps ||
+    playback.currentTrack?.bitrateKbps ||
+    0;
+
+  const hasTrack = Boolean(playback.currentTrack || playback.auditionTrack);
+  const canSwitchTrack = hasTrack && (!playback.isAudition || hasCloudQueueNav);
+  const displayQueueCount =
+    isCloudStream && cloudStreamQueue ? cloudStreamQueue.items.length : playback.queue.length;
+
+  const bitPerfectEnabled = Boolean(playback.bitPerfectMode);
+  const dopActive = Boolean(playback.dopActive);
+  const ramPreloadActive = Boolean(playback.ramPreloadActive);
+  const gracefulStopMode = (playback.gracefulStopMode || 'off') as GracefulStopMode;
+  const gracefulStopWaitTrackEnd = playback.gracefulStopWaitTrackEnd ?? true;
+  const gracefulStopLabel = formatGracefulStopLabel(
+    gracefulStopMode,
+    playback.gracefulStopTargetAt,
+    gracefulStopWaitTrackEnd,
+  );
+
+  const fallbackReasonText = useMemo(
+    () => sanitizeFallbackReason(playback.deviceFallbackReason),
+    [playback.deviceFallbackReason],
+  );
+  const hasDeviceFallback = Boolean(
+    playback.deviceFallbackReason && playback.deviceFallbackReason.trim(),
+  );
+  const standbyDeviceLabel = useMemo(() => {
+    if (hasDeviceFallback) return null;
+    const raw = playback.standbyDeviceName?.trim();
+    if (!raw) return null;
+    return formatFriendlyDeviceName(raw) || raw;
+  }, [hasDeviceFallback, playback.standbyDeviceName]);
+  const isIdleExclusiveReleased = Boolean(
+    playback.idleExclusiveReleased && !playback.isPlaying,
+  );
+  const channelGuardActive = Boolean(playback.channelGuardActive);
+
+  const signalPurityPill = useMemo(() => {
+    const sp = playback.signalPath;
+    const q = sp?.quality;
+    const isIdleOrMissing = !q || q === 'idle';
+    const exclusiveLive = isIdleOrMissing
+      ? Boolean(sp ? sp.exclusiveActive : playback.wasapiExclusive)
+      : Boolean(sp?.exclusiveActive);
+    const sampleRateMismatch = Boolean(
+      !isIdleOrMissing &&
+        !dopActive &&
+        sp &&
+        sp.sourceSampleRate > 0 &&
+        sp.outputSampleRate > 0 &&
+        sp.sourceSampleRate < 2_800_000 &&
+        sp.sourceSampleRate !== sp.outputSampleRate,
+    );
+    const channelMismatch = Boolean(
+      !isIdleOrMissing &&
+        !dopActive &&
+        sp &&
+        sp.sourceChannels > 0 &&
+        sp.outputChannels > 0 &&
+        sp.sourceChannels !== sp.outputChannels,
+    );
+
+    if (hasDeviceFallback) {
+      if (exclusiveLive) {
+        return {
+          label: '无损高清',
+          dotClass: 'bg-sky-400',
+          pillClass: 'bg-sky-500/12 text-sky-300 border-sky-500/25 hover:bg-sky-500/20',
+        };
+      }
+      return {
+        label: '系统混音',
+        dotClass: 'bg-amber-400',
+        pillClass:
+          'bg-amber-500/12 text-amber-300 border-amber-500/25 hover:bg-amber-500/20',
+      };
+    }
+
+    if (dopActive && exclusiveLive && bitPerfectEnabled && !standbyDeviceLabel) {
+      return {
+        label: 'DoP 原生',
+        dotClass: 'bg-[#34d399]',
+        pillClass:
+          'bg-emerald-500/12 text-emerald-300 border-emerald-500/25 hover:bg-emerald-500/20',
+      };
+    }
+
+    if (
+      !standbyDeviceLabel &&
+      !channelGuardActive &&
+      !sampleRateMismatch &&
+      !channelMismatch &&
+      ((q === 'bitPerfect' && exclusiveLive) ||
+        (isIdleOrMissing && exclusiveLive && bitPerfectEnabled))
+    ) {
+      return {
+        label: '源码直通',
+        dotClass: 'bg-emerald-400',
+        pillClass:
+          'bg-emerald-500/12 text-emerald-300 border-emerald-500/25 hover:bg-emerald-500/20',
+      };
+    }
+
+    if (q === 'highQualityLossless' || exclusiveLive) {
+      return {
+        label: '无损高清',
+        dotClass: 'bg-sky-400',
+        pillClass: 'bg-sky-500/12 text-sky-300 border-sky-500/25 hover:bg-sky-500/20',
+      };
+    }
+    return {
+      label: '系统混音',
+      dotClass: 'bg-amber-400',
+      pillClass: 'bg-amber-500/12 text-amber-300 border-amber-500/25 hover:bg-amber-500/20',
+    };
+  }, [
+    dopActive,
+    playback.signalPath,
+    playback.wasapiExclusive,
+    bitPerfectEnabled,
+    hasDeviceFallback,
+    standbyDeviceLabel,
+    channelGuardActive,
+  ]);
+
+  const configuredDeviceId = playback.audioDevice || 'auto';
+  const isUsingFallbackOrStandby = Boolean(hasDeviceFallback || standbyDeviceLabel);
+  const activeDeviceRaw =
+    playback.activeAudioDevice && playback.activeAudioDevice !== 'auto'
+      ? playback.activeAudioDevice
+      : isUsingFallbackOrStandby
+        ? 'auto'
+        : configuredDeviceId;
+
+  const activeOutputLabel = useMemo(() => {
+    const directActive = formatFriendlyDeviceName(playback.activeDeviceName);
+    if (directActive) return directActive;
+
+    const signalOutName = formatFriendlyDeviceName(playback.signalPath?.outputDeviceName);
+    if (signalOutName) return signalOutName;
+
+    if (activeDeviceRaw && activeDeviceRaw !== 'auto') {
+      const matched = audioDevices.find(
+        (d) => d.id === activeDeviceRaw || d.name === activeDeviceRaw,
+      );
+      const matchedFriendly = formatFriendlyDeviceName(matched?.name);
+      if (matchedFriendly) return matchedFriendly;
+    }
+
+    if (!isUsingFallbackOrStandby) {
+      const configuredFriendly = formatFriendlyDeviceName(playback.configuredDeviceName);
+      if (configuredFriendly) return configuredFriendly;
+    }
+
+    if (!activeDeviceRaw || activeDeviceRaw === 'auto') {
+      const def = audioDevices.find((d) => d.isDefault && d.id !== 'auto');
+      const defFriendly = formatFriendlyDeviceName(def?.name);
+      if (defFriendly) return defFriendly;
+    }
+
+    return formatFriendlyDeviceName(activeDeviceRaw) || '系统默认';
+  }, [
+    playback.activeDeviceName,
+    playback.signalPath?.outputDeviceName,
+    playback.configuredDeviceName,
+    activeDeviceRaw,
+    audioDevices,
+    isUsingFallbackOrStandby,
+  ]);
+
+  const outputPillTooltip = useMemo(() => {
+    const releaseSuffix = isIdleExclusiveReleased
+      ? ' · 独占锁已暂释 · 继续播放自动重锁'
+      : '';
+    if (hasDeviceFallback) {
+      const reason = fallbackReasonText || '音频输出设备已回退至系统默认';
+      return `${reason}（当前输出：${activeOutputLabel}）${releaseSuffix}`;
+    }
+    if (standbyDeviceLabel) {
+      return `当前输出：${activeOutputLabel}（已绑定外置 DAC「${standbyDeviceLabel}」待机离线，开启电源后自动接管）${releaseSuffix}`;
+    }
+    if (isIdleExclusiveReleased) {
+      return `当前输出：${activeOutputLabel}（独占锁已暂释 · 继续播放自动重锁）· 点击查看信号链路与切换设备`;
+    }
+    return `音频输出：${activeOutputLabel}${playback.wasapiExclusive ? '（WASAPI 独占）' : ''} · 点击查看信号链路与切换设备`;
+  }, [
+    hasDeviceFallback,
+    fallbackReasonText,
+    activeOutputLabel,
+    standbyDeviceLabel,
+    isIdleExclusiveReleased,
+    playback.wasapiExclusive,
+  ]);
+
+  const handleToggleAudioPopover = () => {
+    const nextOpen = !audioPopoverOpen;
+    if (nextOpen) {
+      setQueueDrawerOpen(false);
+      setSleepTimerOpen(false);
+    }
+    setAudioPopoverOpen(nextOpen);
+  };
+
+  const handleToggleSleepTimer = () => {
+    const nextOpen = !sleepTimerOpen;
+    if (nextOpen) {
+      setAudioPopoverOpen(false);
+      setQueueDrawerOpen(false);
+    }
+    setSleepTimerOpen(nextOpen);
+  };
+
+  const handleLocateActiveTrack = () => {
+    if (playback.isAudition || !playback.currentTrack) return;
+    setAudioPopoverOpen(false);
+    setSleepTimerOpen(false);
+    setQueueDrawerOpen(false);
+    if (isOpticalTrack) {
+      setNowPlayingOpen(false);
+      setWorkspace('optical');
+      return;
+    }
+    locateCurrentTrackAlbum();
+  };
+
+  const canInspectActivePurity = Boolean(
+    !isOpticalTrack &&
+      activeLocalTrack &&
+      isReadableLocalFilePath(activeLocalTrack.filePath),
+  );
+
+  const specBadgeTooltip = isOpticalTrack
+    ? '打开光驱工作台'
+    : canInspectActivePurity
+      ? '查看音源频谱与位深'
+      : '查看信号链路与输出设备';
+
+  const handleSpecBadgeClick = () => {
+    if (isOpticalTrack) {
+      setAudioPopoverOpen(false);
+      setSleepTimerOpen(false);
+      setQueueDrawerOpen(false);
+      setNowPlayingOpen(false);
+      setWorkspace('optical');
+      return;
+    }
+    if (activeLocalTrack && isReadableLocalFilePath(activeLocalTrack.filePath)) {
+      setAudioPopoverOpen(false);
+      setSleepTimerOpen(false);
+      setQueueDrawerOpen(false);
+      void inspectTrackPurity(activeLocalTrack.filePath, activeLocalTrack.title);
+      return;
+    }
+    handleToggleAudioPopover();
+  };
+
+  const handleToggleBitPerfect = async (nextEnabled?: boolean) => {
+    const target = nextEnabled !== undefined ? nextEnabled : !bitPerfectEnabled;
+    setTogglingBitPerfect(true);
+    try {
+      await setBitPerfectMode(target);
+    } finally {
+      setTogglingBitPerfect(false);
+    }
+  };
+
+  const handleVolumeWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (bitPerfectEnabled) return;
+    e.preventDefault();
+    const step = e.deltaY < 0 ? 5 : -5;
+    const base = playback.muted ? 0 : playback.volume;
+    const next = Math.max(0, Math.min(100, base + step));
+    if (playback.muted && next > 0) {
+      void setMuted(false);
+    }
+    void setVolume(next);
+  };
+
+  const handleDownloadCurrentCloud = async () => {
+    setDownloadingCurrent(true);
+    try {
+      await downloadCurrentCloudTrack();
+    } finally {
+      setDownloadingCurrent(false);
+    }
+  };
+
+  const LoopIcon =
+    playback.loopMode === 'one'
+      ? Repeat1
+      : playback.loopMode === 'shuffle'
+        ? Shuffle
+        : Repeat;
+
+  const loopLabel =
+    playback.loopMode === 'one'
+      ? '单曲循环'
+      : playback.loopMode === 'shuffle'
+        ? '随机播放'
+        : '列表循环';
+
+  const VolumeIcon =
+    playback.muted || (!bitPerfectEnabled && playback.volume === 0)
+      ? VolumeX
+      : !bitPerfectEnabled && playback.volume < 45
+        ? Volume1
+        : Volume2;
+
+  return (
+    <div className="relative shrink-0 z-[38] select-none">
+      {/* Unified DAC & Signal Path Popover */}
+      <UnifiedAudioOutputPopover
+        open={audioPopoverOpen}
+        onClose={() => setAudioPopoverOpen(false)}
+      />
+
+      {/* Sleep Timer Popover */}
+      <SleepTimerPopover
+        open={sleepTimerOpen}
+        onClose={() => setSleepTimerOpen(false)}
+        triggerRef={sleepTimerButtonRef}
+        currentMode={gracefulStopMode}
+        waitTrackEnd={gracefulStopWaitTrackEnd}
+        countdownLabel={gracefulStopLabel}
+        onSelectMode={setGracefulStopMode}
+      />
+
+      {/* Virtualized Slide-Up Playback Queue Drawer */}
+      <QueueDrawer />
+
+      {/* Main Player Surface */}
+      <footer className="relative h-[82px] bg-[#121419]/98 backdrop-blur-xl border-t border-white/[0.07] px-5 flex items-center justify-between gap-4">
+        {/* Left: Square Album Cover + Track Info + Source Spec & Signal Purity */}
+        <div className="flex items-center gap-3 min-w-0 w-[35%]">
+          <button
+            type="button"
+            onClick={() => {
+              if (!hasTrack) return;
+              setAudioPopoverOpen(false);
+              setSleepTimerOpen(false);
+              setQueueDrawerOpen(false);
+              setNowPlayingOpen(true);
+            }}
+            disabled={!hasTrack}
+            title="展开歌词与数字画册"
+            aria-label="展开歌词与数字画册"
+            className={`group relative w-[50px] h-[50px] rounded-lg bg-[#111318] border border-white/[0.08] overflow-hidden shrink-0 flex items-center justify-center transition-colors ${
+              hasTrack
+                ? 'cursor-pointer hover:border-[#D4A853]/45 focus:outline-none focus-visible:ring-1 focus-visible:ring-[#D4A853]/60'
+                : 'cursor-default'
+            }`}
+          >
+            {matchedAlbumCover && !coverErr ? (
+              <img
+                src={matchedAlbumCover}
+                alt={activeTitle}
+                onError={() => setCoverErr(true)}
+                className="w-full h-full object-cover"
+              />
+            ) : (
+              <VinylCoverPlaceholder iconSize="sm" spinning={playback.isPlaying} />
+            )}
+            {hasTrack && (
+              <span className="pointer-events-none absolute inset-0 bg-[#0C0D10]/55 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                <Maximize2 className="w-4 h-4 text-[#ECEEF2]" />
+              </span>
+            )}
+          </button>
+
+          <div className="min-w-0 flex-1">
+            {!playback.isAudition && playback.currentTrack ? (
+              <button
+                type="button"
+                onClick={handleLocateActiveTrack}
+                title={
+                  isOpticalTrack
+                    ? `${activeTitle} · 打开光驱工作台`
+                    : `${activeTitle} · 跳转至所属专辑详情 (Ctrl+L)`
+                }
+                className="block max-w-full text-left text-[13px] font-medium text-[#ECEEF2] hover:text-[#D4A853] truncate leading-tight transition-colors cursor-pointer"
+              >
+                {activeTitle}
+              </button>
+            ) : (
+              <p
+                title={activeTitle}
+                className="text-[13px] font-medium text-[#ECEEF2] truncate leading-tight"
+              >
+                {activeTitle}
+              </p>
+            )}
+            {!playback.isAudition && playback.currentTrack ? (
+              <button
+                type="button"
+                onClick={handleLocateActiveTrack}
+                title={
+                  isOpticalTrack
+                    ? `${activeArtist} · 打开光驱工作台`
+                    : `${activeArtist} · 跳转至所属专辑详情 (Ctrl+L)`
+                }
+                className="block max-w-full text-left text-[12px] text-[#9BA1AE] hover:text-[#ECEEF2] hover:underline underline-offset-2 truncate mt-0.5 leading-tight transition-colors cursor-pointer"
+              >
+                {activeArtist}
+              </button>
+            ) : (
+              <p
+                title={activeArtist}
+                className="text-[12px] text-[#9BA1AE] truncate mt-0.5 leading-tight"
+              >
+                {activeArtist}
+              </p>
+            )}
+            <div className="flex items-center gap-1.5 mt-1 flex-nowrap overflow-hidden min-w-0 text-[11px]">
+              {isBuffering && (
+                <span
+                  title={bufferingLabel}
+                  className="inline-flex items-center gap-1 font-mono tabular-nums text-[#D4A853] min-w-0 shrink whitespace-nowrap"
+                >
+                  <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                  <span className="truncate max-w-[196px]">
+                    {bufferingLabel}
+                  </span>
+                </span>
+              )}
+
+              {!isBuffering && playback.isAudition && (
+                <>
+                  {isCloudStream ? (
+                    <span className="inline-flex items-center gap-1 text-[#9BA1AE] shrink-0 whitespace-nowrap">
+                      <Cloud className="w-3 h-3 shrink-0" />
+                      <span>云端播放</span>
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 text-[#9BA1AE] shrink-0 whitespace-nowrap">
+                      <Radio className="w-3 h-3 shrink-0" />
+                      <span>在线试听</span>
+                    </span>
+                  )}
+                  {(specBadge || hasTrack) && (
+                    <span className="text-[#636978] shrink-0">·</span>
+                  )}
+                </>
+              )}
+
+              {/* Clickable Signal Purity Pill (single core transport status badge) */}
+              {hasTrack && (
+                <button
+                  type="button"
+                  onClick={handleToggleAudioPopover}
+                  title={
+                    hasDeviceFallback
+                      ? `${fallbackReasonText || '音频输出设备已回退'}（点击查看信号链路）`
+                      : isIdleExclusiveReleased
+                        ? '独占锁已暂释 · 继续播放自动重锁（点击查看信号链路）'
+                        : '查看信号链路与输出设备'
+                  }
+                  className={`inline-flex items-center gap-1 px-1.5 py-[1px] rounded text-[11px] font-medium border transition-colors shrink-0 whitespace-nowrap ${
+                    audioPopoverOpen
+                      ? 'bg-[#D4A853]/15 text-[#D4A853] border-[#D4A853]/35'
+                      : signalPurityPill.pillClass
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${signalPurityPill.dotClass}`}
+                  />
+                  <span>{signalPurityPill.label}</span>
+                </button>
+              )}
+
+              {/* Clean unbordered mono audio specs separated by · */}
+              {specBadge ? (
+                <>
+                  {hasTrack && <span className="text-[#636978] shrink-0">·</span>}
+                  <button
+                    type="button"
+                    onClick={handleSpecBadgeClick}
+                    title={`${specBadge} · ${specBadgeTooltip}`}
+                    className="inline-flex items-center gap-1 font-mono tabular-nums text-[#9BA1AE] hover:text-[#ECEEF2] transition-colors min-w-0 shrink overflow-hidden whitespace-nowrap cursor-pointer"
+                  >
+                    <span className="truncate">{specBadge}</span>
+                    {!specAlreadyHasBitrate && (
+                      <LiveBitrateText
+                        fallbackBitrateKbps={fallbackBitrateKbps}
+                        withLeadingDot
+                      />
+                    )}
+                  </button>
+                </>
+              ) : hasTrack ? (
+                <LiveBitrateText
+                  fallbackBitrateKbps={fallbackBitrateKbps}
+                  onClick={handleSpecBadgeClick}
+                  title={specBadgeTooltip}
+                />
+              ) : null}
+
+              {hasTrack && ramPreloadActive && (
+                <>
+                  <span className="text-[#636978] shrink-0">·</span>
+                  <button
+                    type="button"
+                    onClick={handleToggleAudioPopover}
+                    title="已预载至内存"
+                    className="font-mono tabular-nums text-[#9BA1AE] hover:text-[#ECEEF2] transition-colors shrink-0 whitespace-nowrap"
+                  >
+                    RAM
+                  </button>
+                </>
+              )}
+
+              {hasTrack && hasDeviceFallback && (
+                <>
+                  <span className="text-[#636978] shrink-0">·</span>
+                  <button
+                    type="button"
+                    onClick={handleToggleAudioPopover}
+                    title={fallbackReasonText || '输出设备已回退至系统默认'}
+                    className="inline-flex items-center gap-1 text-amber-300 hover:text-amber-200 transition-colors shrink-0 whitespace-nowrap"
+                  >
+                    <AlertTriangle className="w-3 h-3 shrink-0" />
+                    <span>输出已回退</span>
+                  </button>
+                </>
+              )}
+
+              {playback.playbackError && (
+                <>
+                  <span className="text-[#636978] shrink-0">·</span>
+                  <span
+                    title={playback.playbackError}
+                    className="inline-flex items-center gap-1 text-rose-300 min-w-0 shrink max-w-[180px] whitespace-nowrap"
+                  >
+                    <AlertCircle className="w-3 h-3 shrink-0" />
+                    <span className="truncate">{playback.playbackError}</span>
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Center: Transport Controls + Isolated 250ms Seek Bar & Timestamps */}
+        <div className="flex flex-col items-center justify-center gap-1 w-[26%] pt-[3px]">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => void cycleLoopMode()}
+              title={`循环模式：${loopLabel}`}
+              className={`p-1.5 rounded-lg transition-colors ${
+                playback.loopMode !== 'list'
+                  ? 'text-[#D4A853] bg-[#D4A853]/12'
+                  : 'text-[#9BA1AE] hover:text-[#ECEEF2] hover:bg-white/[0.05]'
+              }`}
+            >
+              <LoopIcon className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void prevTrack()}
+              disabled={!canSwitchTrack || isCloudLoading}
+              title={hasCloudQueueNav ? '上一首云端单曲' : '上一曲'}
+              className="p-2 rounded-lg text-[#ECEEF2] hover:bg-white/[0.06] disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
+            >
+              <SkipBack className="w-4 h-4 fill-current" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void togglePlay()}
+              disabled={!hasTrack || isCloudLoading}
+              title={
+                isBuffering
+                  ? bufferingLabel
+                  : playback.isPlaying
+                    ? '暂停 (Space)'
+                    : '播放 (Space)'
+              }
+              className="w-9 h-9 rounded-full bg-[#D4A853] hover:bg-[#DFB968] text-[#111215] flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed transition-colors active:scale-95"
+            >
+              {isBuffering ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : playback.isPlaying ? (
+                <Pause className="w-4 h-4 fill-current" />
+              ) : (
+                <Play className="w-4 h-4 fill-current ml-0.5" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void nextTrack()}
+              disabled={!canSwitchTrack || isCloudLoading}
+              title={hasCloudQueueNav ? '下一首云端单曲' : '下一曲'}
+              className="p-2 rounded-lg text-[#ECEEF2] hover:bg-white/[0.06] disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
+            >
+              <SkipForward className="w-4 h-4 fill-current" />
+            </button>
+          </div>
+
+          <PlaybackSeekSection
+            hasTrack={hasTrack}
+            trackKey={activeTrackKey}
+            currentTrack={playback.currentTrack}
+            isAudition={playback.isAudition}
+            fallbackPosition={playback.positionSecs || 0}
+            fallbackDuration={fallbackDuration}
+            seekPlayer={seekPlayer}
+          />
+        </div>
+
+        {/* Right: Cloud Single Download + Output Device Pill + Bit-Perfect/Volume + Queue */}
+        <div className="flex items-center justify-end gap-2 w-[39%] min-w-0">
+          {canDownloadCurrentCloud && (
+            <button
+              type="button"
+              onClick={() => void handleDownloadCurrentCloud()}
+              disabled={downloadingCurrent}
+              title="下载当前播放的云端单曲"
+              className="px-2.5 py-1.5 rounded-lg bg-[#D4A853]/12 hover:bg-[#D4A853]/20 border border-[#D4A853]/25 text-[#D4A853] text-[12px] font-medium inline-flex items-center gap-1.5 shrink-0 transition-colors disabled:opacity-50"
+            >
+              {downloadingCurrent ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
+              <span>下载此曲</span>
+            </button>
+          )}
+
+          {/* Clickable Output Device Quick-Switch Button */}
+          <button
+            type="button"
+            onClick={handleToggleAudioPopover}
+            title={outputPillTooltip}
+            className={`px-2.5 py-1.5 rounded-lg border text-[12px] font-medium inline-flex items-center gap-1.5 min-w-0 shrink ${
+              isIdleExclusiveReleased ? 'max-w-[196px]' : 'max-w-[156px]'
+            } transition-colors ${
+              audioPopoverOpen
+                ? 'bg-[#D4A853]/12 text-[#D4A853] border-[#D4A853]/25'
+                : hasDeviceFallback
+                  ? 'bg-amber-500/10 text-amber-200 border-amber-500/25 hover:bg-amber-500/15'
+                  : standbyDeviceLabel
+                    ? 'bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.09] text-[#ECEEF2]'
+                    : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#9BA1AE] hover:text-[#ECEEF2] border-white/[0.08]'
+            }`}
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                hasDeviceFallback
+                  ? 'bg-amber-400'
+                  : standbyDeviceLabel
+                    ? 'bg-amber-400/65'
+                    : isIdleExclusiveReleased
+                      ? 'bg-[#D4A853]'
+                      : playback.wasapiExclusive
+                        ? 'bg-emerald-400'
+                        : 'bg-[#636978]'
+              }`}
+            />
+            <span className="truncate">{activeOutputLabel}</span>
+            {isIdleExclusiveReleased && (
+              <span
+                title="独占锁已暂释 · 继续播放自动重锁"
+                className="text-[11px] font-normal text-[#D4A853] shrink-0 whitespace-nowrap"
+              >
+                · 已暂释
+              </span>
+            )}
+          </button>
+
+          {/* Bit-Perfect 0.0 dB Volume Lock OR Software Volume Slider */}
+          {bitPerfectEnabled ? (
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => void setMuted(!playback.muted)}
+                title={playback.muted ? '取消静音' : '静音'}
+                className="p-1.5 rounded-lg text-[#9BA1AE] hover:text-[#ECEEF2] hover:bg-white/[0.05] transition-colors"
+              >
+                <VolumeIcon className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                disabled={togglingBitPerfect}
+                onClick={() => void handleToggleBitPerfect(false)}
+                title="已锁定 0.0 dB 源码直通，点击切换为软件音量"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/18 border border-emerald-500/25 text-emerald-300 text-[11px] font-mono font-medium tabular-nums transition-colors disabled:opacity-50"
+              >
+                {togglingBitPerfect ? (
+                  <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                ) : (
+                  <Lock className="w-3 h-3 shrink-0" />
+                )}
+                <span>0.0 dB</span>
+              </button>
+            </div>
+          ) : (
+            <div
+              onWheel={handleVolumeWheel}
+              title="滚动滚轮调节音量 (±5%)"
+              className="flex items-center gap-1.5 group shrink-0"
+            >
+              <button
+                type="button"
+                onClick={() => void setMuted(!playback.muted)}
+                title={playback.muted ? '取消静音' : '静音'}
+                className="p-1.5 rounded-lg text-[#9BA1AE] hover:text-[#ECEEF2] hover:bg-white/[0.05] transition-colors"
+              >
+                <VolumeIcon className="w-4 h-4" />
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={playback.muted ? 0 : playback.volume}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (playback.muted && v > 0) void setMuted(false);
+                  void setVolume(v);
+                }}
+                aria-label="音量"
+                className="hires-slider w-20"
+              />
+              <span className="w-8 text-right font-mono text-[11px] tabular-nums text-[#636978]">
+                {playback.muted ? 0 : playback.volume}%
+              </span>
+              <button
+                type="button"
+                disabled={togglingBitPerfect}
+                onClick={() => void handleToggleBitPerfect(true)}
+                title="锁定 0.0 dB 源码直通"
+                aria-label="锁定 0.0 dB 源码直通"
+                className="p-1.5 rounded-lg text-[#636978] hover:text-[#D4A853] hover:bg-white/[0.05] transition-colors disabled:opacity-50"
+              >
+                {togglingBitPerfect ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D4A853]" />
+                ) : (
+                  <Unlock className="w-3.5 h-3.5" />
+                )}
+              </button>
+            </div>
+          )}
+
+          <div className="h-4 w-[1px] bg-white/[0.08] shrink-0" />
+
+          {/* Permanent Minimalist Sleep Timer Button */}
+          <button
+            ref={sleepTimerButtonRef}
+            type="button"
+            onClick={handleToggleSleepTimer}
+            aria-expanded={sleepTimerOpen}
+            aria-label="定时停止播放"
+            title={gracefulStopLabel ? `定时停止：${gracefulStopLabel}` : '定时停止播放'}
+            className={`inline-flex items-center gap-1 rounded-lg border shrink-0 whitespace-nowrap transition-colors ${
+              gracefulStopLabel
+                ? 'px-2 py-1.5 bg-[#D4A853]/12 hover:bg-[#D4A853]/20 border-[#D4A853]/35 text-[#D4A853] text-[11px] font-mono font-medium tabular-nums'
+                : sleepTimerOpen
+                  ? 'p-1.5 bg-[#D4A853]/12 border-[#D4A853]/30 text-[#D4A853]'
+                  : 'p-1.5 bg-transparent hover:bg-white/[0.05] border-transparent text-[#9BA1AE] hover:text-[#ECEEF2]'
+            }`}
+          >
+            <Timer className="w-4 h-4 shrink-0" />
+            {gracefulStopLabel && <span>{gracefulStopLabel}</span>}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              const next = !queueDrawerOpen;
+              if (next) {
+                setAudioPopoverOpen(false);
+                setSleepTimerOpen(false);
+              }
+              setQueueDrawerOpen(next);
+            }}
+            title="播放队列"
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-medium transition-colors shrink-0 ${
+              queueDrawerOpen
+                ? 'bg-[#D4A853]/12 text-[#D4A853] border border-[#D4A853]/25'
+                : 'text-[#9BA1AE] hover:text-[#ECEEF2] hover:bg-white/[0.05] border border-transparent'
+            }`}
+          >
+            <ListMusic className="w-4 h-4" />
+            <span className="font-mono tabular-nums text-[11px]">
+              {displayQueueCount}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setAudioPopoverOpen(false);
+              setSleepTimerOpen(false);
+              setQueueDrawerOpen(false);
+              void setMiniMode(true);
+            }}
+            title="切换桌面置顶迷你转盘"
+            aria-label="切换桌面置顶迷你转盘"
+            className="p-1.5 rounded-lg text-[#9BA1AE] hover:text-[#D4A853] hover:bg-white/[0.05] border border-transparent hover:border-white/[0.08] transition-colors shrink-0"
+          >
+            <Minimize2 className="w-4 h-4" />
+          </button>
+        </div>
+      </footer>
+    </div>
+  );
+};

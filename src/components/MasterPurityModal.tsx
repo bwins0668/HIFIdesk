@@ -1,0 +1,1224 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Copy,
+  FileAudio,
+  FileText,
+  FolderOpen,
+  Info,
+  Loader2,
+  RefreshCw,
+  X,
+} from 'lucide-react';
+import type { RipLogItem } from '../types/ipc';
+import { formatBytes, parseIpcError, tauriApi } from '../api/tauri';
+import { useAppStore } from '../store/useAppStore';
+import { formatRateLabel } from '../utils/audioFormat';
+
+function isTopMostModal(selfEl: HTMLElement | null): boolean {
+  if (!selfEl) return true;
+  const selector = '[data-top-modal="true"], [role="dialog"][aria-modal="true"]';
+  const modals = Array.from(document.querySelectorAll<HTMLElement>(selector));
+  if (modals.length <= 1) return true;
+  if (
+    typeof document.elementsFromPoint === 'function' &&
+    window.innerWidth > 0 &&
+    window.innerHeight > 0
+  ) {
+    const hitStack = document.elementsFromPoint(
+      Math.floor(window.innerWidth / 2),
+      Math.floor(window.innerHeight / 2),
+    );
+    for (const node of hitStack) {
+      if (node instanceof HTMLElement && node.matches(selector)) {
+        return node === selfEl || selfEl.contains(node);
+      }
+    }
+  }
+  let topEl = modals[0];
+  let topZ = Number.parseInt(window.getComputedStyle(topEl).zIndex, 10) || 0;
+  for (let i = 1; i < modals.length; i += 1) {
+    const candidate = modals[i];
+    const z = Number.parseInt(window.getComputedStyle(candidate).zIndex, 10) || 0;
+    if (z >= topZ) {
+      topEl = candidate;
+      topZ = z;
+    }
+  }
+  return topEl === selfEl || selfEl.contains(topEl);
+}
+
+function extractParentFolder(filePath?: string | null): string | null {
+  if (!filePath) return null;
+  const trimmed = filePath.trim();
+  if (!trimmed) return null;
+  const lastSep = Math.max(trimmed.lastIndexOf('\\'), trimmed.lastIndexOf('/'));
+  return lastSep > 0 ? trimmed.slice(0, lastSep) : trimmed;
+}
+
+type VerdictTone = 'emerald' | 'amber' | 'slate' | 'rose';
+
+interface VerdictVisual {
+  tone: VerdictTone;
+  containerClass: string;
+  iconClass: string;
+  fallbackLabel: string;
+}
+
+interface UltrasonicSpectrumView {
+  binsDbfs: number[];
+  maxFreqHz: number;
+  nyquistHz: number;
+  cutoffFreqHz: number | null;
+  audibleBandMeanDbfs: number;
+  ultrasonicBandMeanDbfs: number | null;
+  verdict: string;
+  verdictLabel: string;
+}
+
+interface SpectrumVerdictVisual {
+  pillClass: string;
+  ultrasonicValueClass: string;
+  fallbackLabel: string;
+}
+
+interface FreqTick {
+  freqHz: number;
+  label: string;
+  anchor: 'start' | 'middle' | 'end';
+}
+
+const SPECTRUM_SVG_WIDTH = 480;
+const SPECTRUM_SVG_HEIGHT = 112;
+const SPECTRUM_PLOT_LEFT = 36;
+const SPECTRUM_PLOT_RIGHT = 470;
+const SPECTRUM_PLOT_TOP = 10;
+const SPECTRUM_PLOT_BOTTOM = 94;
+const SPECTRUM_PLOT_WIDTH = SPECTRUM_PLOT_RIGHT - SPECTRUM_PLOT_LEFT;
+const SPECTRUM_PLOT_HEIGHT = SPECTRUM_PLOT_BOTTOM - SPECTRUM_PLOT_TOP;
+const SPECTRUM_MIN_DB = -110;
+const SPECTRUM_MAX_DB = 0;
+const SPECTRUM_GUIDE_LEVELS = [-30, -60, -90] as const;
+const RED_BOOK_NYQUIST_HZ = 22_050;
+
+function spectrumDbToY(db: number): number {
+  const safeDb = Number.isFinite(db) ? db : SPECTRUM_MIN_DB;
+  const clamped = Math.max(SPECTRUM_MIN_DB, Math.min(SPECTRUM_MAX_DB, safeDb));
+  const norm = (clamped - SPECTRUM_MIN_DB) / (SPECTRUM_MAX_DB - SPECTRUM_MIN_DB);
+  return SPECTRUM_PLOT_BOTTOM - norm * SPECTRUM_PLOT_HEIGHT;
+}
+
+function buildFreqTicks(maxFreqHz: number): FreqTick[] {
+  const safeMax = maxFreqHz > 0 ? maxFreqHz : RED_BOOK_NYQUIST_HZ;
+  const ticks: FreqTick[] = [{ freqHz: 0, label: '0 kHz', anchor: 'start' }];
+  const candidates = [11_000, 22_000, 36_000];
+
+  for (const freqHz of candidates) {
+    const ratio = freqHz / safeMax;
+    if (ratio >= 0.14 && ratio <= 0.86) {
+      ticks.push({
+        freqHz,
+        label: `${Math.round(freqHz / 1000)} kHz`,
+        anchor: 'middle',
+      });
+    }
+  }
+
+  ticks.push({
+    freqHz: safeMax,
+    label: `${(safeMax / 1000).toFixed(0)} kHz`,
+    anchor: 'end',
+  });
+  return ticks;
+}
+
+function resolveSpectrumVerdictVisual(verdict: string): SpectrumVerdictVisual {
+  switch (verdict) {
+    case 'nativeHiRes':
+      return {
+        pillClass: 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300',
+        ultrasonicValueClass: 'text-emerald-300',
+        fallbackLabel: '高解析频谱',
+      };
+    case 'dsdNative1Bit':
+      return {
+        pillClass: 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300',
+        ultrasonicValueClass: 'text-emerald-300',
+        fallbackLabel: '1-bit DSD 原生位流',
+      };
+    case 'suspectedUpsample':
+      return {
+        pillClass: 'bg-amber-500/10 border-amber-500/30 text-amber-300',
+        ultrasonicValueClass: 'text-amber-300',
+        fallbackLabel: '高频截断（疑似升频）',
+      };
+    case 'lossyTranscode':
+      return {
+        pillClass: 'bg-amber-500/10 border-amber-500/30 text-amber-300',
+        ultrasonicValueClass: 'text-amber-300',
+        fallbackLabel: '高频截断（疑似有损转码）',
+      };
+    case 'redBook44k':
+      return {
+        pillClass: 'bg-slate-500/10 border-slate-400/25 text-slate-300',
+        ultrasonicValueClass: 'text-[#9BA1AE]',
+        fallbackLabel: '44.1 kHz 标准带宽',
+      };
+    default:
+      return {
+        pillClass: 'bg-slate-500/10 border-slate-400/25 text-slate-300',
+        ultrasonicValueClass: 'text-[#ECEEF2]',
+        fallbackLabel: '频谱分布',
+      };
+  }
+}
+
+const UltrasonicSpectrumCard: React.FC<{
+  spectrum: UltrasonicSpectrumView;
+  isDsdOverride?: boolean;
+}> = ({ spectrum, isDsdOverride }) => {
+  const verdictVisual = resolveSpectrumVerdictVisual(spectrum.verdict);
+  const verdictLabel =
+    (spectrum.verdictLabel && spectrum.verdictLabel.trim()) || verdictVisual.fallbackLabel;
+
+  const bins = Array.isArray(spectrum.binsDbfs) ? spectrum.binsDbfs : [];
+  const hasBins = bins.length > 0;
+  const isDsd = Boolean(isDsdOverride) || spectrum.verdict === 'dsdNative1Bit';
+
+  const safeMaxFreqHz =
+    Number.isFinite(spectrum.maxFreqHz) && spectrum.maxFreqHz > 0
+      ? spectrum.maxFreqHz
+      : Number.isFinite(spectrum.nyquistHz) && spectrum.nyquistHz > 0
+        ? Math.min(spectrum.nyquistHz, 48_000)
+        : RED_BOOK_NYQUIST_HZ;
+
+  const freqToX = (freqHz: number): number => {
+    const ratio = Math.max(0, Math.min(1, freqHz / safeMaxFreqHz));
+    return SPECTRUM_PLOT_LEFT + ratio * SPECTRUM_PLOT_WIDTH;
+  };
+
+  const cutoffDisplay =
+    spectrum.cutoffFreqHz != null &&
+    Number.isFinite(spectrum.cutoffFreqHz) &&
+    spectrum.cutoffFreqHz > 0
+      ? `${(spectrum.cutoffFreqHz / 1000).toFixed(1)} kHz`
+      : isDsd
+        ? '1-bit DSD'
+        : '—';
+
+  const hasAudibleMean =
+    Number.isFinite(spectrum.audibleBandMeanDbfs) &&
+    !(isDsd && !hasBins && spectrum.audibleBandMeanDbfs === 0);
+  const audibleMeanDisplay = hasAudibleMean
+    ? `${spectrum.audibleBandMeanDbfs.toFixed(1)} dBFS`
+    : '—';
+
+  const ultrasonicMeanValue =
+    spectrum.ultrasonicBandMeanDbfs != null &&
+    Number.isFinite(spectrum.ultrasonicBandMeanDbfs)
+      ? spectrum.ultrasonicBandMeanDbfs
+      : null;
+  const ultrasonicMeanDisplay = isDsd
+    ? ultrasonicMeanValue != null
+      ? `${ultrasonicMeanValue.toFixed(1)} dBFS · 1-bit DSD`
+      : '1-bit DSD 原生'
+    : ultrasonicMeanValue != null
+      ? `${ultrasonicMeanValue.toFixed(1)} dBFS`
+      : '—';
+  const ultrasonicMeanClass = isDsd
+    ? 'text-emerald-300 font-mono tabular-nums font-medium'
+    : ultrasonicMeanValue != null
+      ? verdictVisual.ultrasonicValueClass
+      : 'text-[#636978]';
+
+  const showRedBookLine = safeMaxFreqHz > 24_000;
+  const redBookX = freqToX(RED_BOOK_NYQUIST_HZ);
+  const freqTicks = buildFreqTicks(safeMaxFreqHz);
+
+  const slotWidth = hasBins ? SPECTRUM_PLOT_WIDTH / bins.length : 0;
+  const barGap = Math.min(2, slotWidth * 0.25);
+  const barWidth = Math.max(1.5, slotWidth - barGap);
+
+  return (
+    <div className="rounded-lg bg-[#0C0D10] border border-white/[0.06] p-3.5 space-y-2.5">
+      {/* Header Row */}
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <span className="text-[12px] font-medium text-[#ECEEF2] shrink-0">
+            频谱分布
+          </span>
+          <span
+            title={verdictLabel}
+            className={`px-2 py-0.5 rounded border text-[11px] font-medium tabular-nums leading-tight shrink-0 ${verdictVisual.pillClass}`}
+          >
+            {verdictLabel}
+          </span>
+        </div>
+
+        <div className="text-[11px] font-mono tabular-nums text-[#9BA1AE] shrink-0">
+          <span>截断频率 </span>
+          <span className="text-[#ECEEF2] font-medium">{cutoffDisplay}</span>
+        </div>
+      </div>
+
+      {/* Inline Responsive Spectrum Chart */}
+      {hasBins ? (
+        <div className="rounded-md bg-[#121419] px-1.5 py-1">
+          <svg
+            viewBox={`0 0 ${SPECTRUM_SVG_WIDTH} ${SPECTRUM_SVG_HEIGHT}`}
+            className="w-full h-[112px] block"
+            role="img"
+            aria-label="频谱分布图"
+          >
+            {/* Horizontal dBFS Guide Lines */}
+            {SPECTRUM_GUIDE_LEVELS.map((level) => {
+              const y = spectrumDbToY(level);
+              return (
+                <g key={level}>
+                  <line
+                    x1={SPECTRUM_PLOT_LEFT}
+                    y1={y}
+                    x2={SPECTRUM_PLOT_RIGHT}
+                    y2={y}
+                    stroke="rgba(255,255,255,0.06)"
+                    strokeWidth={1}
+                  />
+                  <text
+                    x={SPECTRUM_PLOT_LEFT - 5}
+                    y={y + 2.8}
+                    textAnchor="end"
+                    fill="#636978"
+                    fontSize={8}
+                    className="font-mono tabular-nums select-none"
+                  >
+                    {level} dB
+                  </text>
+                </g>
+              );
+            })}
+
+            {/* Baseline Axis */}
+            <line
+              x1={SPECTRUM_PLOT_LEFT}
+              y1={SPECTRUM_PLOT_BOTTOM}
+              x2={SPECTRUM_PLOT_RIGHT}
+              y2={SPECTRUM_PLOT_BOTTOM}
+              stroke="rgba(255,255,255,0.12)"
+              strokeWidth={1}
+            />
+
+            {/* Vertical Spectrum Bars */}
+            {bins.map((rawDb, index) => {
+              const safeDb = Number.isFinite(rawDb) ? rawDb : SPECTRUM_MIN_DB;
+              const binCenterFreqHz = ((index + 0.5) / bins.length) * safeMaxFreqHz;
+              const isUltrasonic = binCenterFreqHz > RED_BOOK_NYQUIST_HZ;
+              const barFill = !isUltrasonic
+                ? '#D4A853'
+                : spectrum.verdict === 'nativeHiRes' || spectrum.verdict === 'dsdNative1Bit'
+                  ? '#34D399'
+                  : spectrum.verdict === 'suspectedUpsample' ||
+                      spectrum.verdict === 'lossyTranscode'
+                    ? '#F59E0B'
+                    : '#94A3B8';
+              const barOpacity = !isUltrasonic ? 0.82 : 0.85;
+
+              const y = spectrumDbToY(safeDb);
+              const barHeight = Math.max(1, SPECTRUM_PLOT_BOTTOM - y);
+              const barY = SPECTRUM_PLOT_BOTTOM - barHeight;
+              const barX = SPECTRUM_PLOT_LEFT + index * slotWidth + barGap / 2;
+
+              return (
+                <rect
+                  key={index}
+                  x={barX}
+                  y={barY}
+                  width={barWidth}
+                  height={barHeight}
+                  rx={1}
+                  fill={barFill}
+                  fillOpacity={barOpacity}
+                >
+                  <title>{`${(binCenterFreqHz / 1000).toFixed(1)} kHz: ${safeDb.toFixed(1)} dBFS`}</title>
+                </rect>
+              );
+            })}
+
+            {/* 22.05 kHz Red Book CD Nyquist Reference Line */}
+            {showRedBookLine && (
+              <g>
+                <line
+                  x1={redBookX}
+                  y1={SPECTRUM_PLOT_TOP}
+                  x2={redBookX}
+                  y2={SPECTRUM_PLOT_BOTTOM}
+                  stroke="rgba(255,255,255,0.28)"
+                  strokeWidth={1}
+                  strokeDasharray="3 3"
+                />
+                <rect
+                  x={redBookX + 2.5}
+                  y={SPECTRUM_PLOT_TOP - 1}
+                  width={31}
+                  height={11}
+                  rx={2}
+                  fill="#0C0D10"
+                  fillOpacity={0.82}
+                />
+                <text
+                  x={redBookX + 4.5}
+                  y={SPECTRUM_PLOT_TOP + 7}
+                  textAnchor="start"
+                  fill="rgba(236,238,242,0.75)"
+                  fontSize={8}
+                  className="font-mono tabular-nums select-none"
+                >
+                  22.05k
+                </text>
+              </g>
+            )}
+
+            {/* Bottom X-Axis Frequency Ticks */}
+            {freqTicks.map((tick) => {
+              const x = freqToX(tick.freqHz);
+              return (
+                <g key={`${tick.freqHz}-${tick.anchor}`}>
+                  <line
+                    x1={x}
+                    y1={SPECTRUM_PLOT_BOTTOM}
+                    x2={x}
+                    y2={SPECTRUM_PLOT_BOTTOM + 3}
+                    stroke="rgba(255,255,255,0.16)"
+                    strokeWidth={1}
+                  />
+                  <text
+                    x={x}
+                    y={SPECTRUM_PLOT_BOTTOM + 13}
+                    textAnchor={tick.anchor}
+                    fill="#9BA1AE"
+                    fontSize={9}
+                    className="font-mono tabular-nums select-none"
+                  >
+                    {tick.label}
+                  </text>
+                </g>
+              );
+            })}
+          </svg>
+        </div>
+      ) : isDsd ? (
+        <div className="rounded-md bg-[#121419] px-3 py-2 text-[12px] text-[#9BA1AE] leading-relaxed">
+          1-bit DSD 原生位流
+        </div>
+      ) : null}
+
+      {/* Compact 2-Column Footer Row */}
+      <div className="pt-2 border-t border-white/[0.06] grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] font-mono tabular-nums">
+        <div className="flex items-center justify-between sm:justify-start sm:gap-1.5 min-w-0">
+          <span className="font-sans text-[#9BA1AE] shrink-0">1–18 kHz 均值</span>
+          <span className={hasAudibleMean ? 'text-[#ECEEF2]' : 'text-[#636978]'}>
+            {audibleMeanDisplay}
+          </span>
+        </div>
+        <div className="flex items-center justify-between sm:justify-end sm:gap-1.5 min-w-0">
+          <span className="font-sans text-[#9BA1AE] shrink-0">&gt;23 kHz 均值</span>
+          <span className={ultrasonicMeanClass}>{ultrasonicMeanDisplay}</span>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+function extractFileBasename(filePath?: string | null): string | null {
+  if (!filePath) return null;
+  const trimmed = filePath.trim();
+  if (!trimmed) return null;
+  const segments = trimmed.split(/[\\/]+/).filter(Boolean);
+  return segments.length > 0 ? segments[segments.length - 1] : trimmed;
+}
+
+function resolveVerdictVisual(verdict: string): VerdictVisual {
+  switch (verdict) {
+    case 'trueMaster':
+      return {
+        tone: 'emerald',
+        containerClass: 'bg-emerald-500/10 border-emerald-500/25 text-emerald-200',
+        iconClass: 'text-emerald-400',
+        fallbackLabel: '高解析无损音源',
+      };
+    case 'dsd1Bit':
+      return {
+        tone: 'emerald',
+        containerClass: 'bg-emerald-500/10 border-emerald-500/25 text-emerald-200',
+        iconClass: 'text-emerald-400',
+        fallbackLabel: '1-bit DSD 原生位流',
+      };
+    case 'standardLossless':
+      return {
+        tone: 'emerald',
+        containerClass: 'bg-emerald-500/10 border-emerald-500/25 text-emerald-200',
+        iconClass: 'text-emerald-400',
+        fallbackLabel: '标准无损音源',
+      };
+    case 'paddedContainer':
+      return {
+        tone: 'amber',
+        containerClass: 'bg-amber-500/10 border-amber-500/30 text-amber-200',
+        iconClass: 'text-amber-400',
+        fallbackLabel: '低位补零封装',
+      };
+    case 'lossy':
+      return {
+        tone: 'slate',
+        containerClass: 'bg-slate-500/10 border-slate-400/25 text-slate-200',
+        iconClass: 'text-slate-400',
+        fallbackLabel: '有损压缩音频',
+      };
+    case 'corrupted':
+      return {
+        tone: 'rose',
+        containerClass: 'bg-rose-500/10 border-rose-500/30 text-rose-200',
+        iconClass: 'text-rose-400',
+        fallbackLabel: '音频流异常或已损坏',
+      };
+    default:
+      return {
+        tone: 'slate',
+        containerClass: 'bg-slate-500/10 border-slate-400/25 text-slate-200',
+        iconClass: 'text-slate-400',
+        fallbackLabel: '检测完成',
+      };
+  }
+}
+
+function resolveRipLogBadgeClass(badge: string): string {
+  if (badge.includes('异常')) {
+    return 'bg-amber-500/10 border-amber-500/30 text-amber-300';
+  }
+  if (badge.includes('AccurateRip') || badge.includes('无读取错误')) {
+    return 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300';
+  }
+  return 'bg-white/[0.05] border-white/[0.1] text-[#9BA1AE]';
+}
+
+function looksLikeAudioFilePath(path?: string | null): boolean {
+  if (!path) return false;
+  return /\.(?:flac|wav|dsf|dff|ape|alac|m4a|aiff|aif|wv|mp3|ogg|opus)$/i.test(path.trim());
+}
+
+const MasterPurityModalContent: React.FC = () => {
+  const purityModalTab = useAppStore((s) => s.purityModalTab);
+  const purityTargetPath = useAppStore((s) => s.purityTargetPath);
+  const purityLoading = useAppStore((s) => s.purityLoading);
+  const purityReport = useAppStore((s) => s.purityReport);
+  const purityError = useAppStore((s) => s.purityError);
+  const purityTrackTitle = useAppStore((s) => s.purityTrackTitle);
+  const setPurityModalTab = useAppStore((s) => s.setPurityModalTab);
+  const closePurityModal = useAppStore((s) => s.closePurityModal);
+  const inspectTrackPurity = useAppStore((s) => s.inspectTrackPurity);
+  const pushToast = useAppStore((s) => s.pushToast);
+  const currentTrackFilePath = useAppStore((s) =>
+    s.playback.isAudition ? null : (s.playback.currentTrack?.filePath ?? null),
+  );
+  const currentTrackTitle = useAppStore((s) =>
+    s.playback.isAudition ? null : (s.playback.currentTrack?.title ?? null),
+  );
+
+  const modalRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  const [ripLogs, setRipLogs] = useState<RipLogItem[]>([]);
+  const [ripLogsLoading, setRipLogsLoading] = useState(false);
+  const [ripLogsError, setRipLogsError] = useState<string | null>(null);
+  const [ripLogsLoadedPath, setRipLogsLoadedPath] = useState<string | null>(null);
+  const [ripLogsReloadTick, setRipLogsReloadTick] = useState(0);
+  const [selectedLogIndex, setSelectedLogIndex] = useState(0);
+  const [copiedLog, setCopiedLog] = useState(false);
+
+  const resolvedRipTargetPath =
+    (purityTargetPath && purityTargetPath.trim()) ||
+    (purityReport?.filePath && purityReport.filePath.trim()) ||
+    null;
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (!isTopMostModal(modalRef.current)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        closePurityModal();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [closePurityModal]);
+
+  useEffect(() => {
+    if (purityModalTab !== 'riplog') return;
+    if (!resolvedRipTargetPath) {
+      setRipLogs([]);
+      setRipLogsLoading(false);
+      setRipLogsError(null);
+      setRipLogsLoadedPath(null);
+      return;
+    }
+    const cacheKey = `${resolvedRipTargetPath}::${ripLogsReloadTick}`;
+    if (ripLogsLoadedPath === cacheKey) return;
+
+    let cancelled = false;
+    setRipLogsLoading(true);
+    setRipLogsError(null);
+    setSelectedLogIndex(0);
+    setCopiedLog(false);
+
+    void tauriApi
+      .libraryReadRipLogs(resolvedRipTargetPath)
+      .then((items) => {
+        if (cancelled) return;
+        setRipLogs(Array.isArray(items) ? items : []);
+        setRipLogsLoading(false);
+        setRipLogsError(null);
+        setRipLogsLoadedPath(cacheKey);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setRipLogs([]);
+        setRipLogsLoading(false);
+        setRipLogsError(parseIpcError(err).message);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [purityModalTab, resolvedRipTargetPath, ripLogsLoadedPath, ripLogsReloadTick]);
+
+  const subtitle =
+    (purityTrackTitle && purityTrackTitle.trim()) ||
+    extractFileBasename(purityReport?.filePath || purityTargetPath) ||
+    '本地音频轨';
+
+  const retryFilePath =
+    purityReport?.filePath ||
+    (looksLikeAudioFilePath(purityTargetPath) ? purityTargetPath : null) ||
+    (currentTrackFilePath &&
+    (!purityTrackTitle || !currentTrackTitle || currentTrackTitle.trim() === purityTrackTitle.trim())
+      ? currentTrackFilePath
+      : null);
+
+  const safeLogIndex =
+    ripLogs.length > 0 ? Math.min(Math.max(0, selectedLogIndex), ripLogs.length - 1) : 0;
+  const activeRipLog = ripLogs[safeLogIndex] ?? null;
+
+  const handleCopyRipLog = async () => {
+    if (!activeRipLog?.content) return;
+    try {
+      await navigator.clipboard.writeText(activeRipLog.content);
+      setCopiedLog(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedLog(false);
+        copyTimerRef.current = null;
+      }, 1800);
+    } catch {
+      pushToast({
+        tone: 'error',
+        title: '复制日志失败',
+        description: '无法写入系统剪贴板',
+      });
+    }
+  };
+
+  const renderVerdictIcon = (_verdict: string, tone: VerdictTone, iconClass: string) => {
+    if (tone === 'amber') {
+      return <AlertTriangle className={`w-4 h-4 shrink-0 mt-0.5 ${iconClass}`} />;
+    }
+    if (tone === 'rose') {
+      return <AlertCircle className={`w-4 h-4 shrink-0 mt-0.5 ${iconClass}`} />;
+    }
+    if (tone === 'slate') {
+      return <Info className={`w-4 h-4 shrink-0 mt-0.5 ${iconClass}`} />;
+    }
+    return <CheckCircle2 className={`w-4 h-4 shrink-0 mt-0.5 ${iconClass}`} />;
+  };
+
+  return (
+    <div
+      ref={modalRef}
+      role="dialog"
+      aria-modal="true"
+      data-top-modal="true"
+      aria-label="音源检测"
+      className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) closePurityModal();
+      }}
+    >
+      <div className="w-full max-w-[680px] max-h-[88vh] flex flex-col rounded-xl bg-[#121419] border border-white/[0.07] shadow-popover overflow-hidden">
+        {/* Header + 2-Tab Switcher */}
+        <div className="px-5 py-3.5 border-b border-white/[0.07] flex items-center justify-between gap-3 shrink-0">
+          <div className="min-w-0 flex-1">
+            <h3
+              title="音源检测"
+              className="text-[15px] font-semibold text-[#ECEEF2] tracking-tight truncate"
+            >
+              音源检测
+            </h3>
+            <p title={subtitle} className="text-[12px] text-[#9BA1AE] truncate mt-0.5">
+              {subtitle}
+            </p>
+          </div>
+
+          <div
+            role="tablist"
+            aria-label="音源检测视图切换"
+            className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-[#0C0D10] border border-white/[0.07] shrink-0"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={purityModalTab === 'analysis'}
+              onClick={() => setPurityModalTab('analysis')}
+              className={`px-2.5 py-1 rounded-md text-[12px] font-medium border transition-colors ${
+                purityModalTab === 'analysis'
+                  ? 'bg-[#D4A853]/15 text-[#D4A853] border-[#D4A853]/30'
+                  : 'bg-transparent text-[#9BA1AE] hover:text-[#ECEEF2] border-transparent'
+              }`}
+            >
+              音源分析
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={purityModalTab === 'riplog'}
+              onClick={() => setPurityModalTab('riplog')}
+              className={`px-2.5 py-1 rounded-md text-[12px] font-medium border transition-colors ${
+                purityModalTab === 'riplog'
+                  ? 'bg-[#D4A853]/15 text-[#D4A853] border-[#D4A853]/30'
+                  : 'bg-transparent text-[#9BA1AE] hover:text-[#ECEEF2] border-transparent'
+              }`}
+            >
+              抓轨日志
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={closePurityModal}
+            aria-label="关闭音源检测"
+            className="p-1.5 rounded-lg text-[#9BA1AE] hover:text-[#ECEEF2] hover:bg-white/[0.07] transition-colors shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="p-4 sm:p-5 flex-1 min-h-0 overflow-y-auto">
+          {purityModalTab === 'riplog' ? (
+            ripLogsLoading ? (
+              <div className="py-12 px-4 flex flex-col items-center justify-center gap-3 text-center">
+                <Loader2 className="w-6 h-6 animate-spin text-[#D4A853]" />
+                <p className="text-[13px] text-[#9BA1AE]">正在读取抓轨日志...</p>
+              </div>
+            ) : ripLogsError ? (
+              <div className="rounded-lg bg-rose-500/10 border border-rose-500/30 px-4 py-3.5 flex items-start justify-between gap-3 text-rose-200">
+                <div className="flex items-start gap-3 min-w-0">
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <p className="text-[13px] font-medium text-rose-100">读取抓轨日志失败</p>
+                    <p className="text-[12px] text-rose-200/90 mt-1 leading-relaxed break-words">
+                      {ripLogsError}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setRipLogsReloadTick((t) => t + 1)}
+                  className="px-2.5 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] border border-white/[0.1] text-[12px] font-medium text-[#ECEEF2] inline-flex items-center gap-1.5 transition-colors shrink-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 text-[#D4A853]" />
+                  <span>重试</span>
+                </button>
+              </div>
+            ) : activeRipLog ? (
+              <div className="space-y-3">
+                {/* Multi-log File Selector Pills */}
+                {ripLogs.length > 1 && (
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {ripLogs.map((log, idx) => {
+                      const active = idx === safeLogIndex;
+                      return (
+                        <button
+                          key={log.path}
+                          type="button"
+                          onClick={() => {
+                            setSelectedLogIndex(idx);
+                            setCopiedLog(false);
+                          }}
+                          title={log.fileName}
+                          className={`px-2.5 py-1 rounded-lg border text-[12px] font-mono inline-flex items-center gap-1.5 max-w-full transition-colors ${
+                            active
+                              ? 'bg-[#D4A853]/15 border-[#D4A853]/35 text-[#D4A853]'
+                              : 'bg-[#161920] border-white/[0.07] text-[#9BA1AE] hover:text-[#ECEEF2] hover:border-white/[0.15]'
+                          }`}
+                        >
+                          <FileText className="w-3 h-3 shrink-0" />
+                          <span className="truncate max-w-[260px]">{log.fileName}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Factual Metadata Row + Copy / Open Folder */}
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0 font-mono tabular-nums text-[#9BA1AE]">
+                    <span className="text-[#ECEEF2] font-medium">
+                      {activeRipLog.toolHint || 'Rip Log'}
+                    </span>
+                    <span className="text-[#636978]">·</span>
+                    <span>{activeRipLog.encoding || 'UTF-8'}</span>
+                    <span className="text-[#636978]">·</span>
+                    <span>{formatBytes(activeRipLog.sizeBytes)}</span>
+                    {ripLogs.length === 1 && activeRipLog.fileName && (
+                      <>
+                        <span className="text-[#636978]">·</span>
+                        <span
+                          title={activeRipLog.fileName}
+                          className="text-[#636978] truncate max-w-[200px]"
+                        >
+                          {activeRipLog.fileName}
+                        </span>
+                      </>
+                    )}
+                    {activeRipLog.summaryBadge && activeRipLog.summaryBadge.trim() && (
+                      <span
+                        className={`px-2 py-0.5 rounded border font-sans text-[11px] font-medium ${resolveRipLogBadgeClass(
+                          activeRipLog.summaryBadge.trim(),
+                        )}`}
+                      >
+                        {activeRipLog.summaryBadge.trim()}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyRipLog()}
+                      className="px-2.5 py-1 rounded-lg bg-[#161920] hover:bg-white/[0.08] border border-white/[0.08] text-[12px] font-medium text-[#ECEEF2] inline-flex items-center gap-1.5 transition-colors"
+                    >
+                      {copiedLog ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5 text-[#D4A853] shrink-0" />
+                      )}
+                      <span>{copiedLog ? '已复制' : '复制日志'}</span>
+                    </button>
+                    {extractParentFolder(activeRipLog.path) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const folder = extractParentFolder(activeRipLog.path);
+                          if (folder) void tauriApi.systemOpenFolder(folder);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-[#161920] hover:bg-white/[0.08] border border-white/[0.08] text-[12px] text-[#9BA1AE] hover:text-[#ECEEF2] inline-flex items-center gap-1.5 transition-colors"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5 text-[#D4A853] shrink-0" />
+                        <span>打开目录</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Full Decoded Rip Log Content */}
+                <pre className="font-mono text-[12px] leading-relaxed text-[#D0D5DF] bg-[#0C0D10] border border-white/[0.07] rounded-lg p-3.5 overflow-auto max-h-[52vh] whitespace-pre-wrap break-words">
+                  {activeRipLog.content}
+                </pre>
+              </div>
+            ) : (
+              <div className="py-12 px-6 flex flex-col items-center justify-center text-center">
+                <div className="w-10 h-10 rounded-xl bg-[#161920] border border-white/[0.07] flex items-center justify-center text-[#636978] mb-3">
+                  <FileText className="w-4 h-4" />
+                </div>
+                <p className="text-[13px] font-medium text-[#ECEEF2]">
+                  目录内未发现抓轨日志
+                </p>
+                <p className="text-[12px] text-[#636978] mt-1.5 max-w-[380px] leading-relaxed">
+                  仅在包含 EAC / XLD / CUETools .log 的专辑目录中显示
+                </p>
+              </div>
+            )
+          ) : purityLoading ? (
+            <div className="py-12 px-4 flex flex-col items-center justify-center gap-3 text-center">
+              <Loader2 className="w-6 h-6 animate-spin text-[#D4A853]" />
+              <p className="text-[13px] text-[#9BA1AE]">
+                正在分析音源...
+              </p>
+            </div>
+          ) : purityError ? (
+            <div className="rounded-lg bg-rose-500/10 border border-rose-500/30 px-4 py-3.5 flex items-start justify-between gap-3 text-rose-200">
+              <div className="flex items-start gap-3 min-w-0">
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <p className="text-[13px] font-medium text-rose-100">音源检测失败</p>
+                  <p className="text-[12px] text-rose-200/90 mt-1 leading-relaxed break-words">
+                    {purityError}
+                  </p>
+                </div>
+              </div>
+              {retryFilePath && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void inspectTrackPurity(retryFilePath, purityTrackTitle ?? undefined)
+                  }
+                  className="px-2.5 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] border border-white/[0.1] text-[12px] font-medium text-[#ECEEF2] inline-flex items-center gap-1.5 transition-colors shrink-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 text-[#D4A853]" />
+                  <span>重试</span>
+                </button>
+              )}
+            </div>
+          ) : purityReport ? (
+            (() => {
+              const spectrum =
+                (purityReport as unknown as { spectrum?: UltrasonicSpectrumView | null })
+                  .spectrum ?? null;
+
+              const formatTag =
+                purityReport.format && purityReport.format.trim()
+                  ? purityReport.format.trim().toUpperCase()
+                  : null;
+
+              const isDsdTrack =
+                purityReport.purityVerdict === 'dsd1Bit' ||
+                spectrum?.verdict === 'dsdNative1Bit' ||
+                Boolean(
+                  formatTag &&
+                    (formatTag.includes('DSD') || formatTag === 'DSF' || formatTag === 'DFF'),
+                );
+
+              const hasBitDepth =
+                isDsdTrack ||
+                purityReport.containerBitDepth > 0 ||
+                purityReport.effectiveBitDepth > 0;
+              const hasPositiveBitPair =
+                purityReport.containerBitDepth > 0 && purityReport.effectiveBitDepth > 0;
+              const isPaddedBitDepth =
+                !isDsdTrack &&
+                (purityReport.purityVerdict === 'paddedContainer' ||
+                  (hasPositiveBitPair &&
+                    purityReport.effectiveBitDepth < purityReport.containerBitDepth));
+              const paddedZeroBits =
+                hasPositiveBitPair &&
+                purityReport.containerBitDepth > purityReport.effectiveBitDepth
+                  ? purityReport.containerBitDepth - purityReport.effectiveBitDepth
+                  : 0;
+              const bitPaddingDiagnosis = isPaddedBitDepth
+                ? paddedZeroBits > 0
+                  ? `容器 ${purityReport.containerBitDepth}-bit / 实测有效 ${purityReport.effectiveBitDepth}-bit（低 ${paddedZeroBits} 位补零）`
+                  : `容器 ${purityReport.containerBitDepth || 24}-bit（检测到低位补零）`
+                : null;
+
+              const verdictVisual = resolveVerdictVisual(
+                isPaddedBitDepth && purityReport.purityVerdict === 'trueMaster'
+                  ? 'paddedContainer'
+                  : purityReport.purityVerdict,
+              );
+              const verdictLabel =
+                (purityReport.purityLabel && purityReport.purityLabel.trim()) ||
+                verdictVisual.fallbackLabel;
+
+              const bitDepthDisplay = isDsdTrack
+                ? '1-bit DSD 原生'
+                : hasBitDepth
+                  ? `${purityReport.containerBitDepth}-bit / ${purityReport.effectiveBitDepth}-bit`
+                  : '—';
+
+              const rateText = formatRateLabel(purityReport.sampleRate) || '—';
+              const channelsText =
+                purityReport.channels > 0 ? `${purityReport.channels} ch` : '—';
+              const rateAndChannelsDisplay = `${rateText} · ${channelsText}`;
+
+              const drValue =
+                purityReport.dynamicRangeDr != null &&
+                Number.isFinite(purityReport.dynamicRangeDr)
+                  ? purityReport.dynamicRangeDr
+                  : null;
+              const drDisplay = drValue != null ? `DR${drValue}` : '—';
+              const drColorClass =
+                drValue == null
+                  ? 'text-[#636978]'
+                  : drValue >= 11
+                    ? 'text-emerald-300'
+                    : drValue <= 7
+                      ? 'text-amber-300'
+                      : 'text-[#ECEEF2]';
+
+              const peakDisplay =
+                purityReport.peakDbfs != null && Number.isFinite(purityReport.peakDbfs)
+                  ? `${purityReport.peakDbfs.toFixed(2)} dBFS`
+                  : '—';
+              const rmsDisplay =
+                purityReport.rmsDbfs != null && Number.isFinite(purityReport.rmsDbfs)
+                  ? `${purityReport.rmsDbfs.toFixed(2)} dBFS`
+                  : '—';
+
+              const clippedCount =
+                typeof purityReport.clippedSamples === 'number' &&
+                Number.isFinite(purityReport.clippedSamples) &&
+                purityReport.clippedSamples > 0
+                  ? purityReport.clippedSamples
+                  : 0;
+              const clippingDisplay = `${clippedCount.toLocaleString()} 采样`;
+              const clippingColorClass =
+                clippedCount === 0 ? 'text-emerald-300' : 'text-amber-300';
+
+              const framesText =
+                purityReport.totalFrames > 0
+                  ? `${purityReport.totalFrames.toLocaleString()} 帧`
+                  : '';
+
+              const parentFolder = extractParentFolder(purityReport.filePath);
+
+              const trimmedVerdict = verdictLabel.trim();
+              const showBitPaddingSubtitle =
+                Boolean(bitPaddingDiagnosis && bitPaddingDiagnosis.trim()) &&
+                bitPaddingDiagnosis!.trim() !== trimmedVerdict &&
+                !trimmedVerdict.includes('补零');
+              const dsdSubtitle = '1-bit DSD 原生位流';
+              const showDsdSubtitle =
+                !showBitPaddingSubtitle &&
+                isDsdTrack &&
+                trimmedVerdict !== dsdSubtitle &&
+                !trimmedVerdict.includes('1-bit DSD');
+
+              return (
+                <div className="space-y-4">
+                  {/* Verdict Banner */}
+                  <div
+                    className={`rounded-lg border px-4 py-3 flex items-start justify-between gap-3 ${verdictVisual.containerClass}`}
+                  >
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      {renderVerdictIcon(
+                        purityReport.purityVerdict,
+                        verdictVisual.tone,
+                        verdictVisual.iconClass,
+                      )}
+                      <div className="min-w-0">
+                        <p className="text-[13px] font-semibold leading-snug tabular-nums">
+                          {verdictLabel}
+                        </p>
+                        {showBitPaddingSubtitle ? (
+                          <p className="mt-1 text-[12px] font-mono tabular-nums text-amber-200 leading-relaxed break-words">
+                            {bitPaddingDiagnosis}
+                          </p>
+                        ) : showDsdSubtitle ? (
+                          <p className="mt-1 text-[12px] font-mono tabular-nums text-emerald-200/85 leading-relaxed">
+                            {dsdSubtitle}
+                          </p>
+                        ) : null}
+                      </div>
+                    </div>
+
+                    {formatTag && (
+                      <span className="text-[11px] font-mono tabular-nums font-medium tracking-wide shrink-0 opacity-90">
+                        {formatTag}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Section: Bit Depth & Audio Metrics Strip (Flat, Zero Nested Card Borders) */}
+                  <div className="space-y-2">
+                    <h4 className="text-[12px] font-medium text-[#9BA1AE]">频谱与有效位深</h4>
+
+                    <div className="rounded-lg bg-[#121419] border border-white/[0.06] divide-y divide-white/[0.06] font-mono tabular-nums">
+                      <div className="grid grid-cols-2 divide-x divide-white/[0.06]">
+                        <div className="px-3.5 py-2.5 min-w-0">
+                          <p className="text-[11px] font-sans text-[#9BA1AE]">
+                            容器位深 / 有效位深
+                          </p>
+                          <p
+                            title={bitPaddingDiagnosis || bitDepthDisplay}
+                            className={`mt-1 text-[15px] font-semibold truncate ${
+                              isPaddedBitDepth
+                                ? 'text-amber-300'
+                                : isDsdTrack
+                                  ? 'text-emerald-300'
+                                  : hasBitDepth
+                                    ? 'text-[#ECEEF2]'
+                                    : 'text-[#636978]'
+                            }`}
+                          >
+                            {bitDepthDisplay}
+                          </p>
+                        </div>
+
+                        <div className="px-3.5 py-2.5 min-w-0">
+                          <p className="text-[11px] font-sans text-[#9BA1AE]">采样率与声道</p>
+                          <p
+                            title={rateAndChannelsDisplay}
+                            className="mt-1 text-[15px] font-semibold text-[#ECEEF2] truncate"
+                          >
+                            {rateAndChannelsDisplay}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-4 divide-x divide-white/[0.06]">
+                        <div className="px-3.5 py-2.5 min-w-0">
+                          <p className="text-[11px] font-sans text-[#9BA1AE]">动态范围</p>
+                          <p className={`mt-1 text-[15px] font-semibold ${drColorClass}`}>
+                            {drDisplay}
+                          </p>
+                        </div>
+
+                        <div className="px-3.5 py-2.5 min-w-0">
+                          <p className="text-[11px] font-sans text-[#9BA1AE]">峰值电平</p>
+                          <p
+                            className={`mt-1 text-[15px] font-semibold ${
+                              peakDisplay !== '—' ? 'text-[#ECEEF2]' : 'text-[#636978]'
+                            }`}
+                          >
+                            {peakDisplay}
+                          </p>
+                        </div>
+
+                        <div className="px-3.5 py-2.5 min-w-0 border-t sm:border-t-0 border-white/[0.06]">
+                          <p className="text-[11px] font-sans text-[#9BA1AE]">平均响度</p>
+                          <p
+                            className={`mt-1 text-[15px] font-semibold ${
+                              rmsDisplay !== '—' ? 'text-[#ECEEF2]' : 'text-[#636978]'
+                            }`}
+                          >
+                            {rmsDisplay}
+                          </p>
+                        </div>
+
+                        <div className="px-3.5 py-2.5 min-w-0 border-t sm:border-t-0 border-white/[0.06]">
+                          <p className="text-[11px] font-sans text-[#9BA1AE]">削波采样</p>
+                          <p className={`mt-1 text-[15px] font-semibold ${clippingColorClass}`}>
+                            {clippingDisplay}
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Spectrum Distribution */}
+                  {spectrum ? (
+                    <UltrasonicSpectrumCard
+                      spectrum={spectrum}
+                      isDsdOverride={isDsdTrack}
+                    />
+                  ) : null}
+
+                  {/* Stream Integrity Strip */}
+                  <div className="rounded-lg bg-[#0C0D10] border border-white/[0.06] px-3.5 py-3 space-y-2">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-start gap-2 min-w-0">
+                        {purityReport.integrityOk ? (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                        ) : (
+                          <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                        )}
+                        <span
+                          className={`text-[12px] leading-snug break-words tabular-nums ${
+                            purityReport.integrityOk ? 'text-[#ECEEF2]' : 'text-rose-200'
+                          }`}
+                        >
+                          {purityReport.integrityDetail ||
+                            (purityReport.integrityOk
+                              ? '音频流结构完整性校验通过'
+                              : '检测到音频流结构异常')}
+                        </span>
+                      </div>
+
+                      {framesText && (
+                        <span className="text-[11px] font-mono tabular-nums text-[#9BA1AE] shrink-0">
+                          {framesText}
+                        </span>
+                      )}
+                    </div>
+
+                    {purityReport.filePath && (
+                      <div className="pt-2 border-t border-white/[0.06] flex items-center justify-between gap-2.5 min-w-0">
+                        <div className="flex items-center gap-2 min-w-0 flex-1">
+                          <FileAudio className="w-3.5 h-3.5 text-[#636978] shrink-0" />
+                          <p
+                            title={purityReport.filePath}
+                            className="text-[11px] font-mono text-[#636978] truncate"
+                          >
+                            {purityReport.filePath}
+                          </p>
+                        </div>
+                        {parentFolder && (
+                          <button
+                            type="button"
+                            onClick={() => void tauriApi.systemOpenFolder(parentFolder)}
+                            className="px-2 py-0.5 rounded bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[11px] text-[#9BA1AE] hover:text-[#ECEEF2] inline-flex items-center gap-1 transition-colors shrink-0"
+                          >
+                            <FolderOpen className="w-3 h-3 text-[#D4A853]" />
+                            <span>打开目录</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })()
+          ) : (
+            <div className="py-10 px-4 flex flex-col items-center justify-center gap-3 text-center">
+              <p className="text-[13px] text-[#9BA1AE]">
+                {looksLikeAudioFilePath(purityTargetPath)
+                  ? '尚未分析当前音轨'
+                  : '请在单曲菜单中选择「音源检测」查看频谱与有效位深'}
+              </p>
+              {looksLikeAudioFilePath(purityTargetPath) && purityTargetPath && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void inspectTrackPurity(purityTargetPath, purityTrackTitle ?? undefined)
+                  }
+                  className="px-3 py-1.5 rounded-lg bg-[#D4A853]/15 hover:bg-[#D4A853]/25 border border-[#D4A853]/35 text-[12px] font-medium text-[#ECEEF2] transition-colors"
+                >
+                  分析当前音轨
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="px-5 py-3 bg-[#0C0D10]/70 border-t border-white/[0.07] flex items-center justify-end shrink-0">
+          <button
+            type="button"
+            onClick={closePurityModal}
+            className="px-3.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.08] text-[#ECEEF2] text-[12px] font-medium transition-colors shrink-0"
+          >
+            关闭
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export const MasterPurityModal: React.FC = () => {
+  const purityModalOpen = useAppStore((s) => s.purityModalOpen);
+  if (!purityModalOpen) return null;
+  return <MasterPurityModalContent />;
+};

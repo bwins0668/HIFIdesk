@@ -1,0 +1,148 @@
+{
+  "version": "1.1.0",
+  "baseUrl": "https://hr.cnhifi.net",
+  "routes": {
+    "home": "/",
+    "hires": "/hires/",
+    "class": "/class/",
+    "chanpai": "/chanpai/",
+    "freeAudition": "/free-audition/",
+    "latest": "/latest/",
+    "search": "/search/",
+    "detail": "/show/",
+    "login": "/user/?action=login",
+    "memberStatus": "/member-status.php"
+  },
+  "queryParams": {
+    "searchKey": "key",
+    "hiresFilterParam": "keyworks",
+    "classRegionParam": "keyworks",
+    "classFormatParam": "keyvorks",
+    "labelIdParam": "id",
+    "albumIdParam": "id"
+  },
+  "auth": {
+    "loginRedirectMarkers": [
+      "/user/?action=login",
+      "action=login"
+    ],
+    "loginFormSelector": "form[action*='login'], form[method='post'], form[method='POST']",
+    "csrfInputSelector": "input[name='csrf']",
+    "actionInputSelector": "input[name='action']",
+    "userField": "user_login",
+    "passField": "user_pass",
+    "rememberField": "remember",
+    "rememberValue": "1",
+    "loginErrorSelectors": [
+      ".login-error",
+      ".error",
+      ".alert-danger",
+      ".msg-error",
+      ".tips",
+      ".form-error"
+    ]
+  },
+  "catalog": {
+    "cardContainerSelectors": [
+      "div.tuijian_row",
+      "#album-grid"
+    ],
+    "cardItemSelector": "a.tuijian_item.img-badge-box, a.tuijian_item",
+    "cardCoverSelector": "img.imgin",
+    "cardTitleSelector": "div.zhuanji_title",
+    "cardVipBadgeSelector": "span.vipzs",
+    "cardVipKeywords": [
+      "专享",
+      "VIP"
+    ],
+    "cardFreeBadgeSelectors": [
+      "span.free",
+      "span.mianfei",
+      ".free-badge",
+      "span.mf"
+    ],
+    "cardFreeKeywords": [
+      "免费"
+    ],
+    "cardArtistSelector": "div.zhuanji_zz",
+    "cardFormatSelector": "div.felx_b > div.buhuanhang > span.bm, div.felx_b span.bm, span.bm",
+    "cardHiresBadgeSelector": "img.am_biaoshi",
+    "nextCursorSelector": "p.more > a, div.nextbutton.more > a, div.nextbutton > a, .more > a[href*='nextid='], a[href*='nextid='][href*='sig=']",
+    "filterGroupSelector": ".classnav .sxcon",
+    "filterGroupTitleSelector": ".sxtitle, .title, span.fl, dt, label",
+    "filterOptionSelector": ".search-by a, a",
+    "filterActiveClasses": [
+      "active",
+      "on",
+      "cur",
+      "current",
+      "selected",
+      "selecttab"
+    ],
+    "artistSummaryContainerSelector": ".artist-summary, .singer-info, .gs_info, .artist-box, .author-card",
+    "artistSummaryNameSelector": ".artist-name, .singer-name, h1, h2, .name, .title",
+    "artistSummaryAvatarSelector": "img",
+    "artistSummaryCountSelector": ".album-count, .count, .num, .stats",
+    "artistSummaryBioSelector": ".artist-bio, .bio, .desc, .intro, p"
+  },
+  "chanpai": {
+    "cardSelector": ".itemlist > .itemcol",
+    "linkSelector": "a.itembtn",
+    "nameSelector": ".itemtitle, .title, h3, h4, .name",
+    "coverSelector": "img",
+    "descSelector": ".itemdesc, .desc, .intro, p"
+  },
+  "freeAudition": {
+    "groupSelector": ".audition-group, .free-group, .section-box, .category-block",
+    "groupTitleSelector": "h2, h3, .section-title, .group-title, .title",
+    "knownGroups": [
+      "DSD",
+      "FLAC",
+      "WAV",
+      "5.1CH",
+      "杜比全景声"
+    ]
+  },
+  "latest": {
+    "dayItemSelector": "div.day-item",
+    "dayHeaderSelector": "div.day-header",
+    "dayDateSelector": ".day-date",
+    "dayUpdateSelector": ".day-update",
+    "rowItemSelector": "div.row-item",
+    "rowImgLinkSelector": ".img-box a",
+    "rowImgSelector": ".img-box img",
+    "rowTitleLinkSelector": ".text-wrap .title a",
+    "rowDescSelector": ".text-wrap .desc, .desc"
+  },
+  "detail": {
+    "coverSelector": "img.detailsimg",
+    "titleSelector": "div.details_xx1 > div.details_name, .details_name",
+    "artistSelector": "div.details_xx1 > div.from a span.lanse, div.details_xx1 .from a",
+    "formatSpecSelector": "div.details_xx1 > div.felx_c.b60 .biaoshi a span.lanse, div.details_xx1 .biaoshi span.lanse",
+    "priceSelector": "div.details_xx1 .price",
+    "specItemSelector": "div.details_xx2 > div.xx2_item",
+    "specLabelSelector": "span.fb.color666",
+    "specValueSelector": "span.color666",
+    "auditionScriptSelector": "script#album-audio",
+    "descriptionCellsSelector": "#neirong table tbody tr td, #neirong table tr td",
+    "descriptionContainerSelector": "#neirong",
+    "primaryDownloadLinksSelector": "div.download_btn a.go_load",
+    "fallbackDownloadLinksSelector": "div.from.member-actions > a.gobuy.download-now, div.member-actions a.download-now",
+    "unzipPasswordInputSelector": "input#unzip-password",
+    "downloadTitleSelector": "div.download_title"
+  },
+  "regexes": {
+    "albumIdFromHref": "[?&]id=([^&#]+)",
+    "baiduShareId": "(?:pan\\.baidu\\.com)?/s/([A-Za-z0-9_-]+)",
+    "baiduPwdParam": "(?i)[?&]pwd=([A-Za-z0-9]{4})",
+    "baiduPwdText": "(?:提取码|密码)[：:\\s]*([A-Za-z0-9]{4})",
+    "unzipPasswordFallback": "解压密码[：:\\s]*(\\S+)",
+    "formatBadgeInDesc": "(?i)(DSD(?:64|128|256|512|1024)?|FLAC|WAV|5\\.1CH|杜比全景声|(?:24|16)bit[\\s/]*\\d+(?:\\.\\d+)?kHz)"
+  },
+  "politeness": {
+    "minRequestIntervalMs": 500,
+    "cacheTtlSecs": 300,
+    "requestTimeoutSecs": 25,
+    "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+  }
+}

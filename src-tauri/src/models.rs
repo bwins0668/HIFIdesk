@@ -1,0 +1,1275 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub use crate::artwork::{
+    BatchCoverRematchRequest, BatchCoverRematchSummary, CoverRematchProgressEvent,
+};
+pub use crate::audio::ab_compare::AbxTrialRecord;
+pub use crate::audio::batch_ops::{
+    BatchDeleteSummary, BatchRenamePreviewItem, BatchRenameRequest, BatchRenameResult,
+    DuplicateEditionGroup, DuplicateEditionMember,
+};
+pub use crate::audio::batch_purity::{
+    BatchPurityItem, BatchPurityProgressEvent, BatchPurityReport,
+};
+pub use crate::audio::dac_caps::DacCapabilities;
+pub use crate::audio::full_dedup::{
+    DedupAlbumGroup, DedupAlbumMember, DedupCleanupPair, DedupCleanupRequest, DedupCleanupResult,
+    DedupScanProgressEvent, DedupTrackGroup, DedupTrackMember, FullLibraryDedupReport,
+};
+pub use crate::audio::history::{AlbumPlayStat, LibraryPlayHistorySnapshot, TrackPlayStat};
+pub use crate::audio::idle_release::{ClassifiedOutputFallback, OutputFallbackKind};
+pub use crate::audio::media_assets::{
+    AlbumBookletAssets, BookletImageItem, BookletPdfItem, LyricLine, RipLogItem, TrackMediaAssets,
+};
+pub use crate::audio::playlist_ops::PlaylistBatchResult;
+pub use crate::audio::watcher::LibraryRootHealth;
+pub use crate::dap::batch_ops::{DapBatchProgressEvent, DapBatchResult, DapBatchTagRequest};
+pub use crate::optical::ripper::{OpticalRipProgressEvent, OpticalRipRequest, OpticalRipResult};
+pub use crate::optical::{
+    OpticalDiscSnapshot, OpticalDriveInfo, OpticalMediaState, OpticalTrack,
+    OpticalUpdateMetaRequest,
+};
+pub use crate::pipeline::batch_manage::PipelineBatchResult;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteAuthStatus {
+    pub logged_in: bool,
+    pub phone_masked: Option<String>,
+    pub checked_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CatalogSection {
+    Home,
+    Hires,
+    Class,
+    Chanpai,
+    FreeAudition,
+    Latest,
+    Search,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilterOption {
+    pub label: String,
+    pub param_name: String,
+    pub param_value: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilterGroup {
+    pub title: String,
+    pub options: Vec<FilterOption>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistSummary {
+    pub name: String,
+    pub avatar_url: Option<String>,
+    pub album_count: Option<u32>,
+    pub bio: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumCard {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub cover_url: String,
+    pub format_badge: String,
+    pub is_hires: bool,
+    pub is_vip_exclusive: bool,
+    pub is_free: bool,
+    pub update_date: Option<String>,
+    pub detail_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LatestDayGroup {
+    pub date: String,
+    pub summary: String,
+    pub items: Vec<AlbumCard>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabelCard {
+    pub id: String,
+    pub name: String,
+    pub cover_url: String,
+    pub description: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogPage {
+    pub section: CatalogSection,
+    pub items: Vec<AlbumCard>,
+    pub latest_groups: Vec<LatestDayGroup>,
+    pub labels: Vec<LabelCard>,
+    pub filter_groups: Vec<FilterGroup>,
+    pub artist_summary: Option<ArtistSummary>,
+    pub next_cursor_url: Option<String>,
+    pub fetched_at: i64,
+    pub from_cache: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditionTrack {
+    pub title: String,
+    pub artist: String,
+    pub url: String,
+    pub cover_url: Option<String>,
+    #[serde(default)]
+    pub share_url: Option<String>,
+    #[serde(default)]
+    pub share_pwd: Option<String>,
+    #[serde(default)]
+    pub fs_id: Option<u64>,
+    #[serde(default)]
+    pub is_cloud_stream: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaiduShareFileEntry {
+    pub fs_id: u64,
+    pub filename: String,
+    pub path: String,
+    pub size: u64,
+    pub is_dir: bool,
+    pub is_audio: bool,
+    pub is_archive: bool,
+    pub format_label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaiduSharePreview {
+    pub share_url: String,
+    pub share_id: String,
+    pub uk: String,
+    pub files: Vec<BaiduShareFileEntry>,
+    pub audio_count: u32,
+    pub archive_count: u32,
+    pub total_bytes: u64,
+    pub has_direct_audio: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudStreamQueueItem {
+    pub fs_id: u64,
+    pub title: String,
+    pub artist: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudStreamPlayRequest {
+    pub share_url: String,
+    pub share_pwd: Option<String>,
+    pub fs_id: u64,
+    pub title: String,
+    pub artist: String,
+    pub album_title: String,
+    pub cover_url: Option<String>,
+    pub queue: Option<Vec<CloudStreamQueueItem>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadLink {
+    pub label: String,
+    pub url: String,
+    pub share_id: Option<String>,
+    pub pwd: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumDetail {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub cover_url: String,
+    pub format_spec: String,
+    pub price_text: Option<String>,
+    pub specs: Vec<(String, String)>,
+    pub description_html: String,
+    pub description_text: String,
+    pub audition_tracks: Vec<AuditionTrack>,
+    pub download_links: Vec<DownloadLink>,
+    pub unzip_password: Option<String>,
+    pub detail_url: String,
+    #[serde(default)]
+    pub tracklist: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaiduConfig {
+    pub app_key: String,
+    pub has_secret_key: bool,
+    pub app_dir_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaiduAuthStatus {
+    pub configured: bool,
+    pub oauth_connected: bool,
+    pub web_session_ready: bool,
+    pub user_name: Option<String>,
+    pub vip_type: u8,
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaiduOAuthStartResult {
+    pub auth_url: String,
+    pub redirect_uri: String,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TaskStage {
+    Queued,
+    Parsing,
+    Transferring,
+    FetchingLink,
+    Downloading,
+    Verifying,
+    Extracting,
+    Importing,
+    Cleaning,
+    Completed,
+    Paused,
+    NeedPassword,
+    NeedBaiduLogin,
+    Failed,
+}
+
+impl TaskStage {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TaskStage::Queued => "Queued",
+            TaskStage::Parsing => "Parsing",
+            TaskStage::Transferring => "Transferring",
+            TaskStage::FetchingLink => "FetchingLink",
+            TaskStage::Downloading => "Downloading",
+            TaskStage::Verifying => "Verifying",
+            TaskStage::Extracting => "Extracting",
+            TaskStage::Importing => "Importing",
+            TaskStage::Cleaning => "Cleaning",
+            TaskStage::Completed => "Completed",
+            TaskStage::Paused => "Paused",
+            TaskStage::NeedPassword => "NeedPassword",
+            TaskStage::NeedBaiduLogin => "NeedBaiduLogin",
+            TaskStage::Failed => "Failed",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "Queued" => TaskStage::Queued,
+            "Parsing" => TaskStage::Parsing,
+            "Transferring" => TaskStage::Transferring,
+            "FetchingLink" => TaskStage::FetchingLink,
+            "Downloading" => TaskStage::Downloading,
+            "Verifying" => TaskStage::Verifying,
+            "Extracting" => TaskStage::Extracting,
+            "Importing" => TaskStage::Importing,
+            "Cleaning" => TaskStage::Cleaning,
+            "Completed" => TaskStage::Completed,
+            "Paused" => TaskStage::Paused,
+            "NeedPassword" => TaskStage::NeedPassword,
+            "NeedBaiduLogin" => TaskStage::NeedBaiduLogin,
+            _ => TaskStage::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadTask {
+    pub id: String,
+    pub album_id: String,
+    pub album_title: String,
+    pub artist: String,
+    pub cover_url: String,
+    pub format_badge: String,
+    pub share_url: String,
+    pub share_pwd: Option<String>,
+    pub unzip_password: Option<String>,
+    pub target_dir: String,
+    pub output_dir: Option<String>,
+    pub stage: TaskStage,
+    pub progress: f64,
+    pub speed_bytes_per_sec: u64,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub eta_seconds: Option<u64>,
+    pub message: String,
+    pub error_detail: Option<String>,
+    pub cloud_temp_path: Option<String>,
+    pub local_archive_paths: Vec<String>,
+    #[serde(default)]
+    pub selected_fs_ids: Option<Vec<u64>>,
+    #[serde(default)]
+    pub selected_track_names: Option<Vec<String>>,
+    #[serde(default)]
+    pub sync_to_dap: bool,
+    #[serde(default)]
+    pub dap_synced: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnqueueTaskRequest {
+    pub album_id: String,
+    pub album_title: String,
+    pub artist: String,
+    pub cover_url: String,
+    pub format_badge: String,
+    pub share_url: String,
+    pub share_pwd: Option<String>,
+    pub unzip_password: Option<String>,
+    pub target_dir: Option<String>,
+    #[serde(default)]
+    pub selected_fs_ids: Option<Vec<u64>>,
+    #[serde(default)]
+    pub selected_track_names: Option<Vec<String>>,
+    #[serde(default)]
+    pub sync_to_dap: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalAlbum {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub format_badge: String,
+    pub sample_rate: u32,
+    pub bit_depth: u16,
+    pub cover_path: Option<String>,
+    #[serde(default)]
+    pub cover_updated_at: i64,
+    pub folder_path: String,
+    pub track_count: u32,
+    pub total_duration_secs: f64,
+    pub is_favorite: bool,
+    pub added_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalTrack {
+    pub id: String,
+    pub album_id: String,
+    pub disc_no: u32,
+    pub track_no: u32,
+    pub title: String,
+    pub artist: String,
+    pub file_path: String,
+    pub cue_path: Option<String>,
+    pub start_secs: f64,
+    pub end_secs: Option<f64>,
+    pub duration_secs: f64,
+    pub format: String,
+    pub sample_rate: u32,
+    pub bit_depth: u16,
+    pub channels: u16,
+    pub bitrate_kbps: u32,
+    pub is_favorite: bool,
+    #[serde(default)]
+    pub cover_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryFolderNode {
+    pub path: String,
+    pub name: String,
+    pub parent_path: Option<String>,
+    pub is_root: bool,
+    pub subfolder_count: u32,
+    pub direct_track_count: u32,
+    pub total_track_count: u32,
+    pub format_summary: String,
+    pub cover_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryFolderBrowseResult {
+    pub current_path: Option<String>,
+    pub parent_path: Option<String>,
+    pub roots: Vec<String>,
+    pub folders: Vec<LibraryFolderNode>,
+    pub tracks: Vec<LocalTrack>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryScanSummary {
+    pub albums_count: u32,
+    pub tracks_count: u32,
+    pub scanned_dirs: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryDeleteResult {
+    pub deleted_album_id: Option<String>,
+    pub deleted_track_id: Option<String>,
+    pub album_removed: bool,
+    pub files_deleted: u32,
+    pub folder_removed: bool,
+    pub shared_cue_preserved: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Playlist {
+    pub id: String,
+    pub name: String,
+    pub track_count: u32,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+    #[serde(default)]
+    pub is_usb_dac: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioSignalPath {
+    pub quality: String, // "bitPerfect" | "highQualityLossless" | "osMixerResampled" | "idle"
+    pub summary_label: String,
+    pub source_codec: String,
+    pub source_sample_rate: u32,
+    pub source_bit_depth: u16,
+    pub source_channels: u16,
+    pub source_bitrate_kbps: u32,
+    pub decoder_name: String,
+    pub dsp_state: String,
+    pub bit_perfect_active: bool,
+    pub exclusive_active: bool,
+    pub output_device_id: String,
+    pub output_device_name: String,
+    pub output_sample_rate: u32,
+    pub output_format: String,
+    pub output_channels: u16,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackProgressEvent {
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub bitrate_kbps: u32,
+    pub is_playing: bool,
+}
+
+fn default_auto_audio_device() -> String {
+    "auto".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_dac_lock_delay_ms() -> u32 {
+    150
+}
+
+fn default_dsd_target_sample_rate() -> u32 {
+    176_400
+}
+
+fn default_dsd_output_mode() -> String {
+    "pcm".to_string()
+}
+
+fn default_graceful_stop_mode() -> String {
+    "off".to_string()
+}
+
+fn default_ram_preload_max_mb() -> u32 {
+    512
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackState {
+    pub is_playing: bool,
+    pub is_audition: bool,
+    pub current_track: Option<LocalTrack>,
+    pub audition_track: Option<AuditionTrack>,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub volume: u8,
+    pub muted: bool,
+    pub loop_mode: String,
+    pub codec_info: String,
+    pub sample_rate: u32,
+    pub bit_depth: u16,
+    pub channels: u16,
+    #[serde(default)]
+    pub bitrate_kbps: u32,
+    pub wasapi_exclusive: bool,
+    #[serde(default)]
+    pub bit_perfect_mode: bool,
+    #[serde(default = "default_dsd_output_mode")]
+    pub dsd_output_mode: String,
+    pub audio_device: String,
+    #[serde(default)]
+    pub configured_device_name: String,
+    #[serde(default = "default_auto_audio_device")]
+    pub active_audio_device: String,
+    #[serde(default)]
+    pub active_device_name: String,
+    #[serde(default)]
+    pub standby_device_name: Option<String>,
+    #[serde(default)]
+    pub device_fallback_reason: Option<String>,
+    #[serde(default)]
+    pub idle_exclusive_released: bool,
+    #[serde(default)]
+    pub playback_error: Option<String>,
+    #[serde(default)]
+    pub buffering: bool,
+    #[serde(default)]
+    pub buffering_text: Option<String>,
+    #[serde(default = "default_graceful_stop_mode")]
+    pub graceful_stop_mode: String,
+    #[serde(default)]
+    pub graceful_stop_target_at: Option<i64>,
+    #[serde(default = "default_true")]
+    pub graceful_stop_wait_track_end: bool,
+    #[serde(default)]
+    pub ram_preload_active: bool,
+    #[serde(default)]
+    pub ram_preload_bytes: u64,
+    #[serde(default)]
+    pub dop_active: bool,
+    #[serde(default)]
+    pub pro_audio_active: bool,
+    #[serde(default = "default_true")]
+    pub channel_guard_enabled: bool,
+    #[serde(default)]
+    pub channel_guard_active: bool,
+    #[serde(default)]
+    pub channel_guard_note: Option<String>,
+    #[serde(default)]
+    pub signal_path: AudioSignalPath,
+    pub queue: Vec<LocalTrack>,
+    pub queue_index: usize,
+}
+
+impl Default for PlaybackState {
+    fn default() -> Self {
+        Self {
+            is_playing: false,
+            is_audition: false,
+            current_track: None,
+            audition_track: None,
+            position_secs: 0.0,
+            duration_secs: 0.0,
+            volume: 85,
+            muted: false,
+            loop_mode: "list".to_string(),
+            codec_info: String::new(),
+            sample_rate: 0,
+            bit_depth: 0,
+            channels: 2,
+            bitrate_kbps: 0,
+            wasapi_exclusive: false,
+            bit_perfect_mode: false,
+            dsd_output_mode: default_dsd_output_mode(),
+            audio_device: "auto".to_string(),
+            configured_device_name: String::new(),
+            active_audio_device: default_auto_audio_device(),
+            active_device_name: String::new(),
+            standby_device_name: None,
+            device_fallback_reason: None,
+            idle_exclusive_released: false,
+            playback_error: None,
+            buffering: false,
+            buffering_text: None,
+            graceful_stop_mode: default_graceful_stop_mode(),
+            graceful_stop_target_at: None,
+            graceful_stop_wait_track_end: true,
+            ram_preload_active: false,
+            ram_preload_bytes: 0,
+            dop_active: false,
+            pro_audio_active: false,
+            channel_guard_enabled: true,
+            channel_guard_active: false,
+            channel_guard_note: None,
+            signal_path: AudioSignalPath::default(),
+            queue: Vec::new(),
+            queue_index: 0,
+        }
+    }
+}
+
+fn default_dap_target_root_dir() -> String {
+    "Music".to_string()
+}
+
+fn default_optical_auto_action() -> String {
+    "notify".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub default_download_dir: String,
+    pub folder_template: String,
+    pub max_concurrent_downloads: u8,
+    pub auto_delete_archives: bool,
+    pub auto_clean_cloud_temp: bool,
+    pub sync_interval_minutes: u32,
+    pub wasapi_exclusive: bool,
+    #[serde(default = "default_true")]
+    pub bit_perfect_mode: bool,
+    pub audio_device_id: String,
+    #[serde(default)]
+    pub audio_device_name: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_switch_usb_dac: bool,
+    #[serde(default = "default_dac_lock_delay_ms")]
+    pub dac_lock_delay_ms: u32,
+    #[serde(default = "default_dsd_target_sample_rate")]
+    pub dsd_target_sample_rate: u32,
+    pub extra_library_dirs: Vec<String>,
+    pub baidu_app_dir_name: String,
+    #[serde(default)]
+    pub preferred_dap_device_id: Option<String>,
+    #[serde(default)]
+    pub dap_target_storage_id: Option<String>,
+    #[serde(default = "default_dap_target_root_dir")]
+    pub dap_target_root_dir: String,
+    #[serde(default)]
+    pub dap_custom_roots: Vec<String>,
+    #[serde(default)]
+    pub auto_sync_downloads_to_dap: bool,
+    #[serde(default = "default_true")]
+    pub auto_fetch_online_covers: bool,
+    #[serde(default = "default_true")]
+    pub auto_match_online_lyrics: bool,
+    #[serde(default = "default_true")]
+    pub media_keys_enabled: bool,
+    #[serde(default)]
+    pub close_to_background: bool,
+    #[serde(default = "default_dsd_output_mode")]
+    pub dsd_output_mode: String,
+    #[serde(default = "default_ram_preload_max_mb")]
+    pub ram_preload_max_mb: u32,
+    #[serde(default = "default_true")]
+    pub anti_pop_drain_enabled: bool,
+    #[serde(default = "default_true")]
+    pub channel_guard_enabled: bool,
+    #[serde(default = "default_true")]
+    pub release_exclusive_on_pause: bool,
+    #[serde(default)]
+    pub optical_rip_target_dir: Option<String>,
+    #[serde(default = "default_optical_auto_action")]
+    pub optical_auto_action: String,
+    #[serde(default)]
+    pub pc_lan_share_enabled: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        let download_dir = std::env::var_os("USERPROFILE")
+            .map(|p| PathBuf::from(p).join("Music").join("HiResDesk"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Music\HiResDesk"))
+            .to_string_lossy()
+            .to_string();
+
+        Self {
+            default_download_dir: download_dir,
+            folder_template: "{artist} - {album} [{format}]".to_string(),
+            max_concurrent_downloads: 2,
+            auto_delete_archives: true,
+            auto_clean_cloud_temp: true,
+            sync_interval_minutes: 30,
+            wasapi_exclusive: false,
+            bit_perfect_mode: true,
+            audio_device_id: "auto".to_string(),
+            audio_device_name: None,
+            auto_switch_usb_dac: true,
+            dac_lock_delay_ms: default_dac_lock_delay_ms(),
+            dsd_target_sample_rate: default_dsd_target_sample_rate(),
+            extra_library_dirs: Vec::new(),
+            baidu_app_dir_name: "HiResDesk".to_string(),
+            preferred_dap_device_id: None,
+            dap_target_storage_id: None,
+            dap_target_root_dir: default_dap_target_root_dir(),
+            dap_custom_roots: Vec::new(),
+            auto_sync_downloads_to_dap: false,
+            auto_fetch_online_covers: true,
+            auto_match_online_lyrics: true,
+            media_keys_enabled: true,
+            close_to_background: false,
+            dsd_output_mode: default_dsd_output_mode(),
+            ram_preload_max_mb: default_ram_preload_max_mb(),
+            anti_pop_drain_enabled: true,
+            channel_guard_enabled: true,
+            release_exclusive_on_pause: true,
+            optical_rip_target_dir: None,
+            optical_auto_action: default_optical_auto_action(),
+            pc_lan_share_enabled: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnlineCoverCandidate {
+    pub id: String,
+    pub source: String,
+    pub title: String,
+    pub artist: String,
+    pub image_url: String,
+    pub preview_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub score: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumCoverUpdateResult {
+    pub album_id: String,
+    pub cover_path: Option<String>,
+    pub cover_updated_at: i64,
+    pub written_to_folder: bool,
+    pub embedded_tracks_updated: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoFetchCoversSummary {
+    pub checked_count: u32,
+    pub updated_count: u32,
+    pub skipped_count: u32,
+    pub failed_count: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverAutoProgressEvent {
+    pub running: bool,
+    pub done: u32,
+    pub total: u32,
+    pub updated: u32,
+    pub current_album_title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateLocalAlbumMetaRequest {
+    pub album_id: String,
+    pub title: String,
+    pub artist: String,
+    #[serde(default)]
+    pub rename_folder: bool,
+    #[serde(default)]
+    pub new_folder_name: Option<String>,
+    #[serde(default)]
+    pub update_embedded_tags: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DapCacheStats {
+    pub files_count: u32,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewReleaseNotice {
+    pub latest_date: String,
+    pub new_count: u32,
+    pub latest_titles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PipelineUpdatedEvent {
+    pub task: DownloadTask,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tasks: Option<Vec<DownloadTask>>,
+}
+
+// ============================================================================
+// Portable DAP / Player Integration Types
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DapTransport {
+    WpdMtp,
+    Filesystem,
+    LanWifi,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanDiscoveredDap {
+    pub device_id: String,
+    pub device_name: String,
+    pub ip: String,
+    pub http_port: u16,
+    pub protocol_version: u32,
+    pub paired: bool,
+    pub requires_pin: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanPairRequest {
+    pub ip: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    pub pin: String,
+    #[serde(default)]
+    pub device_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PcLanServerStatus {
+    pub enabled: bool,
+    pub running: bool,
+    pub local_ip: Option<String>,
+    pub http_port: u16,
+    pub udp_port: u16,
+    pub pin: String,
+    pub device_name: String,
+    pub device_id: String,
+    pub album_count: u32,
+    pub track_count: u32,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanFavoritesSyncResult {
+    pub device_name: String,
+    pub pushed_count: u32,
+    pub pulled_count: u32,
+    pub matched_local_count: u32,
+    pub total_remote_count: u32,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DapStorageKind {
+    Internal,
+    SdCard,
+    CustomFolder,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DapStorageInfo {
+    pub storage_id: String,
+    pub name: String,
+    pub kind: DapStorageKind,
+    pub file_system: String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub used_bytes: u64,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DapDeviceInfo {
+    pub device_id: String,
+    pub name: String,
+    pub model: String,
+    pub manufacturer: String,
+    pub transport: DapTransport,
+    pub is_fiio_matched: bool,
+    pub connected: bool,
+    pub root_path_hint: Option<String>,
+    pub storages: Vec<DapStorageInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DapAlbum {
+    pub id: String,
+    pub device_id: String,
+    pub storage_id: String,
+    pub storage_name: String,
+    pub storage_kind: DapStorageKind,
+    pub folder_object_id: String,
+    pub parent_object_id: String,
+    pub title: String,
+    pub artist: String,
+    pub folder_name: String,
+    pub relative_path: String,
+    pub format_badge: String,
+    pub sample_rate: u32,
+    pub bit_depth: u16,
+    #[serde(default)]
+    pub bitrate_kbps: u32,
+    pub track_count: u32,
+    pub total_bytes: u64,
+    pub total_duration_secs: f64,
+    #[serde(default)]
+    pub cover_path: Option<String>,
+    #[serde(default)]
+    pub cover_updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DapTrack {
+    pub id: String,
+    pub device_id: String,
+    pub storage_id: String,
+    pub storage_name: String,
+    pub object_id: String,
+    pub parent_object_id: String,
+    pub album_id: String,
+    pub album_title: String,
+    pub title: String,
+    pub artist: String,
+    pub file_name: String,
+    pub relative_path: String,
+    pub disc_no: u32,
+    pub track_no: u32,
+    pub duration_secs: f64,
+    pub size_bytes: u64,
+    pub format: String,
+    pub sample_rate: u32,
+    pub bit_depth: u16,
+    pub channels: u16,
+    pub bitrate_kbps: u32,
+    pub modified_at: i64,
+    pub can_delete: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DapFolderEntry {
+    pub object_id: String,
+    pub parent_object_id: String,
+    pub storage_id: String,
+    pub name: String,
+    pub relative_path: String,
+    pub is_dir: bool,
+    pub is_audio: bool,
+    pub size_bytes: u64,
+    pub modified_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DapUsbDiagnostic {
+    pub kind: String,
+    pub title: String,
+    pub detail: String,
+    pub auto_healed_spacedesk: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DapLibrarySnapshot {
+    pub device: Option<DapDeviceInfo>,
+    pub available_devices: Vec<DapDeviceInfo>,
+    pub albums: Vec<DapAlbum>,
+    pub tracks: Vec<DapTrack>,
+    pub total_albums: u32,
+    pub total_tracks: u32,
+    pub total_music_bytes: u64,
+    pub scanned_at: i64,
+    pub scanning: bool,
+    #[serde(default)]
+    pub enriching: bool,
+    #[serde(default)]
+    pub enrich_done: u32,
+    #[serde(default)]
+    pub enrich_total: u32,
+    #[serde(default)]
+    pub hidden_junk_count: u32,
+    #[serde(default)]
+    pub hidden_junk_bytes: u64,
+    #[serde(default)]
+    pub from_cache: bool,
+    #[serde(default)]
+    pub usb_diagnostic: Option<DapUsbDiagnostic>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedDapTrackMeta {
+    pub cache_key: String,
+    pub device_id: String,
+    pub sample_rate: u32,
+    pub bit_depth: u16,
+    pub channels: u16,
+    pub duration_secs: f64,
+    pub bitrate_kbps: u32,
+    pub cover_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DapEnrichProgressEvent {
+    pub device_id: String,
+    pub running: bool,
+    pub done: u32,
+    pub total: u32,
+    pub covers_found: u32,
+    pub specs_probed: u32,
+    pub current_item: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DapJunkProgressEvent {
+    pub running: bool,
+    pub deleted: u32,
+    #[serde(default)]
+    pub done: u32,
+    pub total: u32,
+    pub failed: u32,
+    #[serde(default)]
+    pub progress: f64,
+    pub cancelled: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DapCacheProgressEvent {
+    pub running: bool,
+    pub track_id: String,
+    pub title: String,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+    pub progress: f64,
+    pub speed_bytes_per_sec: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DapJunkCleanupResult {
+    pub deleted_count: u32,
+    pub freed_bytes: u64,
+    pub message: String,
+    pub snapshot: DapLibrarySnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DapUpdateTrackRequest {
+    pub device_id: String,
+    pub track_id: String,
+    pub object_id: String,
+    #[serde(default)]
+    pub new_file_name: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub artist: Option<String>,
+    #[serde(default)]
+    pub album: Option<String>,
+    #[serde(default)]
+    pub track_no: Option<u32>,
+    #[serde(default)]
+    pub disc_no: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DapUpdateAlbumRequest {
+    pub device_id: String,
+    pub album_id: String,
+    pub folder_object_id: String,
+    #[serde(default)]
+    pub new_folder_name: Option<String>,
+    #[serde(default)]
+    pub album_title: Option<String>,
+    #[serde(default)]
+    pub artist: Option<String>,
+    #[serde(default)]
+    pub update_embedded_tags: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DapModifyResult {
+    pub updated_count: u32,
+    pub tags_written: bool,
+    pub renamed: bool,
+    pub message: String,
+    pub snapshot: DapLibrarySnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DapDeleteRequest {
+    pub device_id: String,
+    pub object_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DapDeleteResult {
+    pub deleted_count: u32,
+    pub freed_bytes: u64,
+    pub message: String,
+    pub snapshot: DapLibrarySnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DapSyncRequest {
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub storage_id: Option<String>,
+    #[serde(default)]
+    pub target_root_dir: Option<String>,
+    #[serde(default)]
+    pub local_album_id: Option<String>,
+    #[serde(default)]
+    pub local_track_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub download_task_id: Option<String>,
+    #[serde(default)]
+    pub local_paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub dest_subfolder_name: Option<String>,
+    #[serde(default)]
+    pub overwrite_existing: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DapSyncResult {
+    pub job_id: String,
+    pub device_name: String,
+    pub storage_name: String,
+    pub target_relative_path: String,
+    pub files_copied: u32,
+    pub files_skipped: u32,
+    pub bytes_transferred: u64,
+    pub snapshot: DapLibrarySnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DapImportToLocalResult {
+    pub dest_dir: String,
+    pub files_imported: u32,
+    pub bytes_copied: u64,
+    pub library_summary: LibraryScanSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DapStatusEvent {
+    pub connected: bool,
+    pub scanning: bool,
+    pub auto_detected: bool,
+    pub device: Option<DapDeviceInfo>,
+    pub available_devices: Vec<DapDeviceInfo>,
+    pub message: String,
+    #[serde(default)]
+    pub usb_diagnostic: Option<DapUsbDiagnostic>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DapSyncProgressEvent {
+    pub job_id: String,
+    pub source_key: String,
+    pub title: String,
+    pub stage: String,
+    pub current_file: String,
+    pub files_done: u32,
+    pub files_total: u32,
+    pub bytes_transferred: u64,
+    pub bytes_total: u64,
+    pub speed_bytes_per_sec: u64,
+    pub progress: f64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryScanProgressEvent {
+    pub running: bool,
+    pub stage: String, // "discovering" | "indexing" | "completed"
+    pub dirs_done: u32,
+    pub dirs_total: u32,
+    pub files_done: u32,
+    pub files_total: u32,
+    pub albums_indexed: u32,
+    pub tracks_indexed: u32,
+    pub progress: f64,
+    pub eta_seconds: Option<u64>,
+    pub current_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppUpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub asset_name: Option<String>,
+    pub asset_size: u64,
+    pub download_url: Option<String>,
+    pub expected_sha256: Option<String>,
+    pub release_url: String,
+    pub published_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppUpdateProgressEvent {
+    pub stage: String, // "checking" | "upToDate" | "downloading" | "verifying" | "applying" | "restarting" | "failed"
+    pub progress: f64,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bytes_per_sec: u64,
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub message: String,
+}
