@@ -12,7 +12,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,17 +21,18 @@ use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::fs::{self, File};
-use tokio::io::{AsyncWriteExt, BufWriter};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use tracing::{info, warn};
 
+use crate::audio::scanner::extract_physical_path_from_uri_or_path;
 use crate::db::Database;
 use crate::ecosystem::dual_storage;
 use crate::ecosystem::lan_sync::{
     detect_local_ipv4, HandoffRequestWire, LanTransportCommandWire, NowPlayingWireSnapshot,
-    LAN_PIN_HEADER, LIBRARY_PLAYLISTS_SYNCED_EVENT, MIN_FREE_SPACE_RESERVE_BYTES,
+    LAN_PIN_HEADER, LAN_REL_HEADER, LIBRARY_PLAYLISTS_SYNCED_EVENT, MIN_FREE_SPACE_RESERVE_BYTES,
 };
 use crate::error::{AppError, AppResult};
-use crate::models::{emit_event, EventSink};
+use crate::models::{emit_event, EventSink, LocalAlbum, LocalTrack};
 
 pub const PC_DEFAULT_HTTP_PORT: u16 = 28930;
 pub const PC_DISCOVERY_UDP_PORT: u16 = 28931;
@@ -38,8 +40,10 @@ pub const PC_DISCOVER_PROBE_MAGIC: &[u8] = b"HIRESDESK_PC_DISCOVER_V1";
 pub const PC_BEACON_MAGIC: &str = "HIRESDESK_PC_V1";
 pub const PC_PAIRING_SECRET_KEY: &str = "pc_home_library_pairing_v1";
 pub const PC_LIBRARY_DOWNLOAD_PROGRESS_EVENT: &str = "pc_library:download-progress";
+pub const PC_LIBRARY_UPLOAD_PROGRESS_EVENT: &str = "pc_library:upload-progress";
 
 const DOWNLOAD_CHUNK_BUF_BYTES: usize = 64 * 1024;
+const UPLOAD_CHUNK_BUF_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -334,6 +338,7 @@ pub struct PcHomeLibraryClient {
     db: Database,
     sink: Arc<dyn EventSink>,
     state: Arc<Mutex<PcClientSessionState>>,
+    upload_cancel: Arc<AtomicBool>,
 }
 
 impl PcHomeLibraryClient {
@@ -352,7 +357,13 @@ impl PcHomeLibraryClient {
             db,
             sink,
             state: Arc::new(Mutex::new(PcClientSessionState::default())),
+            upload_cancel: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Cooperatively cancel an active `DAP -> PC` reverse archival upload on the next `64 KiB` chunk.
+    pub fn cancel_upload(&self) {
+        self.upload_cancel.store(true, Ordering::SeqCst);
     }
 
     /// Expose dedicated `.no_proxy()` LAN HTTP client for `ProgressiveCloudStager` range streaming.
@@ -1597,9 +1608,11 @@ impl PcHomeLibraryClient {
                 resp.status().as_u16()
             )));
         }
-        resp.json::<serde_json::Value>()
+        let val = resp
+            .json::<serde_json::Value>()
             .await
-            .map_err(|e| AppError::Parse(format!("解析电脑端歌词响应失败: {e}")))
+            .map_err(|e| AppError::Parse(format!("解析电脑端歌词响应失败: {e}")))?;
+        Ok(normalize_remote_lyrics_payload(val))
     }
 
     /// Fetch booklet PDF/image manifest & EAC/XLD rip logs for a remote PC album (`GET /api/booklet?albumId=...`).
@@ -1613,6 +1626,7 @@ impl PcHomeLibraryClient {
                 "ok": true,
                 "albumId": "",
                 "booklets": [],
+                "files": [],
                 "ripLogs": [],
             }));
         }
@@ -1636,6 +1650,7 @@ impl PcHomeLibraryClient {
                 "ok": true,
                 "albumId": aid,
                 "booklets": [],
+                "files": [],
                 "ripLogs": [],
             }));
         }
@@ -1645,9 +1660,287 @@ impl PcHomeLibraryClient {
                 resp.status().as_u16()
             )));
         }
-        resp.json::<serde_json::Value>()
+        let val = resp
+            .json::<serde_json::Value>()
             .await
-            .map_err(|e| AppError::Parse(format!("解析电脑端画册响应失败: {e}")))
+            .map_err(|e| AppError::Parse(format!("解析电脑端画册响应失败: {e}")))?;
+        Ok(normalize_remote_booklet_payload(val))
+    }
+
+    /// Reverse wireless archival (`DAP -> PC`): incrementally archive a local album from this DAP
+    /// back to the paired Desktop PC (`:28930`) via `POST /api/diff` + `64 KiB` chunked streaming
+    /// `PUT /api/upload` (`<= 256 KiB` heap footprint, deduplicating virtual CUE/SACD backing files).
+    pub async fn upload_local_album_to_pc(&self, album_id: &str) -> AppResult<serde_json::Value> {
+        let pairing = self
+            .active_pairing()
+            .ok_or_else(|| AppError::InvalidInput("尚未连接电脑曲库，请先在「电脑」页配对".to_string()))?;
+        let aid = album_id.trim();
+        let album = self
+            .db
+            .get_local_album(aid)?
+            .ok_or_else(|| AppError::NotFound(format!("未找到本地专辑: {aid}")))?;
+        let tracks = self.db.get_album_tracks(&album.id)?;
+        let files = collect_local_album_archival_files(&album, &tracks);
+        if files.is_empty() {
+            return Err(AppError::NotFound("该专辑目录下未找到可回传的无损或画册文件".to_string()));
+        }
+
+        self.upload_cancel.store(false, Ordering::SeqCst);
+        let total_candidates = files.len();
+        let diff_payload = serde_json::json!({
+            "albums": [],
+            "files": files
+                .iter()
+                .map(|(_, rel, sz)| serde_json::json!({ "rel": rel, "size": sz }))
+                .collect::<Vec<_>>(),
+        });
+
+        let diff_url = format!("http://{}:{}/api/diff", pairing.host, pairing.http_port);
+        let diff_resp = self
+            .http
+            .post(&diff_url)
+            .header(LAN_PIN_HEADER, &pairing.pin)
+            .json(&diff_payload)
+            .send()
+            .await
+            .map_err(|e| AppError::Network(format!("请求电脑端差异清单失败: {e}")))?;
+
+        let diff_status = diff_resp.status().as_u16();
+        if diff_status == 401 || diff_status == 403 {
+            return Err(AppError::InvalidInput("电脑端配对码已失效，请重新连接电脑曲库".to_string()));
+        }
+        if diff_status == 404 || diff_status == 405 || diff_status == 501 {
+            return Err(AppError::InvalidInput(
+                "当前连接的电脑端版本较旧，请将桌面端 HiResDesk 升级至 v13.0 以启用随身听无线归档回传"
+                    .to_string(),
+            ));
+        }
+        if !(200..300).contains(&diff_status) {
+            return Err(AppError::Network(format!(
+                "电脑端差异接口返回 HTTP {diff_status}"
+            )));
+        }
+
+        let diff_val: serde_json::Value = diff_resp
+            .json()
+            .await
+            .map_err(|e| AppError::Parse(format!("解析电脑端差异清单失败: {e}")))?;
+        let missing_set = extract_missing_rel_set(&diff_val);
+        let to_upload: Vec<(PathBuf, String, u64)> = if missing_set.is_empty()
+            && diff_val.get("missingFiles").is_none()
+            && diff_val.get("missing").is_none()
+            && diff_val.get("needUpload").is_none()
+            && !diff_val.is_array()
+        {
+            files.clone()
+        } else {
+            files
+                .iter()
+                .filter(|(_, rel, _)| missing_set.contains(&rel.to_ascii_lowercase()))
+                .cloned()
+                .collect()
+        };
+
+        let skipped_files = total_candidates.saturating_sub(to_upload.len());
+        let total_files = to_upload.len();
+        let total_bytes: u64 = to_upload.iter().map(|(_, _, sz)| *sz).sum();
+
+        emit_event(
+            self.sink.as_ref(),
+            PC_LIBRARY_UPLOAD_PROGRESS_EVENT,
+            &serde_json::json!({
+                "albumId": album.id,
+                "albumTitle": album.title,
+                "currentFile": "",
+                "uploadedFiles": 0,
+                "totalFiles": total_files,
+                "skippedFiles": skipped_files,
+                "uploadedBytes": 0u64,
+                "totalBytes": total_bytes,
+                "running": total_files > 0,
+                "cancelled": false,
+            }),
+        );
+
+        if to_upload.is_empty() {
+            return Ok(serde_json::json!({
+                "ok": true,
+                "albumId": album.id,
+                "albumTitle": album.title,
+                "uploadedFiles": 0,
+                "skippedFiles": skipped_files,
+                "uploadedBytes": 0u64,
+                "cancelled": false,
+            }));
+        }
+
+        let upload_client = Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .tcp_nodelay(true)
+            .build()
+            .map_err(|e| AppError::Network(format!("创建流式上传客户端失败: {e}")))?;
+        let upload_url = format!("http://{}:{}/api/upload", pairing.host, pairing.http_port);
+
+        let mut uploaded_files = 0usize;
+        let mut uploaded_bytes = 0u64;
+        let mut cancelled = false;
+
+        for (phys_path, rel_path, file_size) in &to_upload {
+            if self.upload_cancel.load(Ordering::Acquire) {
+                cancelled = true;
+                break;
+            }
+            let file_name = phys_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(rel_path)
+                .to_string();
+
+            emit_event(
+                self.sink.as_ref(),
+                PC_LIBRARY_UPLOAD_PROGRESS_EVENT,
+                &serde_json::json!({
+                    "albumId": album.id,
+                    "albumTitle": album.title,
+                    "currentFile": file_name,
+                    "uploadedFiles": uploaded_files,
+                    "totalFiles": total_files,
+                    "skippedFiles": skipped_files,
+                    "uploadedBytes": uploaded_bytes,
+                    "totalBytes": total_bytes,
+                    "running": true,
+                    "cancelled": false,
+                }),
+            );
+
+            let open_file = File::open(phys_path).await?;
+            let cancel_flag = Arc::clone(&self.upload_cancel);
+            let sink_ref = Arc::clone(&self.sink);
+            let alb_id_s = album.id.clone();
+            let alb_title_s = album.title.clone();
+            let fname_s = file_name.clone();
+            let base_bytes = uploaded_bytes;
+
+            let byte_stream = futures_util::stream::unfold(
+                (open_file, 0u64, 0u64),
+                move |(mut f, mut sent_this_file, mut last_emitted)| {
+                    let cancel_flag = Arc::clone(&cancel_flag);
+                    let sink_ref = Arc::clone(&sink_ref);
+                    let alb_id_s = alb_id_s.clone();
+                    let alb_title_s = alb_title_s.clone();
+                    let fname_s = fname_s.clone();
+                    async move {
+                        if cancel_flag.load(Ordering::Acquire) {
+                            return Some((
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::Interrupted,
+                                    "upload cancelled",
+                                )),
+                                (f, sent_this_file, last_emitted),
+                            ));
+                        }
+                        let mut buf = vec![0u8; UPLOAD_CHUNK_BUF_BYTES];
+                        match f.read(&mut buf).await {
+                            Ok(0) => None,
+                            Ok(n) => {
+                                buf.truncate(n);
+                                sent_this_file = sent_this_file.saturating_add(n as u64);
+                                if sent_this_file.saturating_sub(last_emitted) >= 512 * 1024 {
+                                    last_emitted = sent_this_file;
+                                    emit_event(
+                                        sink_ref.as_ref(),
+                                        PC_LIBRARY_UPLOAD_PROGRESS_EVENT,
+                                        &serde_json::json!({
+                                            "albumId": alb_id_s,
+                                            "albumTitle": alb_title_s,
+                                            "currentFile": fname_s,
+                                            "uploadedFiles": uploaded_files,
+                                            "totalFiles": total_files,
+                                            "skippedFiles": skipped_files,
+                                            "uploadedBytes": base_bytes.saturating_add(sent_this_file),
+                                            "totalBytes": total_bytes,
+                                            "running": true,
+                                            "cancelled": false,
+                                        }),
+                                    );
+                                }
+                                Some((Ok(buf), (f, sent_this_file, last_emitted)))
+                            }
+                            Err(e) => Some((Err(e), (f, sent_this_file, last_emitted))),
+                        }
+                    }
+                },
+            );
+
+            let encoded_rel = urlencoding::encode(rel_path).into_owned();
+            let put_res = upload_client
+                .put(&upload_url)
+                .header(LAN_PIN_HEADER, &pairing.pin)
+                .header(LAN_REL_HEADER, encoded_rel)
+                .header(reqwest::header::CONTENT_LENGTH, *file_size)
+                .body(reqwest::Body::wrap_stream(byte_stream))
+                .send()
+                .await;
+
+            match put_res {
+                Ok(resp) => {
+                    let st = resp.status().as_u16();
+                    if st == 401 || st == 403 {
+                        return Err(AppError::InvalidInput("电脑端配对码已失效".to_string()));
+                    }
+                    if st == 404 || st == 405 || st == 501 {
+                        return Err(AppError::InvalidInput(
+                            "当前连接的电脑端版本较旧，请将桌面端 HiResDesk 升级至 v13.0 以启用随身听无线归档回传"
+                                .to_string(),
+                        ));
+                    }
+                    if !(200..300).contains(&st) {
+                        let detail = resp.text().await.unwrap_or_default();
+                        return Err(AppError::Network(format!(
+                            "回传文件 {file_name} 失败 (HTTP {st}): {detail}"
+                        )));
+                    }
+                    uploaded_files += 1;
+                    uploaded_bytes = uploaded_bytes.saturating_add(*file_size);
+                }
+                Err(e) => {
+                    if self.upload_cancel.load(Ordering::Acquire) {
+                        cancelled = true;
+                        break;
+                    }
+                    return Err(AppError::Network(format!("流式回传 {file_name} 失败: {e}")));
+                }
+            }
+        }
+
+        emit_event(
+            self.sink.as_ref(),
+            PC_LIBRARY_UPLOAD_PROGRESS_EVENT,
+            &serde_json::json!({
+                "albumId": album.id,
+                "albumTitle": album.title,
+                "currentFile": "",
+                "uploadedFiles": uploaded_files,
+                "totalFiles": total_files,
+                "skippedFiles": skipped_files,
+                "uploadedBytes": uploaded_bytes,
+                "totalBytes": total_bytes,
+                "running": false,
+                "cancelled": cancelled,
+            }),
+        );
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "albumId": album.id,
+            "albumTitle": album.title,
+            "uploadedFiles": uploaded_files,
+            "totalFiles": total_files,
+            "skippedFiles": skipped_files,
+            "uploadedBytes": uploaded_bytes,
+            "cancelled": cancelled,
+        }))
     }
 
     /// Stream and cache a remote PC booklet file (`GET /api/booklet/file?albumId=...&index=...`)
@@ -1987,6 +2280,263 @@ fn convert_raw_pc_album(
         total_bytes: raw.total_bytes,
         cover_url,
     }
+}
+
+fn is_allowed_archival_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "flac"
+            | "wav"
+            | "rf64"
+            | "aiff"
+            | "aif"
+            | "m4a"
+            | "alac"
+            | "mp3"
+            | "ogg"
+            | "dsf"
+            | "dff"
+            | "iso"
+            | "cue"
+            | "lrc"
+            | "log"
+            | "txt"
+            | "pdf"
+            | "jpg"
+            | "jpeg"
+            | "png"
+            | "webp"
+    )
+}
+
+fn is_archival_junk_name(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    low.is_empty()
+        || low.starts_with('.')
+        || low.starts_with("._")
+        || matches!(low.as_str(), "thumbs.db" | "desktop.ini" | ".ds_store")
+        || low.ends_with(".part")
+        || low.ends_with(".tmp")
+        || low.ends_with(".url")
+        || low.ends_with(".html")
+}
+
+/// Normalize remote `/api/lyrics` JSON so every `syncedLyrics` line carries both `timeSecs` and `timeMs`.
+pub fn normalize_remote_lyrics_payload(mut val: serde_json::Value) -> serde_json::Value {
+    if let Some(arr) = val.get_mut("syncedLyrics").and_then(|v| v.as_array_mut()) {
+        for item in arr.iter_mut() {
+            let Some(obj) = item.as_object_mut() else {
+                continue;
+            };
+            let secs_opt = obj.get("timeSecs").and_then(|v| v.as_f64());
+            let ms_opt = obj.get("timeMs").and_then(|v| v.as_f64());
+            match (secs_opt, ms_opt) {
+                (None, Some(ms)) if ms.is_finite() => {
+                    obj.insert("timeSecs".to_string(), serde_json::json!(ms / 1000.0));
+                }
+                (Some(secs), None) if secs.is_finite() => {
+                    obj.insert(
+                        "timeMs".to_string(),
+                        serde_json::json!((secs * 1000.0).round() as i64),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    val
+}
+
+/// Normalize remote `/api/booklet` JSON for 100% Desktop <-> DAP bidirectional wire parity:
+/// populates both `"booklets"` & `"files"`, and populates both `"ripper"` & `"toolHint"` on `ripLogs`.
+pub fn normalize_remote_booklet_payload(mut val: serde_json::Value) -> serde_json::Value {
+    if let Some(obj) = val.as_object_mut() {
+        let has_booklets = obj
+            .get("booklets")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty());
+        let has_files = obj
+            .get("files")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty());
+        if !has_booklets && has_files {
+            if let Some(files_val) = obj.get("files").cloned() {
+                obj.insert("booklets".to_string(), files_val);
+            }
+        } else if has_booklets && !has_files {
+            if let Some(booklets_val) = obj.get("booklets").cloned() {
+                obj.insert("files".to_string(), booklets_val);
+            }
+        } else if !obj.contains_key("booklets") {
+            obj.insert("booklets".to_string(), serde_json::json!([]));
+        }
+
+        if let Some(logs) = obj.get_mut("ripLogs").and_then(|v| v.as_array_mut()) {
+            for log in logs.iter_mut() {
+                let Some(lobj) = log.as_object_mut() else {
+                    continue;
+                };
+                let ripper = lobj
+                    .get("ripper")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let tool_hint = lobj
+                    .get("toolHint")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                match (ripper, tool_hint) {
+                    (None, Some(th)) => {
+                        lobj.insert("ripper".to_string(), serde_json::json!(th));
+                    }
+                    (Some(rp), None) => {
+                        lobj.insert("toolHint".to_string(), serde_json::json!(rp));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    val
+}
+
+fn extract_missing_rel_set(val: &serde_json::Value) -> HashSet<String> {
+    let arr_opt = val
+        .as_array()
+        .or_else(|| val.get("missingFiles").and_then(|v| v.as_array()))
+        .or_else(|| val.get("missing").and_then(|v| v.as_array()))
+        .or_else(|| val.get("needUpload").and_then(|v| v.as_array()));
+    let mut set = HashSet::new();
+    if let Some(arr) = arr_opt {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                let clean = s.trim().replace('\\', "/").trim_start_matches('/').to_ascii_lowercase();
+                if !clean.is_empty() {
+                    set.insert(clean);
+                }
+            }
+        }
+    }
+    set
+}
+
+/// Enumerate all unique, allowed physical files for a local album ready for `DAP -> PC` archival,
+/// deduplicating virtual `.cue` / `SACD .iso` multi-track backing images and skipping junk files.
+pub fn collect_local_album_archival_files(
+    album: &LocalAlbum,
+    tracks: &[LocalTrack],
+) -> Vec<(PathBuf, String, u64)> {
+    let artist_seg = sanitize_fs_segment(
+        if album.artist.trim().is_empty() {
+            "Unknown Artist"
+        } else {
+            &album.artist
+        },
+        "Unknown Artist",
+    );
+    let album_seg = sanitize_fs_segment(
+        if album.title.trim().is_empty() {
+            "Untitled Album"
+        } else {
+            &album.title
+        },
+        "Untitled Album",
+    );
+    let root_folder = Path::new(&album.folder_path);
+
+    let mut seen_phys: HashSet<String> = HashSet::new();
+    let mut out: Vec<(PathBuf, String, u64)> = Vec::new();
+
+    let mut push_file = |phys: PathBuf| {
+        if !phys.is_file() {
+            return;
+        }
+        let Some(fname) = phys.file_name().and_then(|n| n.to_str()) else {
+            return;
+        };
+        if is_archival_junk_name(fname) {
+            return;
+        }
+        let ext = phys
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !is_allowed_archival_ext(&ext) {
+            return;
+        }
+        let Ok(meta) = std::fs::metadata(&phys) else {
+            return;
+        };
+        if meta.len() == 0 {
+            return;
+        }
+        let key = phys
+            .canonicalize()
+            .unwrap_or_else(|_| phys.clone())
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        if !seen_phys.insert(key) {
+            return;
+        }
+        let rel_inside = phys
+            .strip_prefix(root_folder)
+            .ok()
+            .map(|rel| {
+                rel.components()
+                    .filter_map(|c| c.as_os_str().to_str())
+                    .map(|seg| sanitize_fs_segment(seg, "item"))
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| sanitize_fs_segment(fname, "file"));
+        let full_rel = format!("{artist_seg}/{album_seg}/{rel_inside}");
+        out.push((phys, full_rel, meta.len()));
+    };
+
+    for tr in tracks {
+        let phys = extract_physical_path_from_uri_or_path(&tr.file_path);
+        push_file(phys);
+        if let Some(ref cue) = tr.cue_path {
+            if !cue.trim().is_empty() && !cue.starts_with("sacd", ) {
+                push_file(PathBuf::from(cue));
+            }
+        }
+    }
+
+    if root_folder.is_dir() {
+        let mut dirs = vec![root_folder.to_path_buf()];
+        if let Ok(rd) = std::fs::read_dir(root_folder) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    if let Some(dname) = p.file_name().and_then(|n| n.to_str()) {
+                        if !is_archival_junk_name(dname) {
+                            dirs.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        for d in dirs {
+            if let Ok(rd) = std::fs::read_dir(&d) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_file() {
+                        push_file(p);
+                    }
+                }
+            }
+        }
+    }
+
+    out.sort_by(|a, b| a.1.cmp(&b.1));
+    out
 }
 
 fn sanitize_fs_segment(raw: &str, fallback: &str) -> String {

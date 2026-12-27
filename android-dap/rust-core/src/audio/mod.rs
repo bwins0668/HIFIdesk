@@ -168,6 +168,63 @@ const DRAIN_CODE_NONE: u32 = 0;
 const DRAIN_CODE_RATE_SWITCH: u32 = 1;
 const DRAIN_CODE_STREAM_EOS: u32 = 2;
 
+/// Classify a track into its canonical DAC crystal oscillator clock domain and ascending rate key:
+/// - `0`: `44.1 kHz` oscillator family (`44.1 -> 88.2 -> 176.4 -> 352.8 kHz`)
+/// - `1`: `48 kHz` oscillator family (`48 -> 96 -> 192 -> 384 kHz`)
+/// - `2`: `1-bit DSD` native domain (`DSD64 -> DSD128 -> DSD256 -> DSD512`)
+pub fn classify_dac_clock_domain(track: &LocalTrack) -> (u8, u32) {
+    let fmt = track.format.trim().to_ascii_uppercase();
+    let is_dsd = track.sample_rate >= 2_800_000
+        || fmt.contains("DSD")
+        || fmt.contains("DSF")
+        || fmt.contains("DFF")
+        || fmt.contains("SACD");
+    if is_dsd {
+        let rate = if track.sample_rate >= 2_800_000 {
+            track.sample_rate
+        } else if fmt.contains("512") {
+            22_579_200
+        } else if fmt.contains("256") {
+            11_289_600
+        } else if fmt.contains("128") {
+            5_644_800
+        } else {
+            2_822_400
+        };
+        return (2, rate);
+    }
+    let rate = track.sample_rate;
+    if rate == 0 {
+        return (0, 44_100);
+    }
+    if rate % 44_100 == 0 || rate % 11_025 == 0 {
+        (0, rate)
+    } else {
+        (1, rate)
+    }
+}
+
+/// Count `(rate_switches, oscillator_domain_switches)` across `queue[active_idx..]`.
+pub fn count_upcoming_clock_switches(queue: &[LocalTrack], active_idx: usize) -> (usize, usize) {
+    if queue.len() <= 1 || active_idx + 1 >= queue.len() {
+        return (0, 0);
+    }
+    let mut rate_switches = 0usize;
+    let mut domain_switches = 0usize;
+    let mut prev = classify_dac_clock_domain(&queue[active_idx]);
+    for tr in &queue[(active_idx + 1)..] {
+        let cur = classify_dac_clock_domain(tr);
+        if cur != prev {
+            rate_switches += 1;
+        }
+        if cur.0 != prev.0 {
+            domain_switches += 1;
+        }
+        prev = cur;
+    }
+    (rate_switches, domain_switches)
+}
+
 #[inline]
 const fn encode_wire_format(fmt: OutputSampleFormat) -> u32 {
     match fmt {
@@ -878,6 +935,8 @@ impl AudioEngineCoordinator {
         let clamped_limit = if limit == 0 { 40 } else { limit.min(200) };
         let end = (clamped_offset + clamped_limit).min(total);
         let items: Vec<LocalTrack> = st.playback.queue[clamped_offset..end].to_vec();
+        let (upcoming_clock_switches, upcoming_domain_switches) =
+            count_upcoming_clock_switches(&st.playback.queue, st.playback.queue_index);
         json!({
             "total": total,
             "windowOffset": clamped_offset,
@@ -886,6 +945,8 @@ impl AudioEngineCoordinator {
             "version": rev,
             "queueRevision": rev,
             "queueTotal": total,
+            "upcomingClockSwitches": upcoming_clock_switches,
+            "upcomingDomainSwitches": upcoming_domain_switches,
         })
     }
 
@@ -2451,6 +2512,93 @@ impl AudioEngineCoordinator {
         } else {
             Ok(self.get_state_slim())
         }
+    }
+
+    /// Stably coalesce upcoming queue items (`queue[queue_index + 1..]`) by DAC crystal oscillator
+    /// clock domain: `44.1k family (44.1 -> 88.2 -> 176.4 -> 352.8 kHz)` -> `48k family
+    /// (48 -> 96 -> 192 -> 384 kHz)` -> `1-bit DSD native (DSD64 -> DSD128 -> DSD256)`.
+    /// Preserves the currently playing track index and intra-rate order without any resampling.
+    pub fn coalesce_upcoming_queue_by_clock_domain(&self) -> AppResult<serde_json::Value> {
+        let outcome = {
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let q_idx = st.playback.queue_index;
+            let q_len = st.playback.queue.len();
+            let (before_switches, before_domains) =
+                count_upcoming_clock_switches(&st.playback.queue, q_idx);
+            if q_len <= 1 || q_idx + 1 >= q_len {
+                let rev = self.inner.queue_revision.load(Ordering::Acquire);
+                return Ok(json!({
+                    "beforeSwitches": before_switches,
+                    "afterSwitches": before_switches,
+                    "beforeDomainSwitches": before_domains,
+                    "afterDomainSwitches": before_domains,
+                    "upcomingCount": 0,
+                    "reordered": false,
+                    "queueRevision": rev,
+                }));
+            }
+
+            let tail = &mut st.playback.queue[(q_idx + 1)..];
+            let upcoming_count = tail.len();
+            let prev_ids: Vec<String> = tail.iter().map(|t| t.id.clone()).collect();
+            tail.sort_by_key(classify_dac_clock_domain);
+            let reordered = tail
+                .iter()
+                .zip(prev_ids.iter())
+                .any(|(t, old_id)| t.id != *old_id);
+
+            let (after_switches, after_domains) =
+                count_upcoming_clock_switches(&st.playback.queue, q_idx);
+            let rev = if reordered {
+                self.bump_queue_revision_locked(&mut st.playback)
+            } else {
+                self.inner.queue_revision.load(Ordering::Acquire)
+            };
+            (
+                reordered,
+                rev,
+                q_idx,
+                q_len,
+                before_switches,
+                after_switches,
+                before_domains,
+                after_domains,
+                upcoming_count,
+            )
+        };
+
+        let (
+            reordered,
+            rev,
+            q_idx,
+            q_len,
+            before_switches,
+            after_switches,
+            before_domains,
+            after_domains,
+            upcoming_count,
+        ) = outcome;
+
+        if reordered {
+            self.invalidate_stale_lookahead();
+            emit_queue_updated_meta_on_inner(&self.inner, rev, q_idx, q_len);
+            let slim = self.get_state_slim();
+            emit_state_on_inner(&self.inner, &slim);
+        }
+
+        Ok(json!({
+            "beforeSwitches": before_switches,
+            "afterSwitches": after_switches,
+            "beforeDomainSwitches": before_domains,
+            "afterDomainSwitches": after_domains,
+            "upcomingCount": upcoming_count,
+            "reordered": reordered,
+            "queueRevision": rev,
+        }))
     }
 
     pub fn clear_queue(&self) -> PlaybackState {

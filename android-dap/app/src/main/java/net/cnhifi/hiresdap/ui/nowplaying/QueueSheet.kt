@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -473,6 +474,70 @@ private fun QueueSheetContent(
                     },
                     modifier = Modifier.weight(if (clearConfirmArmed) 1.08f else 0.76f),
                 )
+            }
+        }
+
+        // DAC Crystal Oscillator Clock-Domain Coalescing Bar (reduces external USB DAC relay clicks)
+        if (totalCount > 1) {
+            val switches = queueWindow.upcomingClockSwitches
+            val isZeroSwitch = switches == 0
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 14.dp, end = 14.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .background(if (isZeroSwitch) colors.emerald else colors.amber, CircleShape),
+                    )
+                    Text(
+                        text = if (isZeroSwitch) {
+                            "同钟域零切换"
+                        } else {
+                            "预计时钟切换 $switches 次"
+                        },
+                        color = if (isZeroSwitch) colors.emerald else colors.textSecondary,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = TextStyle(fontFeatureSettings = TABULAR_NUMS_FEATURE),
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Surface(
+                    onClick = { viewModel.coalesceQueueByClockDomain() },
+                    enabled = !isZeroSwitch,
+                    modifier = Modifier.heightIn(min = 38.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (!isZeroSwitch) colors.goldMuted else colors.elevated,
+                    border = BorderStroke(
+                        0.75.dp,
+                        if (!isZeroSwitch) colors.gold.copy(alpha = 0.55f) else colors.border,
+                    ),
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "同钟域归并",
+                            color = if (!isZeroSwitch) colors.gold else colors.textMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
         }
 

@@ -123,6 +123,9 @@ fun WaveformScrubberCanvas(
     emptyLabel: String? = null,
     scrubFractionState: MutableFloatState? = null,
     onScrubFractionChange: ((Float?) -> Unit)? = null,
+    bookmarkFractions: FloatArray = FloatArray(0),
+    abStartFraction: Float = Float.NaN,
+    abEndFraction: Float = Float.NaN,
 ) {
     val colors = DapColors.current
     val density = LocalDensity.current
@@ -174,6 +177,8 @@ fun WaveformScrubberCanvas(
         val unplayedColor = colors.waveformUnplayed
         val railBgColor = colors.waveformRail
         val centerHairlineColor = colors.waveformHairline
+        val bookmarkAmberColor = colors.amber
+        val abSpanTintColor = colors.gold.copy(alpha = 0.14f)
 
         Canvas(
             modifier = Modifier
@@ -415,6 +420,64 @@ fun WaveformScrubberCanvas(
                         radius = thumbR,
                         center = Offset(clampedX, railY),
                     )
+                }
+            }
+
+            // Bit-Perfect A-B Passage Loop markers (zero allocation)
+            if (!abStartFraction.isNaN()) {
+                val xA = (abStartFraction.coerceIn(0f, 1f) * canvasW).coerceIn(1f, (canvasW - 1f).coerceAtLeast(1f))
+                val tickStroke = 1.25.dp.toPx()
+                if (!abEndFraction.isNaN() && abEndFraction > abStartFraction) {
+                    val xB = (abEndFraction.coerceIn(0f, 1f) * canvasW).coerceIn(xA, canvasW)
+                    drawRect(
+                        color = abSpanTintColor,
+                        topLeft = Offset(xA, 2.dp.toPx()),
+                        size = Size((xB - xA).coerceAtLeast(1f), (canvasH - 4.dp.toPx()).coerceAtLeast(1f)),
+                    )
+                    drawLine(
+                        color = playedAccentColor,
+                        start = Offset(xA, 2.dp.toPx()),
+                        end = Offset(xA, canvasH - 2.dp.toPx()),
+                        strokeWidth = tickStroke,
+                    )
+                    drawLine(
+                        color = playedAccentColor,
+                        start = Offset(xB, 2.dp.toPx()),
+                        end = Offset(xB, canvasH - 2.dp.toPx()),
+                        strokeWidth = tickStroke,
+                    )
+                } else {
+                    drawLine(
+                        color = bookmarkAmberColor,
+                        start = Offset(xA, 2.dp.toPx()),
+                        end = Offset(xA, canvasH - 2.dp.toPx()),
+                        strokeWidth = tickStroke,
+                    )
+                }
+            }
+
+            // Millisecond Anchor Bookmark amber markers along waveform top rail (zero allocation)
+            if (bookmarkFractions.isNotEmpty()) {
+                val dotRadius = 2.4.dp.toPx()
+                val tickY = 3.dp.toPx()
+                val tickEndY = 9.dp.toPx()
+                val tickStroke = 1.dp.toPx()
+                for (bIdx in bookmarkFractions.indices) {
+                    val f = bookmarkFractions[bIdx]
+                    if (f.isFinite() && f in 0f..1f) {
+                        val bx = (f * canvasW).coerceIn(dotRadius, (canvasW - dotRadius).coerceAtLeast(dotRadius))
+                        drawLine(
+                            color = bookmarkAmberColor.copy(alpha = 0.7f),
+                            start = Offset(bx, tickY),
+                            end = Offset(bx, tickEndY),
+                            strokeWidth = tickStroke,
+                        )
+                        drawCircle(
+                            color = bookmarkAmberColor,
+                            radius = dotRadius,
+                            center = Offset(bx, tickY),
+                        )
+                    }
                 }
             }
         }

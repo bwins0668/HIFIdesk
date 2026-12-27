@@ -1808,6 +1808,12 @@ fun LibraryScreen(
                     viewModel.pushToast("未找到所属本地专辑信息", ToastTone.WARNING)
                 }
             },
+            onUploadAlbumToPc = {
+                contextTarget = null
+                if (target is ContextTarget.Album) {
+                    viewModel.uploadLocalAlbumToPc(target.album.id, target.album.title)
+                }
+            },
             onOpenLosslessToolbox = {
                 contextTarget = null
                 when (target) {
@@ -6728,6 +6734,7 @@ private fun LibraryContextMenuDialog(
     onMeasureAlbumDr: () -> Unit,
     onOpenSingleTrackTags: () -> Unit,
     onOpenCoverAndTags: () -> Unit,
+    onUploadAlbumToPc: () -> Unit = {},
     onOpenLosslessToolbox: () -> Unit,
     onEnterMultiSelect: () -> Unit,
     onDeleteRequest: () -> Unit,
@@ -6813,6 +6820,12 @@ private fun LibraryContextMenuDialog(
                             label = "立即整专直通播放",
                             iconTint = DapColors.gold,
                             onClick = onPlayAlbumNow,
+                        )
+                        ContextMenuRow(
+                            icon = Icons.Rounded.Upload,
+                            label = "归档回传至电脑",
+                            iconTint = DapColors.gold,
+                            onClick = onUploadAlbumToPc,
                         )
                     }
                     ContextMenuRow(

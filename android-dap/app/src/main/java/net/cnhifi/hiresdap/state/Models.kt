@@ -849,6 +849,8 @@ data class QueueWindowState(
     val items: List<LocalTrack> = emptyList(),
     val loading: Boolean = false,
     val error: String? = null,
+    val upcomingClockSwitches: Int = 0,
+    val upcomingDomainSwitches: Int = 0,
 )
 
 @Immutable
@@ -1643,6 +1645,74 @@ data class PcRemoteBookletManifest(
 )
 
 @Immutable
+data class EditionDiffSlotReport(
+    val label: String = "",
+    val title: String = "",
+    val filePath: String = "",
+    val format: String = "",
+    val sampleRate: Int = 0,
+    val channels: Int = 2,
+    val containerBitDepth: Int = 0,
+    val effectiveBitDepth: Int = 0,
+    val isZeroPaddedFakeBitDepth: Boolean = false,
+    val purityVerdict: String = "",
+    val purityLabel: String = "",
+    val drValue: Int? = null,
+    val peakDbfs: Double? = null,
+    val rmsDbfs: Double? = null,
+    val crestDb: Double? = null,
+    val clippedSamples: Long = 0L,
+    val cutoffFreqHz: Int? = null,
+    val maxFreqHz: Int = 22_050,
+    val binsDbfs: List<Float> = emptyList(),
+)
+
+@Immutable
+data class EditionDiffReport(
+    val slotA: EditionDiffSlotReport = EditionDiffSlotReport(),
+    val slotB: EditionDiffSlotReport = EditionDiffSlotReport(),
+    val sharedMaxFreqHz: Int = 22_050,
+    val alignedBinsA: List<Float> = emptyList(),
+    val alignedBinsB: List<Float> = emptyList(),
+    val drDelta: Int = 0,
+    val rmsDeltaDb: Double? = null,
+    val clipDelta: Long = 0L,
+    val summaryVerdict: String = "",
+)
+
+@Immutable
+data class TrackBookmark(
+    val id: String = "",
+    val trackId: String = "",
+    val positionSecs: Double = 0.0,
+    val label: String = "",
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L,
+)
+
+@Immutable
+data class AbLoopUiState(
+    /** "off" | "armedA" | "looping" */
+    val mode: String = "off",
+    val pointASecs: Double? = null,
+    val pointBSecs: Double? = null,
+)
+
+@Immutable
+data class PcAlbumUploadProgress(
+    val albumId: String = "",
+    val albumTitle: String = "",
+    val currentFile: String = "",
+    val uploadedFiles: Int = 0,
+    val totalFiles: Int = 0,
+    val skippedFiles: Int = 0,
+    val uploadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val running: Boolean = false,
+    val cancelled: Boolean = false,
+)
+
+@Immutable
 data class PurityUiState(
     val open: Boolean = false,
     val loading: Boolean = false,
@@ -1667,6 +1737,9 @@ data class PurityUiState(
     val albumIntegrityProgress: IntegrityProgressEvent = IntegrityProgressEvent(),
     val albumIntegrityReport: AlbumIntegrityReport? = null,
     val integrityError: String? = null,
+    val editionDiffLoading: Boolean = false,
+    val editionDiffReport: EditionDiffReport? = null,
+    val editionDiffError: String? = null,
 )
 
 @Immutable
@@ -1783,6 +1856,7 @@ data class PcLibraryUiState(
     val downloadCompletedTracks: Int = 0,
     val downloadTotalTracks: Int = 0,
     val downloadBytes: Long = 0L,
+    val uploadProgress: PcAlbumUploadProgress? = null,
     val error: String? = null,
 )
 
@@ -3023,6 +3097,8 @@ object DapJson {
             items = items,
             loading = false,
             error = null,
+            upcomingClockSwitches = obj.optInt("upcomingClockSwitches", 0).coerceAtLeast(0),
+            upcomingDomainSwitches = obj.optInt("upcomingDomainSwitches", 0).coerceAtLeast(0),
         )
     }
 
@@ -3060,7 +3136,7 @@ object DapJson {
         fileName = obj.optString("fileName", ""),
         path = obj.optString("path", ""),
         sizeBytes = obj.optLong("sizeBytes", 0L),
-        ripper = obj.optString("ripper", "抓轨日志"),
+        ripper = obj.optString("ripper", "").ifBlank { obj.optString("toolHint", "") }.ifBlank { "抓轨日志" },
         encoding = obj.optString("encoding", "UTF-8"),
         content = obj.optString("content", ""),
     )
@@ -4054,8 +4130,13 @@ object DapJson {
         val synced = if (syncedArr != null) {
             (0 until syncedArr.length()).mapNotNull { i ->
                 syncedArr.optJSONObject(i)?.let { l ->
+                    val tSecs = if (l.has("timeSecs") && !l.isNull("timeSecs")) {
+                        l.optFiniteDouble("timeSecs")
+                    } else {
+                        l.optLong("timeMs", 0L).toDouble() / 1000.0
+                    }
                     LyricLine(
-                        timeSecs = l.optFiniteDouble("timeSecs"),
+                        timeSecs = tSecs,
                         text = l.optString("text", ""),
                     )
                 }
@@ -4075,6 +4156,9 @@ object DapJson {
 
     fun parsePcRemoteBookletManifest(obj: JSONObject): PcRemoteBookletManifest {
         val bkArr = obj.optJSONArray("booklets")
+            ?.takeIf { it.length() > 0 }
+            ?: obj.optJSONArray("files")
+            ?: obj.optJSONArray("booklets")
         val booklets = if (bkArr != null) {
             (0 until bkArr.length()).mapNotNull { i ->
                 bkArr.optJSONObject(i)?.let { b ->
@@ -4098,6 +4182,67 @@ object DapJson {
             ripLogs = logs,
         )
     }
+
+    fun parseEditionDiffSlotReport(obj: JSONObject): EditionDiffSlotReport = EditionDiffSlotReport(
+        label = obj.optString("label", ""),
+        title = obj.optString("title", ""),
+        filePath = obj.optString("filePath", ""),
+        format = obj.optString("format", ""),
+        sampleRate = obj.optInt("sampleRate", 0),
+        channels = obj.optInt("channels", 2),
+        containerBitDepth = obj.optInt("containerBitDepth", 0),
+        effectiveBitDepth = obj.optInt("effectiveBitDepth", 0),
+        isZeroPaddedFakeBitDepth = obj.optBoolean("isZeroPaddedFakeBitDepth", false),
+        purityVerdict = obj.optString("purityVerdict", ""),
+        purityLabel = obj.optString("purityLabel", ""),
+        drValue = obj.optIntOrNull("drValue"),
+        peakDbfs = obj.optDoubleOrNull("peakDbfs"),
+        rmsDbfs = obj.optDoubleOrNull("rmsDbfs"),
+        crestDb = obj.optDoubleOrNull("crestDb"),
+        clippedSamples = obj.optLong("clippedSamples", 0L),
+        cutoffFreqHz = obj.optIntOrNull("cutoffFreqHz"),
+        maxFreqHz = obj.optInt("maxFreqHz", 22_050),
+        binsDbfs = obj.optFloatList("binsDbfs"),
+    )
+
+    fun parseEditionDiffReport(obj: JSONObject): EditionDiffReport = EditionDiffReport(
+        slotA = obj.optJSONObject("slotA")?.let(::parseEditionDiffSlotReport) ?: EditionDiffSlotReport(),
+        slotB = obj.optJSONObject("slotB")?.let(::parseEditionDiffSlotReport) ?: EditionDiffSlotReport(),
+        sharedMaxFreqHz = obj.optInt("sharedMaxFreqHz", 22_050),
+        alignedBinsA = obj.optFloatList("alignedBinsA"),
+        alignedBinsB = obj.optFloatList("alignedBinsB"),
+        drDelta = obj.optInt("drDelta", 0),
+        rmsDeltaDb = obj.optDoubleOrNull("rmsDeltaDb"),
+        clipDelta = obj.optLong("clipDelta", 0L),
+        summaryVerdict = obj.optString("summaryVerdict", ""),
+    )
+
+    fun parseTrackBookmark(obj: JSONObject): TrackBookmark = TrackBookmark(
+        id = obj.optString("id", ""),
+        trackId = obj.optString("trackId", ""),
+        positionSecs = obj.optFiniteDouble("positionSecs"),
+        label = obj.optString("label", ""),
+        createdAt = obj.optLong("createdAt", 0L),
+        updatedAt = obj.optLong("updatedAt", 0L),
+    )
+
+    fun parseTrackBookmarkList(arr: JSONArray): List<TrackBookmark> =
+        (0 until arr.length()).mapNotNull { i ->
+            arr.optJSONObject(i)?.let(::parseTrackBookmark)
+        }
+
+    fun parsePcAlbumUploadProgress(obj: JSONObject): PcAlbumUploadProgress = PcAlbumUploadProgress(
+        albumId = obj.optString("albumId", ""),
+        albumTitle = obj.optString("albumTitle", ""),
+        currentFile = obj.optString("currentFile", ""),
+        uploadedFiles = obj.optInt("uploadedFiles", 0),
+        totalFiles = obj.optInt("totalFiles", 0),
+        skippedFiles = obj.optInt("skippedFiles", 0),
+        uploadedBytes = obj.optLong("uploadedBytes", 0L),
+        totalBytes = obj.optLong("totalBytes", 0L),
+        running = obj.optBoolean("running", false),
+        cancelled = obj.optBoolean("cancelled", false),
+    )
 
     /**
      * Unpack lock-free `live_stereo_telemetry_packed` (`Long`) into `(active, phaseCorr, crestDb)`.

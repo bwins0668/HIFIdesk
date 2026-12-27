@@ -138,6 +138,13 @@ object NativeCommands {
     const val PLAYBACK_PLAY_NEXT = "playback_play_next"
     const val PLAYBACK_APPEND_QUEUE = "playback_append_queue"
     const val PLAYBACK_MOVE_QUEUE = "playback_move_queue"
+    const val PLAYBACK_COALESCE_CLOCK_DOMAIN = "playback_coalesce_clock_domain"
+    const val PLAYBACK_LIST_BOOKMARKS = "playback_list_bookmarks"
+    const val PLAYBACK_ADD_BOOKMARK = "playback_add_bookmark"
+    const val PLAYBACK_DELETE_BOOKMARK = "playback_delete_bookmark"
+    const val FORENSIC_COMPARE_EDITIONS = "forensic_compare_editions"
+    const val PC_HOME_UPLOAD_ALBUM = "pc_home_upload_album"
+    const val PC_HOME_CANCEL_UPLOAD = "pc_home_cancel_upload"
     const val PLAYBACK_REMOVE_QUEUE = "playback_remove_queue"
     const val PLAYBACK_CLEAR_QUEUE = "playback_clear_queue"
     const val PLAYBACK_PLAY = "playback_play"
@@ -387,6 +394,15 @@ class AppViewModel(
 
     private val _smartCollectionsState = MutableStateFlow(SmartCollectionsUiState())
     val smartCollectionsState: StateFlow<SmartCollectionsUiState> = _smartCollectionsState.asStateFlow()
+
+    private val _currentTrackBookmarks = MutableStateFlow<List<TrackBookmark>>(emptyList())
+    val currentTrackBookmarks: StateFlow<List<TrackBookmark>> = _currentTrackBookmarks.asStateFlow()
+
+    private val _abLoopState = MutableStateFlow(AbLoopUiState())
+    val abLoopState: StateFlow<AbLoopUiState> = _abLoopState.asStateFlow()
+
+    @Volatile
+    private var lastAbLoopSeekMs: Long = 0L
 
     private val _pcLibraryState = MutableStateFlow(PcLibraryUiState())
     val pcLibraryState: StateFlow<PcLibraryUiState> = _pcLibraryState.asStateFlow()
@@ -751,6 +767,7 @@ class AppViewModel(
                 "dff:remux-progress" -> "dff:remux-progress"
                 "forensic:album-dr-progress" -> "forensic:album-dr-progress"
                 "forensic:integrity-progress" -> "forensic:integrity-progress"
+                "pc_library:upload-progress" -> "pc_library:upload-progress"
                 "updater:progress" -> "updater:progress"
                 "library:scan-progress" -> {
                     val evt = runCatching {
@@ -813,6 +830,19 @@ class AppViewModel(
                     if (slice.kbps > 0) liveBitrateKbps.intValue = slice.kbps
                     if (slice.hasPeakLeft) peakLeftDbfs.floatValue = slice.peakLeft
                     if (slice.hasPeakRight) peakRightDbfs.floatValue = slice.peakRight
+                    val abLoop = _abLoopState.value
+                    if (abLoop.mode == "looping" &&
+                        _playbackMeta.value.isPlaying &&
+                        abLoop.pointASecs != null &&
+                        abLoop.pointBSecs != null &&
+                        slice.posSecs >= abLoop.pointBSecs
+                    ) {
+                        val nowMs = System.currentTimeMillis()
+                        if (nowMs - lastAbLoopSeekMs > 350L) {
+                            lastAbLoopSeekMs = nowMs
+                            seekTo(abLoop.pointASecs)
+                        }
+                    }
                 }
             }
 
@@ -1093,6 +1123,11 @@ class AppViewModel(
             "forensic:integrity-progress" -> {
                 val evt = DapJson.parseIntegrityProgress(JSONObject(payloadJson))
                 _purityState.update { it.copy(albumIntegrityProgress = evt) }
+            }
+
+            "pc_library:upload-progress" -> {
+                val evt = DapJson.parsePcAlbumUploadProgress(JSONObject(payloadJson))
+                _pcLibraryState.update { it.copy(uploadProgress = evt) }
             }
 
             "playback:handoff-received" -> {
@@ -6809,6 +6844,220 @@ class AppViewModel(
         }
     }
 
+    fun compareTrackEditions(
+        trackA: LocalTrack,
+        labelA: String,
+        trackB: LocalTrack,
+        labelB: String,
+    ) {
+        scope.launch {
+            _purityState.update {
+                it.copy(
+                    open = true,
+                    initialTab = "edition_diff",
+                    trackTitle = "${trackA.title} vs ${trackB.title}",
+                    filePath = trackA.filePath,
+                    albumId = trackA.albumId,
+                    editionDiffLoading = true,
+                    editionDiffReport = null,
+                    editionDiffError = null,
+                )
+            }
+            val args = JSONObject()
+                .put("trackIdA", trackA.id)
+                .put("filePathA", trackA.filePath)
+                .put("labelA", labelA.ifBlank { "版本 A" })
+                .put("titleA", trackA.title)
+                .put("trackIdB", trackB.id)
+                .put("filePathB", trackB.filePath)
+                .put("labelB", labelB.ifBlank { "版本 B" })
+                .put("titleB", trackB.title)
+            if (!trackA.cuePath.isNullOrBlank()) args.put("cuePathA", trackA.cuePath)
+            if (trackA.startSecs > 0.0 || trackA.endSecs != null) args.put("startSecsA", trackA.startSecs)
+            trackA.endSecs?.let { args.put("endSecsA", it) }
+            if (!trackB.cuePath.isNullOrBlank()) args.put("cuePathB", trackB.cuePath)
+            if (trackB.startSecs > 0.0 || trackB.endSecs != null) args.put("startSecsB", trackB.startSecs)
+            trackB.endSecs?.let { args.put("endSecsB", it) }
+
+            invokeParsed(NativeCommands.FORENSIC_COMPARE_EDITIONS, args) { elem ->
+                DapJson.parseEditionDiffReport(DapJson.asJsonObject(elem))
+            }.onSuccess { rep ->
+                _purityState.update {
+                    it.copy(
+                        editionDiffLoading = false,
+                        editionDiffReport = rep,
+                        editionDiffError = null,
+                    )
+                }
+            }.onFailure { err ->
+                val msg = err.message ?: "双版本母带声学对比失败"
+                _purityState.update {
+                    it.copy(editionDiffLoading = false, editionDiffError = msg)
+                }
+                pushToast(msg, ToastTone.ERROR)
+            }
+        }
+    }
+
+    fun refreshCurrentTrackBookmarks(trackId: String? = _playbackMeta.value.currentTrack?.id) {
+        val tid = trackId?.trim().orEmpty()
+        if (tid.isEmpty()) {
+            _currentTrackBookmarks.value = emptyList()
+            return
+        }
+        scope.launch {
+            invokeParsed(
+                NativeCommands.PLAYBACK_LIST_BOOKMARKS,
+                JSONObject().put("trackId", tid),
+            ) { elem ->
+                DapJson.parseTrackBookmarkList(DapJson.asJsonArray(elem))
+            }.onSuccess { list ->
+                if (_playbackMeta.value.currentTrack?.id == tid) {
+                    _currentTrackBookmarks.value = list
+                }
+            }
+        }
+    }
+
+    fun addCurrentTrackBookmark(
+        label: String,
+        positionSecs: Double = playbackPositionSecs.doubleValue,
+    ) {
+        val tid = _playbackMeta.value.currentTrack?.id?.takeIf { it.isNotBlank() } ?: return
+        scope.launch {
+            val args = JSONObject()
+                .put("trackId", tid)
+                .put("positionSecs", positionSecs.coerceAtLeast(0.0))
+                .put("label", label.trim())
+            invokeParsed(NativeCommands.PLAYBACK_ADD_BOOKMARK, args) { elem ->
+                DapJson.parseTrackBookmark(DapJson.asJsonObject(elem))
+            }.onSuccess { bm ->
+                refreshCurrentTrackBookmarks(tid)
+                val tag = bm.label.ifBlank { "锚点" }
+                pushToast("已记录「$tag」@ ${String.format(Locale.US, "%.2fs", bm.positionSecs)}", ToastTone.SUCCESS)
+            }.onFailure { err ->
+                pushToast(err.message ?: "保存曲目锚点失败", ToastTone.ERROR)
+            }
+        }
+    }
+
+    fun deleteTrackBookmark(bookmarkId: String) {
+        if (bookmarkId.isBlank()) return
+        val tid = _playbackMeta.value.currentTrack?.id
+        scope.launch {
+            invokeCommand(
+                NativeCommands.PLAYBACK_DELETE_BOOKMARK,
+                JSONObject().put("bookmarkId", bookmarkId),
+            ).onSuccess {
+                refreshCurrentTrackBookmarks(tid)
+                pushToast("已移除锚点书签", ToastTone.INFO)
+            }
+        }
+    }
+
+    fun cycleAbLoop() {
+        val meta = _playbackMeta.value
+        if (!meta.hasActiveTrack) return
+        val nowPos = playbackPositionSecs.doubleValue.coerceAtLeast(0.0)
+        val cur = _abLoopState.value
+        when (cur.mode) {
+            "off" -> {
+                _abLoopState.value = AbLoopUiState(mode = "armedA", pointASecs = nowPos, pointBSecs = null)
+                pushToast("已设定 A 点，再点一次设定 B 点开始无损循环", ToastTone.INFO)
+            }
+            "armedA" -> {
+                val a = cur.pointASecs ?: 0.0
+                if (nowPos > a + 0.5) {
+                    _abLoopState.value = AbLoopUiState(mode = "looping", pointASecs = a, pointBSecs = nowPos)
+                    lastAbLoopSeekMs = System.currentTimeMillis()
+                    seekTo(a)
+                    pushToast("已开启 Bit-Perfect 乐段 A-B 循环", ToastTone.SUCCESS)
+                } else {
+                    pushToast("B 点需晚于 A 点至少 0.5 秒", ToastTone.WARNING)
+                }
+            }
+            else -> {
+                _abLoopState.value = AbLoopUiState()
+                pushToast("已关闭乐段 A-B 循环", ToastTone.INFO)
+            }
+        }
+    }
+
+    fun clearAbLoop() {
+        if (_abLoopState.value.mode != "off") {
+            _abLoopState.value = AbLoopUiState()
+        }
+    }
+
+    fun coalesceQueueByClockDomain() {
+        scope.launch {
+            invokeParsed(NativeCommands.PLAYBACK_COALESCE_CLOCK_DOMAIN) { elem ->
+                DapJson.asJsonObject(elem)
+            }.onSuccess { obj ->
+                val before = obj.optInt("beforeSwitches", 0)
+                val after = obj.optInt("afterSwitches", 0)
+                val win = _queueWindowState.value
+                loadQueueWindow(win.windowOffset, 64)
+                if (before == after && after == 0) {
+                    pushToast("当前队列已处于同钟域零切换状态", ToastTone.INFO)
+                } else {
+                    pushToast("已按晶振同钟域归并：时钟切换 $before -> $after 次", ToastTone.SUCCESS)
+                }
+            }.onFailure { err ->
+                pushToast(err.message ?: "同钟域队列归并失败", ToastTone.ERROR)
+            }
+        }
+    }
+
+    fun uploadLocalAlbumToPc(albumId: String, albumTitle: String = "") {
+        val cleanId = albumId.trim()
+        if (cleanId.isEmpty()) return
+        if (!_pcLibraryState.value.connected) {
+            pushToast("请先在「曲库 -> 电脑」配对连接电脑曲库", ToastTone.INFO)
+            setLibrarySubTab("pc")
+            return
+        }
+        scope.launch {
+            _pcLibraryState.update {
+                it.copy(
+                    uploadProgress = PcAlbumUploadProgress(
+                        albumId = cleanId,
+                        albumTitle = albumTitle,
+                        running = true,
+                    ),
+                )
+            }
+            invokeParsed(
+                NativeCommands.PC_HOME_UPLOAD_ALBUM,
+                JSONObject().put("albumId", cleanId),
+            ) { elem ->
+                DapJson.asJsonObject(elem)
+            }.onSuccess { obj ->
+                val uploaded = obj.optInt("uploadedFiles", 0)
+                val skipped = obj.optInt("skippedFiles", 0)
+                val cancelled = obj.optBoolean("cancelled", false)
+                val title = obj.optString("albumTitle", albumTitle).ifBlank { "本机专辑" }
+                val msg = when {
+                    cancelled -> "已取消归档回传「$title」"
+                    uploaded == 0 && skipped > 0 -> "「$title」电脑端已完整收录（跳过 $skipped 个同名文件）"
+                    else -> "「$title」已回传 $uploaded 个文件至电脑（跳过 $skipped 个）"
+                }
+                pushToast(msg, if (cancelled) ToastTone.INFO else ToastTone.SUCCESS)
+            }.onFailure { err ->
+                _pcLibraryState.update { st ->
+                    st.copy(uploadProgress = st.uploadProgress?.copy(running = false))
+                }
+                pushToast(err.message ?: "无线归档回传至电脑失败", ToastTone.ERROR)
+            }
+        }
+    }
+
+    fun cancelPcAlbumUpload() {
+        scope.launch {
+            invokeCommand(NativeCommands.PC_HOME_CANCEL_UPLOAD)
+        }
+    }
+
     fun exportAlbumDrReportTxt(folderPath: String, albumId: String, reportText: String) {
         if (reportText.isBlank()) return
         scope.launch {
@@ -8934,6 +9183,10 @@ class AppViewModel(
         }
 
         if (nextTrack != null && nextTrack.id != prevTrackId) {
+            if (_abLoopState.value.mode != "off") {
+                _abLoopState.value = AbLoopUiState()
+            }
+            refreshCurrentTrackBookmarks(nextTrack.id)
             // Preserve cold-boot restored session position OR A/B comparator switch position!
             val targetPos = if (prevTrackId == null || parsedPosSecs > 0.0) parsedPosSecs else 0.0
             playbackPositionSecs.doubleValue = targetPos

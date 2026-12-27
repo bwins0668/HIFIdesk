@@ -1030,4 +1030,89 @@ class V7RegressionTest {
         assertEquals(-1.0f, negPhase, 0.002f)
         assertEquals(0.0f, zeroCrest, 0.02f)
     }
+
+    @Test
+    fun v13_booklet_files_alias_edition_diff_bookmarks_clock_coalesce_and_pc_upload_contracts() {
+        // 1. Desktop :28930 GET /api/booklet using `"files"` + `"toolHint"` + `/api/lyrics` using `"timeMs"`
+        val desktopBooklet = DapJson.parsePcRemoteBookletManifest(
+            JSONObject(
+                """
+                {
+                    "ok": true,
+                    "albumId": "pc-alb-13",
+                    "files": [
+                        { "index": 0, "fileName": "DesktopScan.pdf", "kind": "pdf", "mimeType": "application/pdf", "sizeBytes": 4096 }
+                    ],
+                    "ripLogs": [
+                        { "fileName": "Rip.log", "toolHint": "XLD 2025", "content": "All tracks accurately ripped" }
+                    ]
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertEquals(1, desktopBooklet.booklets.size)
+        assertEquals("DesktopScan.pdf", desktopBooklet.booklets[0].fileName)
+        assertEquals("XLD 2025", desktopBooklet.ripLogs[0].ripper)
+
+        val desktopLyrics = DapJson.parsePcRemoteLyrics(
+            JSONObject(
+                """
+                {
+                    "trackId": "pc-t-13",
+                    "hasLyrics": true,
+                    "syncedLyrics": [
+                        { "timeMs": 15250, "text": "Line from timeMs" }
+                    ]
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertEquals(1, desktopLyrics.syncedLyrics.size)
+        assertEquals(15.25, desktopLyrics.syncedLyrics[0].timeSecs, 0.001)
+
+        // 2. Edition Diff report parsing (fake zero-padded 24-bit + 48-bin coaxial overlay + clipping)
+        val ed = DapJson.parseEditionDiffReport(
+            JSONObject(
+                """
+                {
+                    "sharedMaxFreqHz": 48000,
+                    "alignedBinsA": [-20.0, -30.0, -120.0],
+                    "alignedBinsB": [-18.0, -25.0, -55.0],
+                    "drDelta": 5,
+                    "rmsDeltaDb": -3.2,
+                    "clipDelta": -142,
+                    "summaryVerdict": "版本 A 动态范围更高",
+                    "slotA": { "label": "首版 CD", "containerBitDepth": 16, "effectiveBitDepth": 16, "isZeroPaddedFakeBitDepth": false, "drValue": 14, "clippedSamples": 0 },
+                    "slotB": { "label": "重制版", "containerBitDepth": 24, "effectiveBitDepth": 16, "isZeroPaddedFakeBitDepth": true, "drValue": 9, "clippedSamples": 142 }
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertEquals(48000, ed.sharedMaxFreqHz)
+        assertEquals(3, ed.alignedBinsA.size)
+        assertFalse(ed.slotA.isZeroPaddedFakeBitDepth)
+        assertTrue(ed.slotB.isZeroPaddedFakeBitDepth)
+        assertEquals(142L, ed.slotB.clippedSamples)
+        assertEquals(5, ed.drDelta)
+
+        // 3. TrackBookmark + QueueWindowState clock switch count + PcAlbumUploadProgress
+        val bm = DapJson.parseTrackBookmark(
+            JSONObject("""{"id":"bm-1","trackId":"trk-1","positionSecs":84.35,"label":"华彩段","createdAt":100,"updatedAt":100}"""),
+        )
+        assertEquals(84.35, bm.positionSecs, 0.001)
+        assertEquals("华彩段", bm.label)
+
+        val qWin = DapJson.parseQueueWindowState(
+            JSONObject("""{"total":12,"windowOffset":0,"items":[],"upcomingClockSwitches":6,"upcomingDomainSwitches":3}"""),
+        )
+        assertEquals(6, qWin.upcomingClockSwitches)
+        assertEquals(3, qWin.upcomingDomainSwitches)
+
+        val up = DapJson.parsePcAlbumUploadProgress(
+            JSONObject("""{"albumId":"alb-1","albumTitle":"Kind of Blue","currentFile":"01.flac","uploadedFiles":2,"totalFiles":5,"skippedFiles":1,"uploadedBytes":1048576,"totalBytes":5242880,"running":true,"cancelled":false}"""),
+        )
+        assertTrue(up.running)
+        assertEquals(2, up.uploadedFiles)
+        assertEquals(1, up.skippedFiles)
+    }
 }

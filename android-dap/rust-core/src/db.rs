@@ -159,6 +159,7 @@ pub struct JournalMergeOps {
     pub album_play_stats: Vec<AlbumPlayStat>,
     pub lyric_offsets: Vec<(String, i64, i64)>,
     pub album_official_drs: Vec<(String, u8)>,
+    pub track_bookmarks: Vec<(String, f64, String, i64, i64)>,
 }
 
 /// Optional Schema v3 metadata sidecar for album upserts without requiring `models.rs` changes.
@@ -1489,6 +1490,24 @@ impl Database {
                 "#,
             )?;
             conn.pragma_update(None, "user_version", 8)?;
+        }
+
+        if user_ver < 9 {
+            conn.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS track_bookmarks (
+                    id TEXT PRIMARY KEY,
+                    track_id TEXT NOT NULL,
+                    position_secs REAL NOT NULL,
+                    label TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_track_bookmarks_track_pos
+                    ON track_bookmarks(track_id, position_secs ASC);
+                "#,
+            )?;
+            conn.pragma_update(None, "user_version", 9)?;
         }
 
         Ok(())
@@ -6388,6 +6407,46 @@ impl Database {
             merged_album_drs += changed;
         }
 
+        let mut merged_bookmarks = 0usize;
+        for (track_id, pos_secs, label, created_at, updated_at) in &ops.track_bookmarks {
+            if track_id.trim().is_empty() || !pos_secs.is_finite() || *pos_secs < 0.0 {
+                continue;
+            }
+            let existing: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT id, updated_at FROM track_bookmarks
+                     WHERE track_id = ?1 AND ABS(position_secs - ?2) < 0.05
+                     LIMIT 1",
+                    params![track_id, *pos_secs],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let eff_created = if *created_at > 0 { *created_at } else { now };
+            let eff_updated = if *updated_at > 0 { *updated_at } else { eff_created };
+            if let Some((eid, prev_upd)) = existing {
+                if eff_updated > prev_upd && !label.trim().is_empty() {
+                    let changed = tx
+                        .execute(
+                            "UPDATE track_bookmarks SET label = ?2, updated_at = ?3 WHERE id = ?1",
+                            params![eid, label.trim(), eff_updated],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    merged_bookmarks += changed;
+                }
+            } else {
+                let new_id = uuid::Uuid::new_v4().to_string();
+                let changed = tx
+                    .execute(
+                        "INSERT INTO track_bookmarks (id, track_id, position_secs, label, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![new_id, track_id, *pos_secs, label.trim(), eff_created, eff_updated],
+                    )
+                    .map_err(|e| e.to_string())?;
+                merged_bookmarks += changed;
+            }
+        }
+
         tx.commit().map_err(|e| e.to_string())?;
         Ok(crate::ecosystem::journal_sync::JournalMergeSummary {
             merged_favorites: merged_fav_tracks + merged_fav_albums,
@@ -6399,8 +6458,149 @@ impl Database {
             merged_album_stats,
             merged_lyric_offsets,
             merged_album_drs,
+            merged_bookmarks,
             unmatched_count: 0,
         })
+    }
+
+    /// List all millisecond anchor bookmarks for a track ordered by `position_secs ASC`.
+    pub fn list_track_bookmarks(&self, track_id: &str) -> Result<Vec<crate::models::TrackBookmark>, String> {
+        let tid = track_id.trim();
+        if tid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, track_id, position_secs, label, created_at, updated_at
+                 FROM track_bookmarks
+                 WHERE track_id = ?1
+                 ORDER BY position_secs ASC, created_at ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![tid], |r| {
+                Ok(crate::models::TrackBookmark {
+                    id: r.get(0)?,
+                    track_id: r.get(1)?,
+                    position_secs: r.get(2)?,
+                    label: r.get(3)?,
+                    created_at: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// List every persisted track bookmark across the entire library (for cross-platform journal export).
+    pub fn list_all_track_bookmarks(&self) -> Result<Vec<crate::models::TrackBookmark>, String> {
+        let conn = self.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, track_id, position_secs, label, created_at, updated_at
+                 FROM track_bookmarks
+                 ORDER BY track_id ASC, position_secs ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(crate::models::TrackBookmark {
+                    id: r.get(0)?,
+                    track_id: r.get(1)?,
+                    position_secs: r.get(2)?,
+                    label: r.get(3)?,
+                    created_at: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// Insert or update (within 50ms proximity) a millisecond anchor bookmark on a track.
+    pub fn upsert_track_bookmark(
+        &self,
+        track_id: &str,
+        position_secs: f64,
+        label: &str,
+    ) -> Result<crate::models::TrackBookmark, String> {
+        let tid = track_id.trim();
+        if tid.is_empty() {
+            return Err("缺少 trackId".to_string());
+        }
+        let clamped_pos = if position_secs.is_finite() && position_secs >= 0.0 {
+            (position_secs * 1000.0).round() / 1000.0
+        } else {
+            0.0
+        };
+        let clean_label: String = label.trim().chars().take(48).collect();
+        let now = Utc::now().timestamp();
+        let conn = self.lock().map_err(|e| e.to_string())?;
+
+        let existing: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT id, created_at FROM track_bookmarks
+                 WHERE track_id = ?1 AND ABS(position_secs - ?2) < 0.05
+                 LIMIT 1",
+                params![tid, clamped_pos],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        if let Some((eid, created_at)) = existing {
+            conn.execute(
+                "UPDATE track_bookmarks SET position_secs = ?2, label = ?3, updated_at = ?4 WHERE id = ?1",
+                params![eid, clamped_pos, clean_label, now],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(crate::models::TrackBookmark {
+                id: eid,
+                track_id: tid.to_string(),
+                position_secs: clamped_pos,
+                label: clean_label,
+                created_at,
+                updated_at: now,
+            })
+        } else {
+            let new_id = uuid::Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT INTO track_bookmarks (id, track_id, position_secs, label, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![new_id, tid, clamped_pos, clean_label, now, now],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(crate::models::TrackBookmark {
+                id: new_id,
+                track_id: tid.to_string(),
+                position_secs: clamped_pos,
+                label: clean_label,
+                created_at: now,
+                updated_at: now,
+            })
+        }
+    }
+
+    /// Delete a persisted track bookmark by `id`.
+    pub fn delete_track_bookmark(&self, bookmark_id: &str) -> Result<bool, String> {
+        let id = bookmark_id.trim();
+        if id.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.lock().map_err(|e| e.to_string())?;
+        let changed = conn
+            .execute("DELETE FROM track_bookmarks WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(changed > 0)
     }
 
     /// Persist measured or synced official DR value (`1..=30`) on a local album.
@@ -9875,9 +10075,9 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 8);
+        assert_eq!(ver, 9);
 
-        // Insert a raw row with blank `res_tier` AFTER user_version == 8 and re-open:
+        // Insert a raw row with blank `res_tier` AFTER user_version == 9 and re-open:
         // the cold-start gate MUST skip `backfill_v3_sort_and_spec_columns`.
         db.lock()
             .unwrap()

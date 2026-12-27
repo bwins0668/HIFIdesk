@@ -121,6 +121,22 @@ pub struct JournalLyricOffsetEntry {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalTrackBookmarkEntry {
+    pub track: JournalTrackRef,
+    #[serde(default)]
+    pub position_secs: f64,
+    #[serde(default, alias = "position_ms", skip_serializing_if = "Option::is_none")]
+    pub position_ms: Option<u64>,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
 /// Zero-secret cross-platform listening journal snapshot exchanged over `POST /api/journal/sync`
 /// or saved offline as `.hiressnap.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -146,6 +162,8 @@ pub struct ListeningJournalBundle {
     pub lyric_offsets: Vec<JournalLyricOffsetEntry>,
     #[serde(default)]
     pub album_drs: Vec<JournalAlbumRef>,
+    #[serde(default, alias = "bookmarks")]
+    pub track_bookmarks: Vec<JournalTrackBookmarkEntry>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -161,6 +179,8 @@ pub struct JournalMergeSummary {
     pub merged_lyric_offsets: usize,
     #[serde(default)]
     pub merged_album_drs: usize,
+    #[serde(default)]
+    pub merged_bookmarks: usize,
     pub unmatched_count: usize,
 }
 
@@ -379,6 +399,29 @@ pub fn export_listening_journal(
         })
         .collect();
 
+    let track_bookmarks: Vec<JournalTrackBookmarkEntry> = db
+        .list_all_track_bookmarks()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|bm| {
+            let tr = track_by_id
+                .get(&bm.track_id)
+                .or_else(|| track_by_key_lower.get(&bm.track_id.to_ascii_lowercase()))?;
+            let alb_t = album_by_id
+                .get(&tr.album_id)
+                .map(|a| a.title.as_str())
+                .unwrap_or("");
+            Some(JournalTrackBookmarkEntry {
+                track: track_to_ref(tr, alb_t),
+                position_secs: bm.position_secs,
+                position_ms: Some((bm.position_secs * 1000.0).round().max(0.0) as u64),
+                label: bm.label,
+                created_at: bm.created_at,
+                updated_at: bm.updated_at,
+            })
+        })
+        .collect();
+
     Ok(ListeningJournalBundle {
         format_version: JOURNAL_FORMAT_VERSION,
         exported_at: Utc::now().timestamp(),
@@ -391,6 +434,7 @@ pub fn export_listening_journal(
         album_play_stats,
         lyric_offsets,
         album_drs,
+        track_bookmarks,
     })
 }
 
@@ -650,6 +694,31 @@ pub fn merge_listening_journal(
         }
     }
 
+    let mut bookmarks_to_merge: Vec<(String, f64, String, i64, i64)> = Vec::new();
+    for entry in &incoming.track_bookmarks {
+        let pos_secs = if entry.position_secs.is_finite() && entry.position_secs > 0.0 {
+            entry.position_secs
+        } else if let Some(ms) = entry.position_ms {
+            (ms as f64) / 1000.0
+        } else {
+            entry.position_secs.max(0.0)
+        };
+        if !pos_secs.is_finite() || pos_secs < 0.0 {
+            continue;
+        }
+        if let Some(tr) = matcher.resolve_track(&entry.track) {
+            bookmarks_to_merge.push((
+                tr.id.clone(),
+                pos_secs,
+                entry.label.trim().to_string(),
+                entry.created_at,
+                entry.updated_at,
+            ));
+        } else {
+            unmatched_count += 1;
+        }
+    }
+
     let ops = JournalMergeOps {
         favorite_track_ids: fav_track_ids,
         favorite_album_ids: fav_album_ids,
@@ -658,6 +727,7 @@ pub fn merge_listening_journal(
         album_play_stats: album_stats_to_merge,
         lyric_offsets: lyric_offsets_to_merge,
         album_official_drs: album_dr_map.into_iter().collect(),
+        track_bookmarks: bookmarks_to_merge,
     };
 
     let mut summary = db

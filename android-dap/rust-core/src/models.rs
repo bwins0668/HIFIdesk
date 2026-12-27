@@ -1292,6 +1292,58 @@ pub struct MasterPurityReport {
     pub ultrasonic_spectrum: Option<UltrasonicSpectrumReport>,
 }
 
+/// Single mastering edition acoustic profile inside [`EditionDiffReport`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditionDiffSlotReport {
+    pub label: String,
+    pub title: String,
+    pub file_path: String,
+    pub format: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub container_bit_depth: u16,
+    pub effective_bit_depth: u16,
+    pub is_zero_padded_fake_bit_depth: bool,
+    pub purity_verdict: String,
+    pub purity_label: String,
+    pub dr_value: Option<u8>,
+    pub peak_dbfs: Option<f64>,
+    pub rms_dbfs: Option<f64>,
+    pub crest_db: Option<f64>,
+    pub clipped_samples: u64,
+    pub cutoff_freq_hz: Option<u32>,
+    pub max_freq_hz: u32,
+    pub bins_dbfs: Vec<f64>,
+}
+
+/// Side-by-side Mastering Edition Diff report with coaxial 48-bin spectrum overlay.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditionDiffReport {
+    pub slot_a: EditionDiffSlotReport,
+    pub slot_b: EditionDiffSlotReport,
+    pub shared_max_freq_hz: u32,
+    pub aligned_bins_a: Vec<f64>,
+    pub aligned_bins_b: Vec<f64>,
+    pub dr_delta: i32,
+    pub rms_delta_db: Option<f64>,
+    pub clip_delta: i64,
+    pub summary_verdict: String,
+}
+
+/// Millisecond-precision audiophile bookmark anchor persisted in SQLite `track_bookmarks`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackBookmark {
+    pub id: String,
+    pub track_id: String,
+    pub position_secs: f64,
+    pub label: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 /// Per-track acoustic dynamic range row inside [`AlbumDrReport`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

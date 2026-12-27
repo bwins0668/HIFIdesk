@@ -47,9 +47,10 @@ pub const DISCOVER_PROBE_MAGIC: &str = "HIRESDESK_DISCOVER_V1";
 /// Unauthenticated UDP discovery reply magic returned by Android DAP (NEVER contains `pairingPin`).
 pub const DISCOVER_REPLY_MAGIC: &str = "HIRESDESK_DAP_V1";
 
-/// Wireless Direct protocol version (`v7` adds `/api/lyrics`, `/api/booklet`, and
-/// `/api/booklet/file` HTTP 200/206 Range streaming for `HiRes Remote` v2 couch companion).
-pub const LAN_PROTOCOL_VERSION: u32 = 7;
+/// Wireless Direct protocol version (`v8` ensures bidirectional desktop/DAP parity on
+/// `/api/booklet` (`booklets` + `files`, `ripper` + `toolHint`), `/api/lyrics` (`timeSecs` + `timeMs`),
+/// and `DAP -> PC` reverse lossless archival over `POST /api/diff` + `PUT /api/upload`).
+pub const LAN_PROTOCOL_VERSION: u32 = 8;
 
 /// Event topic emitted whenever a remote peer hands off playback (`POST /api/handoff`).
 pub const PLAYBACK_HANDOFF_RECEIVED_EVENT: &str = "playback:handoff-received";
@@ -3831,13 +3832,24 @@ async fn handle_http_connection(
                     .get_track_lyric_offset_ms(&track.id)
                     .unwrap_or(0);
                 let has_lyrics = !assets.synced_lyrics.is_empty() || assets.plain_lyrics.is_some();
+                let synced_wire: Vec<serde_json::Value> = assets
+                    .synced_lyrics
+                    .iter()
+                    .map(|l| {
+                        serde_json::json!({
+                            "timeSecs": l.time_secs,
+                            "timeMs": (l.time_secs * 1000.0).round() as i64,
+                            "text": l.text,
+                        })
+                    })
+                    .collect();
                 Ok(Some(serde_json::json!({
                     "ok": true,
                     "trackId": track.id,
                     "hasLyrics": has_lyrics,
                     "lyricSource": assets.lyric_source,
                     "lyricOffsetMs": offset_ms,
-                    "syncedLyrics": assets.synced_lyrics,
+                    "syncedLyrics": synced_wire,
                     "plainLyrics": assets.plain_lyrics,
                 })))
             })
@@ -3890,6 +3902,7 @@ async fn handle_http_connection(
                 };
                 let folder = Path::new(&album.folder_path);
                 let items = enumerate_album_booklet_files(folder);
+                let encoded_aid = urlencoding::encode(&album.id);
                 let booklets: Vec<serde_json::Value> = items
                     .iter()
                     .enumerate()
@@ -3900,14 +3913,31 @@ async fn handle_http_connection(
                             "kind": kind,
                             "mimeType": mime,
                             "sizeBytes": size_bytes,
+                            "url": format!("/api/booklet/file?albumId={encoded_aid}&index={idx}"),
                         })
                     })
                     .collect();
-                let rip_logs = crate::forensic::media_assets::scan_album_rip_logs(folder);
+                let rip_logs_raw = crate::forensic::media_assets::scan_album_rip_logs(folder);
+                let rip_logs: Vec<serde_json::Value> = rip_logs_raw
+                    .into_iter()
+                    .map(|l| {
+                        serde_json::json!({
+                            "fileName": l.file_name,
+                            "path": l.file_name,
+                            "sizeBytes": l.size_bytes,
+                            "ripper": l.ripper,
+                            "toolHint": l.ripper,
+                            "encoding": l.encoding,
+                            "content": l.content,
+                        })
+                    })
+                    .collect();
                 Ok(Some(serde_json::json!({
                     "ok": true,
                     "albumId": album.id,
+                    "albumTitle": album.title,
                     "booklets": booklets,
+                    "files": booklets,
                     "ripLogs": rip_logs,
                 })))
             })

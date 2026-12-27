@@ -9,6 +9,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroidSize
@@ -29,6 +31,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -87,6 +90,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -133,6 +138,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -142,6 +149,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import net.cnhifi.hiresdap.state.AbCompareSlot
 import net.cnhifi.hiresdap.state.AbCompareState
+import net.cnhifi.hiresdap.state.AbLoopUiState
 import net.cnhifi.hiresdap.state.AppViewModel
 import net.cnhifi.hiresdap.state.BookletImageItem
 import net.cnhifi.hiresdap.state.BookletPdfItem
@@ -149,6 +157,7 @@ import net.cnhifi.hiresdap.state.LocalTrack
 import net.cnhifi.hiresdap.state.LyricLine
 import net.cnhifi.hiresdap.state.MediaAssetsUiState
 import net.cnhifi.hiresdap.state.PlaybackMeta
+import net.cnhifi.hiresdap.state.TrackBookmark
 import net.cnhifi.hiresdap.state.UsbHardwareVolumeState
 import net.cnhifi.hiresdap.ui.components.AlbumThumbImage
 import net.cnhifi.hiresdap.ui.components.formatAudioSpecShort
@@ -220,6 +229,8 @@ fun NowPlayingStage(
     val nowPlayingDeleting by viewModel.nowPlayingDeleting.collectAsStateWithLifecycle()
     val usbHwVol by viewModel.usbHwVolumeState.collectAsStateWithLifecycle()
     val onlineLyricsSearching by viewModel.onlineLyricsSearching.collectAsStateWithLifecycle()
+    val trackBookmarks by viewModel.currentTrackBookmarks.collectAsStateWithLifecycle()
+    val abLoop by viewModel.abLoopState.collectAsStateWithLifecycle()
     val pcConnected by remember(viewModel) {
         viewModel.pcLibraryState.map { it.connected }.distinctUntilChanged()
     }.collectAsStateWithLifecycle(initialValue = false)
@@ -235,6 +246,8 @@ fun NowPlayingStage(
     var showSleepTimerSheet by remember { mutableStateOf(false) }
     var showUsbVolumeSheet by remember { mutableStateOf(false) }
     var showHandoffSheet by remember { mutableStateOf(false) }
+    var showAddBookmarkDialog by remember { mutableStateOf(false) }
+    var capturedBookmarkSecs by remember { mutableStateOf(0.0) }
     var deleteConfirmMode by remember { mutableStateOf(DeleteConfirmMode.IDLE) }
     var quickDeleteCountdownSecs by remember { mutableIntStateOf(3) }
     var deleteTargetMeta by remember { mutableStateOf(DeleteTargetFileMeta()) }
@@ -425,6 +438,7 @@ fun NowPlayingStage(
                     deleteConfirmMode = DeleteConfirmMode.IDLE
                 }
             }
+            showAddBookmarkDialog -> showAddBookmarkDialog = false
             showSleepTimerSheet -> showSleepTimerSheet = false
             showUsbVolumeSheet -> showUsbVolumeSheet = false
             showAbCompareSheet -> showAbCompareSheet = false
@@ -447,6 +461,31 @@ fun NowPlayingStage(
     val effectiveDuration = meta.durationSecs.takeIf { it > 0.0 }
         ?: currentTrack?.durationSecs?.takeIf { it > 0.0 }
         ?: 0.0
+    val bookmarkFractions = remember(trackBookmarks, effectiveDuration) {
+        if (trackBookmarks.isEmpty() || effectiveDuration <= 0.0) {
+            FloatArray(0)
+        } else {
+            FloatArray(trackBookmarks.size) { i ->
+                (trackBookmarks[i].positionSecs / effectiveDuration).toFloat().coerceIn(0f, 1f)
+            }
+        }
+    }
+    val abStartFraction = remember(abLoop, effectiveDuration) {
+        val a = abLoop.pointASecs
+        if (a != null && effectiveDuration > 0.0 && abLoop.mode != "off") {
+            (a / effectiveDuration).toFloat().coerceIn(0f, 1f)
+        } else {
+            Float.NaN
+        }
+    }
+    val abEndFraction = remember(abLoop, effectiveDuration) {
+        val b = abLoop.pointBSecs
+        if (b != null && effectiveDuration > 0.0 && abLoop.mode == "looping") {
+            (b / effectiveDuration).toFloat().coerceIn(0f, 1f)
+        } else {
+            Float.NaN
+        }
+    }
     val showAbStrip = abState.active || abState.slotA != null || abState.slotB != null
     val hasLocalTrack = currentTrack != null && !isCloudOrAudition
 
@@ -519,6 +558,9 @@ fun NowPlayingStage(
                         null
                     },
                     peakMeterEnabled = uiPrefs.peakMeterEnabled,
+                    bookmarkFractions = bookmarkFractions,
+                    abStartFraction = abStartFraction,
+                    abEndFraction = abEndFraction,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
@@ -692,6 +734,9 @@ fun NowPlayingStage(
                         isLoading = waveformLoading,
                         scrubFractionState = scrubFractionState,
                         height = 44.dp,
+                        bookmarkFractions = bookmarkFractions,
+                        abStartFraction = abStartFraction,
+                        abEndFraction = abEndFraction,
                     )
 
                     PlaybackClockRow(
@@ -705,6 +750,22 @@ fun NowPlayingStage(
                         ramPreloadActive = meta.ramPreloadActive,
                         hasActiveTrack = meta.hasActiveTrack,
                     )
+
+                    if (meta.hasActiveTrack) {
+                        BookmarkAndAbLoopBar(
+                            abLoop = abLoop,
+                            bookmarks = trackBookmarks,
+                            canAddBookmark = hasLocalTrack,
+                            onCycleAbLoop = { viewModel.cycleAbLoop() },
+                            onClearAbLoop = { viewModel.clearAbLoop() },
+                            onRequestAddBookmark = {
+                                capturedBookmarkSecs = viewModel.playbackPositionSecs.doubleValue.coerceAtLeast(0.0)
+                                showAddBookmarkDialog = true
+                            },
+                            onSeekBookmark = { secs -> viewModel.seekTo(secs) },
+                            onDeleteBookmark = { id -> viewModel.deleteTrackBookmark(id) },
+                        )
+                    }
                 }
 
                 // Docked V07 Pressing A/B Blind Comparator Strip (only when A/B is active)
@@ -859,6 +920,20 @@ fun NowPlayingStage(
                 viewModel.handoffPlaybackFromPc()
             },
             onDismiss = { showHandoffSheet = false },
+        )
+    }
+
+    if (showAddBookmarkDialog) {
+        AddTrackBookmarkDialog(
+            positionSecs = capturedBookmarkSecs,
+            onDismiss = { showAddBookmarkDialog = false },
+            onConfirm = { label ->
+                viewModel.addCurrentTrackBookmark(
+                    label = label,
+                    positionSecs = capturedBookmarkSecs,
+                )
+                showAddBookmarkDialog = false
+            },
         )
     }
 }
@@ -3404,6 +3479,9 @@ private fun PureBlackBlindCenterStage(
     scrubFractionState: MutableFloatState,
     onJumpAlbum: (() -> Unit)?,
     peakMeterEnabled: Boolean = false,
+    bookmarkFractions: FloatArray = FloatArray(0),
+    abStartFraction: Float = Float.NaN,
+    abEndFraction: Float = Float.NaN,
     modifier: Modifier = Modifier,
 ) {
     val colors = DapColors.current
@@ -3538,6 +3616,9 @@ private fun PureBlackBlindCenterStage(
             isLoading = waveformLoading,
             scrubFractionState = scrubFractionState,
             height = 44.dp,
+            bookmarkFractions = bookmarkFractions,
+            abStartFraction = abStartFraction,
+            abEndFraction = abEndFraction,
         )
     }
 }
@@ -5342,6 +5423,7 @@ private fun AlternateMasteringsSheetContent(
 ) {
     val colors = DapColors.current
     val altState by viewModel.alternateMasteringsState.collectAsStateWithLifecycle()
+    val abState by viewModel.abCompareState.collectAsStateWithLifecycle()
 
     LaunchedEffect(currentTrack.id) {
         viewModel.findAlternateMasterings(currentTrack)
@@ -5476,6 +5558,100 @@ private fun AlternateMasteringsSheetContent(
         }
 
         HorizontalDivider(thickness = 0.5.dp, color = colors.border)
+
+        val slotA = abState.slotA
+        val slotB = abState.slotB
+        if (slotA != null && slotB != null) {
+            val blindLocked = (abState.blindMode || abState.abxMode) && !abState.blindRevealed
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = colors.elevated,
+                border = BorderStroke(
+                    0.75.dp,
+                    if (blindLocked) colors.border else colors.gold.copy(alpha = 0.5f),
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 9.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = if (blindLocked) {
+                                "版本 X vs 版本 Y"
+                            } else {
+                                "A ${slotA.specBadge.ifBlank { formatAudioSpecShort(slotA.track.sampleRate, slotA.track.bitDepth, slotA.track.format) }} vs B ${slotB.specBadge.ifBlank { formatAudioSpecShort(slotB.track.sampleRate, slotB.track.bitDepth, slotB.track.format) }}"
+                            },
+                            color = if (blindLocked) colors.textSecondary else colors.gold,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = TextStyle(fontFeatureSettings = TABULAR_NUMS_FEATURE),
+                        )
+                    }
+
+                    Surface(
+                        onClick = {
+                            if (!blindLocked) {
+                                viewModel.compareTrackEditions(
+                                    trackA = slotA.track,
+                                    labelA = slotA.editionLabel.ifBlank { "槽 A · ${slotA.specBadge}" },
+                                    trackB = slotB.track,
+                                    labelB = slotB.editionLabel.ifBlank { "槽 B · ${slotB.specBadge}" },
+                                )
+                                onDismiss()
+                            }
+                        },
+                        enabled = !blindLocked,
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (blindLocked) colors.surface else colors.goldMuted,
+                        border = BorderStroke(
+                            0.75.dp,
+                            if (blindLocked) colors.border else colors.gold.copy(alpha = 0.6f),
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.GraphicEq,
+                                contentDescription = null,
+                                tint = if (blindLocked) colors.textMuted else colors.gold,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = if (blindLocked) {
+                                    "揭晓盲听后可查看客观母带对比"
+                                } else {
+                                    "母带声学对比报告 (A vs B)"
+                                },
+                                color = if (blindLocked) colors.textMuted else colors.gold,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
 
         val candidates = altState.items.filterNot { it.id == currentTrack.id }
         when {
@@ -5649,6 +5825,34 @@ private fun AlternateMasteringsSheetContent(
                             ) {
                                 Surface(
                                     onClick = {
+                                        viewModel.compareTrackEditions(
+                                            trackA = currentTrack,
+                                            labelA = "当前 · $currentSpec",
+                                            trackB = candidate,
+                                            labelB = "候选 · $spec",
+                                        )
+                                        onDismiss()
+                                    },
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = colors.elevated,
+                                    border = BorderStroke(0.75.dp, colors.cyan.copy(alpha = 0.45f)),
+                                    modifier = Modifier
+                                        .weight(0.32f)
+                                        .height(44.dp),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = "对比频谱",
+                                            color = colors.cyan,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+
+                                Surface(
+                                    onClick = {
                                         viewModel.setAbTrackA(currentTrack)
                                         viewModel.setAbTrackB(candidate)
                                         onDismiss()
@@ -5657,7 +5861,7 @@ private fun AlternateMasteringsSheetContent(
                                     color = colors.elevated,
                                     border = BorderStroke(0.75.dp, colors.border),
                                     modifier = Modifier
-                                        .weight(0.46f)
+                                        .weight(0.30f)
                                         .height(44.dp),
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
@@ -5666,6 +5870,7 @@ private fun AlternateMasteringsSheetContent(
                                             color = colors.textPrimary,
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
                                         )
                                     }
                                 }
@@ -5679,12 +5884,12 @@ private fun AlternateMasteringsSheetContent(
                                     shape = RoundedCornerShape(8.dp),
                                     color = colors.gold,
                                     modifier = Modifier
-                                        .weight(0.54f)
+                                        .weight(0.38f)
                                         .height(44.dp),
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
                                         Text(
-                                            text = "同秒切源播放",
+                                            text = "同秒切源",
                                             color = colors.onGold,
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.SemiBold,
@@ -6075,6 +6280,351 @@ private fun UsbHardwareVolumeSheet(
                 fontSize = 11.sp,
                 lineHeight = 15.sp,
             )
+        }
+    }
+}
+
+// ============================================================================
+// v13.0 Track Anchor Bookmarks & Transport-Only Passage A-B Loop Bar
+// ============================================================================
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun BookmarkAndAbLoopBar(
+    abLoop: AbLoopUiState,
+    bookmarks: List<TrackBookmark>,
+    canAddBookmark: Boolean,
+    onCycleAbLoop: () -> Unit,
+    onClearAbLoop: () -> Unit,
+    onRequestAddBookmark: () -> Unit,
+    onSeekBookmark: (Double) -> Unit,
+    onDeleteBookmark: (String) -> Unit,
+) {
+    val colors = DapColors.current
+    val scrollState = rememberScrollState()
+    val abLabel = when (abLoop.mode) {
+        "armedA" -> "A ${formatDurationClock(abLoop.pointASecs ?: 0.0)} · 定B"
+        "looping" -> "A-B ${formatDurationClock(abLoop.pointASecs ?: 0.0)}-${formatDurationClock(abLoop.pointBSecs ?: 0.0)}"
+        else -> "A-B 复读"
+    }
+    val abActive = abLoop.mode != "off"
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp)
+            .horizontalScroll(scrollState),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        // Transport-only A-B passage loop pill (tap cycles off -> A -> A-B -> off, long-press clears)
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = when (abLoop.mode) {
+                "looping" -> colors.goldMuted
+                "armedA" -> colors.amberMuted
+                else -> colors.elevated
+            },
+            border = BorderStroke(
+                0.75.dp,
+                when (abLoop.mode) {
+                    "looping" -> colors.gold.copy(alpha = 0.65f)
+                    "armedA" -> colors.amber.copy(alpha = 0.6f)
+                    else -> colors.border
+                },
+            ),
+            modifier = Modifier
+                .heightIn(min = 28.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .combinedClickable(
+                    onClick = onCycleAbLoop,
+                    onLongClick = { if (abActive) onClearAbLoop() },
+                ),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Repeat,
+                    contentDescription = "A-B 片段复读",
+                    tint = when (abLoop.mode) {
+                        "looping" -> colors.gold
+                        "armedA" -> colors.amber
+                        else -> colors.textSecondary
+                    },
+                    modifier = Modifier.size(13.dp),
+                )
+                Text(
+                    text = abLabel,
+                    color = when (abLoop.mode) {
+                        "looping" -> colors.gold
+                        "armedA" -> colors.amber
+                        else -> colors.textSecondary
+                    },
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = if (abActive) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false,
+                    style = TextStyle(
+                        fontFeatureSettings = TABULAR_NUMS_FEATURE,
+                        platformStyle = PlatformTextStyle(includeFontPadding = false),
+                    ),
+                )
+            }
+        }
+
+        if (canAddBookmark) {
+            Surface(
+                onClick = onRequestAddBookmark,
+                shape = RoundedCornerShape(12.dp),
+                color = colors.elevated,
+                border = BorderStroke(0.75.dp, colors.border),
+                modifier = Modifier.heightIn(min = 28.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = "添加乐章锚点",
+                        tint = colors.amber,
+                        modifier = Modifier.size(13.dp),
+                    )
+                    Text(
+                        text = "锚点",
+                        color = colors.textPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false,
+                        style = TextStyle(
+                            platformStyle = PlatformTextStyle(includeFontPadding = false),
+                        ),
+                    )
+                }
+            }
+        }
+
+        bookmarks.forEach { bm ->
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = colors.amberMuted,
+                border = BorderStroke(0.75.dp, colors.amber.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .heightIn(min = 28.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .combinedClickable(
+                        onClick = { onSeekBookmark(bm.positionSecs) },
+                        onLongClick = { onDeleteBookmark(bm.id) },
+                    ),
+            ) {
+                Row(
+                    modifier = Modifier.padding(start = 8.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = formatDurationClock(bm.positionSecs),
+                        color = colors.amber,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
+                        style = TextStyle(
+                            fontFeatureSettings = TABULAR_NUMS_FEATURE,
+                            platformStyle = PlatformTextStyle(includeFontPadding = false),
+                        ),
+                    )
+                    if (bm.label.isNotBlank()) {
+                        Text(
+                            text = bm.label,
+                            color = colors.textPrimary,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 88.dp),
+                            style = TextStyle(
+                                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                            ),
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clip(CircleShape)
+                            .clickable { onDeleteBookmark(bm.id) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "删除锚点",
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(12.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AddTrackBookmarkDialog(
+    positionSecs: Double,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    val colors = DapColors.current
+    var label by remember { mutableStateOf("") }
+    val presets = remember { listOf("华彩段", "乐章起", "人声段", "声场对比") }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = colors.surface,
+            border = BorderStroke(1.dp, colors.border),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .imePadding(),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "添加乐章锚点",
+                        color = colors.textPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = formatDurationClock(positionSecs),
+                        color = colors.amber,
+                        fontSize = 13.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        style = TextStyle(fontFeatureSettings = TABULAR_NUMS_FEATURE),
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    presets.forEach { preset ->
+                        val selected = label == preset
+                        Surface(
+                            onClick = { label = preset },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) colors.amberMuted else colors.elevated,
+                            border = BorderStroke(
+                                0.75.dp,
+                                if (selected) colors.amber.copy(alpha = 0.6f) else colors.border,
+                            ),
+                            modifier = Modifier.heightIn(min = 32.dp),
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = preset,
+                                    color = if (selected) colors.amber else colors.textSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = label,
+                    onValueChange = { if (it.length <= 24) label = it },
+                    singleLine = true,
+                    placeholder = {
+                        Text(
+                            text = "输入段落备注（如：华彩段 / 第二乐章）",
+                            color = colors.textMuted,
+                            fontSize = 12.sp,
+                        )
+                    },
+                    textStyle = TextStyle(
+                        color = colors.textPrimary,
+                        fontSize = 13.sp,
+                    ),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = colors.gold,
+                        unfocusedBorderColor = colors.border,
+                        focusedContainerColor = colors.elevated,
+                        unfocusedContainerColor = colors.elevated,
+                        cursorColor = colors.gold,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Surface(
+                        onClick = onDismiss,
+                        shape = RoundedCornerShape(8.dp),
+                        color = colors.elevated,
+                        border = BorderStroke(0.75.dp, colors.border),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "取消",
+                                color = colors.textSecondary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+
+                    Surface(
+                        onClick = { onConfirm(label.trim().ifBlank { "乐章锚点" }) },
+                        shape = RoundedCornerShape(8.dp),
+                        color = colors.gold,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "保存锚点",
+                                color = colors.onGold,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

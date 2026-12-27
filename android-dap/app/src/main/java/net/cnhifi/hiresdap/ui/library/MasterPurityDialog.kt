@@ -72,6 +72,8 @@ import kotlinx.coroutines.flow.map
 import net.cnhifi.hiresdap.state.AlbumDrReport
 import net.cnhifi.hiresdap.state.AlbumIntegrityReport
 import net.cnhifi.hiresdap.state.AppViewModel
+import net.cnhifi.hiresdap.state.EditionDiffReport
+import net.cnhifi.hiresdap.state.EditionDiffSlotReport
 import net.cnhifi.hiresdap.state.MasterPurityReport
 import net.cnhifi.hiresdap.state.PurityUiState
 import net.cnhifi.hiresdap.state.RipLogEntry
@@ -163,6 +165,7 @@ fun MasterPurityDialogContent(
                 "riplog" -> "riplog"
                 "album_dr" -> "album_dr"
                 "integrity" -> "integrity"
+                "edition_diff" -> "edition_diff"
                 else -> "purity"
             },
         )
@@ -264,10 +267,40 @@ fun MasterPurityDialogContent(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     val puritySelected = activeTab == "purity"
+                    val editionDiffSelected = activeTab == "edition_diff"
                     val integritySelected = activeTab == "integrity"
                     val albumDrSelected = activeTab == "album_dr"
                     val ripLogSelected = activeTab == "riplog"
+                    val showEditionDiffTab = state.editionDiffLoading ||
+                        state.editionDiffReport != null ||
+                        !state.editionDiffError.isNullOrBlank() ||
+                        state.initialTab == "edition_diff"
                     val logCountSuffix = if (state.ripLogs.isNotEmpty()) " (${state.ripLogs.size})" else ""
+                    if (showEditionDiffTab) {
+                        Surface(
+                            onClick = { activeTab = "edition_diff" },
+                            modifier = Modifier.heightIn(min = 38.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (editionDiffSelected) DapColors.goldMuted else DapColors.surface,
+                            border = BorderStroke(
+                                0.75.dp,
+                                if (editionDiffSelected) DapColors.gold.copy(alpha = 0.55f) else DapColors.border,
+                            ),
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 10.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "版本对比",
+                                    color = if (editionDiffSelected) DapColors.gold else DapColors.textSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (editionDiffSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
                     Surface(
                         onClick = { activeTab = "purity" },
                         modifier = Modifier.heightIn(min = 38.dp),
@@ -379,7 +412,9 @@ fun MasterPurityDialogContent(
                         .padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    if (activeTab == "riplog") {
+                    if (activeTab == "edition_diff") {
+                        EditionDiffTabContent(state = state)
+                    } else if (activeTab == "riplog") {
                         RipLogViewerBody(
                             loading = state.ripLogsLoading,
                             logs = state.ripLogs,
@@ -468,6 +503,355 @@ fun MasterPurityDialogContent(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun EditionDiffTabContent(
+    state: PurityUiState,
+) {
+    val report: EditionDiffReport? = state.editionDiffReport
+    when {
+        state.editionDiffLoading -> {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                color = DapColors.bg,
+                border = BorderStroke(0.75.dp, DapColors.border),
+            ) {
+                Row(
+                    modifier = Modifier.padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        color = DapColors.gold,
+                        strokeWidth = 2.dp,
+                    )
+                    Text(
+                        text = "正在执行双版本母带真位深、削波与 48-Bin 同轴频谱对比...",
+                        color = DapColors.textSecondary,
+                        fontSize = 12.sp,
+                    )
+                }
+            }
+        }
+
+        !state.editionDiffError.isNullOrBlank() -> {
+            PurityErrorCard(error = state.editionDiffError)
+        }
+
+        report != null -> {
+            // 1. Objective Mastering Verdict Card
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                color = DapColors.bg,
+                border = BorderStroke(0.75.dp, DapColors.gold.copy(alpha = 0.45f)),
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "双版本母带声学对决结论",
+                        color = DapColors.gold,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = report.summaryVerdict.ifBlank { "双版本频谱与动态指标已对齐" },
+                        color = DapColors.textPrimary,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp,
+                    )
+                }
+            }
+
+            // 2. Coaxial 48-Bin Dual-Spectrum Overlay Canvas (Slot A = Gold, Slot B = Cyan)
+            CoaxialDualSpectrumCard(report = report)
+
+            // 3. Side-by-Side Quantified Acoustic Comparison Table
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                color = DapColors.bg,
+                border = BorderStroke(0.75.dp, DapColors.border),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("指标", color = DapColors.textMuted, fontSize = 11.sp, modifier = Modifier.width(74.dp))
+                        Text(
+                            text = report.slotA.label.ifBlank { "版本 A" },
+                            color = DapColors.gold,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = report.slotB.label.ifBlank { "版本 B" },
+                            color = DapColors.cyan,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    HorizontalDivider(thickness = 0.5.dp, color = DapColors.borderSubtle)
+
+                    fun fmtSpec(s: EditionDiffSlotReport): String =
+                        "${s.format.ifBlank { "PCM" }} · ${formatSampleRateLabel(s.sampleRate)}"
+
+                    fun fmtBits(s: EditionDiffSlotReport): String = when {
+                        s.containerBitDepth == 1 -> "1-bit DSD"
+                        s.isZeroPaddedFakeBitDepth -> "${s.containerBitDepth}→实测${s.effectiveBitDepth}bit(补零)"
+                        s.effectiveBitDepth > 0 -> "${s.containerBitDepth} / 实测 ${s.effectiveBitDepth}-bit"
+                        else -> "${s.containerBitDepth}-bit"
+                    }
+
+                    fun fmtDb(v: Double?): String = v?.let { String.format(Locale.US, "%.1f dBFS", it) } ?: "--"
+                    fun fmtCrest(v: Double?): String = v?.let { String.format(Locale.US, "%.1f dB", it) } ?: "--"
+                    fun fmtCut(hz: Int?): String = hz?.takeIf { it > 0 }?.let { String.format(Locale.US, "%.1f kHz", it / 1000.0) } ?: "--"
+
+                    EditionDiffMetricRow("格式规格", fmtSpec(report.slotA), fmtSpec(report.slotB))
+                    EditionDiffMetricRow(
+                        label = "有效位深",
+                        valA = fmtBits(report.slotA),
+                        valB = fmtBits(report.slotB),
+                        colorA = if (report.slotA.isZeroPaddedFakeBitDepth) DapColors.danger else DapColors.textPrimary,
+                        colorB = if (report.slotB.isZeroPaddedFakeBitDepth) DapColors.danger else DapColors.textPrimary,
+                    )
+                    EditionDiffMetricRow(
+                        label = "动态范围",
+                        valA = report.slotA.drValue?.let { "DR$it" } ?: "--",
+                        valB = report.slotB.drValue?.let { "DR$it" } ?: "--",
+                        colorA = if (report.drDelta >= 2) DapColors.emerald else DapColors.textPrimary,
+                        colorB = if (report.drDelta <= -2) DapColors.emerald else DapColors.textPrimary,
+                    )
+                    EditionDiffMetricRow("峰值 Peak", fmtDb(report.slotA.peakDbfs), fmtDb(report.slotB.peakDbfs))
+                    EditionDiffMetricRow("均方根 RMS", fmtDb(report.slotA.rmsDbfs), fmtDb(report.slotB.rmsDbfs))
+                    EditionDiffMetricRow("余量 Crest", fmtCrest(report.slotA.crestDb), fmtCrest(report.slotB.crestDb))
+                    EditionDiffMetricRow(
+                        label = "0 dBFS 削波",
+                        valA = "${report.slotA.clippedSamples} 点",
+                        valB = "${report.slotB.clippedSamples} 点",
+                        colorA = if (report.slotA.clippedSamples > 0L) DapColors.danger else DapColors.emerald,
+                        colorB = if (report.slotB.clippedSamples > 0L) DapColors.danger else DapColors.emerald,
+                    )
+                    EditionDiffMetricRow("高频截止", fmtCut(report.slotA.cutoffFreqHz), fmtCut(report.slotB.cutoffFreqHz), showDivider = false)
+                }
+            }
+        }
+
+        else -> {
+            Text(
+                text = "可在「A/B 母带对比」面板选择两个版本发起声学量化对比",
+                color = DapColors.textMuted,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(vertical = 24.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun CoaxialDualSpectrumCard(
+    report: EditionDiffReport,
+) {
+    val goldColor = DapColors.gold
+    val cyanColor = DapColors.cyan
+    val gridColor = DapColors.borderSubtle
+    val nyquistColor = DapColors.amber
+    val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f) }
+
+    val binsA = report.alignedBinsA
+    val binsB = report.alignedBinsB
+    val maxKhz = (report.sharedMaxFreqHz / 1000f).coerceAtLeast(22.05f)
+    val showNyquist22k = report.sharedMaxFreqHz > 24_000
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        color = DapColors.bg,
+        border = BorderStroke(0.75.dp, DapColors.border),
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "48-Bin 同轴频谱叠绘 (0–${String.format(Locale.US, "%.1f", maxKhz)} kHz)",
+                    color = DapColors.textPrimary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    style = TextStyle(fontFeatureSettings = TABULAR_NUMS_FEATURE),
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(goldColor),
+                        )
+                        Text("A", color = goldColor, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(cyanColor),
+                        )
+                        Text("B", color = cyanColor, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(148.dp),
+            ) {
+                val w = size.width
+                val h = size.height
+                val minDb = -120f
+                val maxDb = 0f
+                val spanDb = maxDb - minDb
+
+                // Horizontal dBFS grid (-30, -60, -90 dBFS)
+                for (step in 1..3) {
+                    val y = h * (step / 4f)
+                    drawLine(
+                        color = gridColor,
+                        start = Offset(0f, y),
+                        end = Offset(w, y),
+                        strokeWidth = 1f,
+                    )
+                }
+
+                // 22.05 kHz RedBook Nyquist dashed reference line
+                if (showNyquist22k) {
+                    val x22 = ((22.05f / maxKhz).coerceIn(0f, 1f)) * w
+                    drawLine(
+                        color = nyquistColor.copy(alpha = 0.7f),
+                        start = Offset(x22, 0f),
+                        end = Offset(x22, h),
+                        strokeWidth = 1.25f,
+                        pathEffect = dashEffect,
+                    )
+                }
+
+                fun drawCurve(bins: List<Float>, strokeColor: Color) {
+                    val n = bins.size
+                    if (n < 2) return
+                    val stepX = w / (n - 1).toFloat()
+                    val strokeW = 2.dp.toPx()
+                    for (i in 0 until n - 1) {
+                        val v0 = bins[i].coerceIn(minDb, maxDb)
+                        val v1 = bins[i + 1].coerceIn(minDb, maxDb)
+                        val y0 = h * (1f - (v0 - minDb) / spanDb)
+                        val y1 = h * (1f - (v1 - minDb) / spanDb)
+                        drawLine(
+                            color = strokeColor,
+                            start = Offset(i * stepX, y0),
+                            end = Offset((i + 1) * stepX, y1),
+                            strokeWidth = strokeW,
+                        )
+                    }
+                }
+
+                drawCurve(binsB, cyanColor.copy(alpha = 0.9f))
+                drawCurve(binsA, goldColor)
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("0 kHz", color = DapColors.textMuted, style = DapTypography.tabularClock.copy(fontSize = 10.sp))
+                if (showNyquist22k) {
+                    Text("22.05k 砖墙基准", color = DapColors.amber, style = DapTypography.tabularClock.copy(fontSize = 10.sp))
+                }
+                Text(
+                    text = String.format(Locale.US, "%.1f kHz", maxKhz),
+                    color = DapColors.textMuted,
+                    style = DapTypography.tabularClock.copy(fontSize = 10.sp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditionDiffMetricRow(
+    label: String,
+    valA: String,
+    valB: String,
+    colorA: Color = DapColors.textPrimary,
+    colorB: Color = DapColors.textPrimary,
+    showDivider: Boolean = true,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            color = DapColors.textMuted,
+            fontSize = 11.sp,
+            modifier = Modifier.width(74.dp),
+        )
+        Text(
+            text = valA,
+            color = colorA,
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace,
+            style = TextStyle(fontFeatureSettings = TABULAR_NUMS_FEATURE),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(
+            text = valB,
+            color = colorB,
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace,
+            style = TextStyle(fontFeatureSettings = TABULAR_NUMS_FEATURE),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+    }
+    if (showDivider) {
+        HorizontalDivider(thickness = 0.5.dp, color = DapColors.borderSubtle)
     }
 }
 
@@ -566,9 +950,9 @@ private fun IntegrityVerifierTabContent(
         }
     } else if (trackRep != null) {
         val statusTone = when (trackRep.status) {
-            "md5_match" -> BadgeTone.EMERALD
+            "md5_match", "verified" -> BadgeTone.EMERALD
             "clean_decode" -> BadgeTone.GOLD
-            "md5_mismatch", "decode_error", "truncated" -> BadgeTone.DANGER
+            "md5_mismatch", "mismatch", "corrupt", "decode_error", "truncated" -> BadgeTone.DANGER
             else -> BadgeTone.NEUTRAL
         }
         val statusColor = when (statusTone) {
@@ -653,7 +1037,7 @@ private fun IntegrityVerifierTabContent(
                     label = "抓轨日志",
                     value = ripValue,
                     valueColor = when (trackRep.ripCrcStatus) {
-                        "match" -> DapColors.emerald
+                        "match", "matched" -> DapColors.emerald
                         "mismatch" -> DapColors.danger
                         else -> DapColors.textSecondary
                     },
@@ -779,15 +1163,16 @@ private fun IntegrityVerifierTabContent(
                 HorizontalDivider(thickness = 0.5.dp, color = DapColors.borderSubtle)
                 albumRep.tracks.forEachIndexed { idx, row ->
                     val rowColor = when (row.status) {
-                        "md5_match" -> DapColors.emerald
+                        "md5_match", "verified" -> DapColors.emerald
                         "clean_decode" -> DapColors.gold
-                        "md5_mismatch", "decode_error", "truncated" -> DapColors.danger
+                        "md5_mismatch", "mismatch", "corrupt", "decode_error", "truncated" -> DapColors.danger
                         else -> DapColors.textMuted
                     }
                     val badgeText = when (row.status) {
-                        "md5_match" -> "MD5 通过"
+                        "md5_match", "verified" -> "MD5 通过"
                         "clean_decode" -> "解码无损"
-                        "md5_mismatch" -> "MD5 异常"
+                        "md5_mismatch", "mismatch" -> "MD5 异常"
+                        "corrupt" -> "帧损坏"
                         "truncated" -> "帧截断"
                         "decode_error" -> "解码错误"
                         else -> row.status

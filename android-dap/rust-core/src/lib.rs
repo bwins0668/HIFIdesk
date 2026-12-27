@@ -1373,6 +1373,39 @@ impl AppCore {
                 let _ = self.audio.save_session();
                 to_json(state)
             }
+            "playback_coalesce_clock_domain" => {
+                let res = self.audio.coalesce_upcoming_queue_by_clock_domain()?;
+                let _ = self.audio.save_session();
+                Ok(res)
+            }
+            "playback_list_bookmarks" => {
+                let track_id = req_str(&args, &["trackId", "id"])?;
+                let items = self
+                    .db
+                    .list_track_bookmarks(&track_id)
+                    .map_err(AppError::Database)?;
+                to_json(items)
+            }
+            "playback_add_bookmark" => {
+                let track_id = req_str(&args, &["trackId", "id"])?;
+                let position_secs = opt_f64(&args, &["positionSecs", "position"])
+                    .or_else(|| opt_f64(&args, &["positionMs"]).map(|ms| ms / 1000.0))
+                    .unwrap_or(0.0);
+                let label = opt_str(&args, &["label", "name"]).unwrap_or_default();
+                let bm = self
+                    .db
+                    .upsert_track_bookmark(&track_id, position_secs, &label)
+                    .map_err(AppError::Database)?;
+                to_json(bm)
+            }
+            "playback_delete_bookmark" => {
+                let bookmark_id = req_str(&args, &["bookmarkId", "id"])?;
+                let removed = self
+                    .db
+                    .delete_track_bookmark(&bookmark_id)
+                    .map_err(AppError::Database)?;
+                Ok(json!({ "deleted": removed, "id": bookmark_id }))
+            }
             "playback_remove_queue" => {
                 let idx = opt_u64(&args, &["index"]).ok_or_else(|| {
                     AppError::InvalidInput("缺少 index 参数".to_string())
@@ -1677,6 +1710,15 @@ impl AppCore {
                     &self.cache_dir,
                 ))
             }
+            "pc_home_upload_album" => {
+                let album_id = req_str(&args, &["albumId", "id"])?;
+                self.runtime
+                    .block_on(self.pc_home.upload_local_album_to_pc(&album_id))
+            }
+            "pc_home_cancel_upload" => {
+                self.pc_home.cancel_upload();
+                Ok(json!({ "cancelled": true }))
+            }
             "library_list_smart_collections" => {
                 let items = self
                     .db
@@ -1833,6 +1875,84 @@ impl AppCore {
                 self.integrity_cancel
                     .store(true, std::sync::atomic::Ordering::Release);
                 Ok(json!({ "cancelled": true }))
+            }
+            "forensic_compare_editions" => {
+                let resolve_slot = |id_keys: &[&str],
+                                    fp_keys: &[&str],
+                                    cue_keys: &[&str],
+                                    start_keys: &[&str],
+                                    end_keys: &[&str],
+                                    label_keys: &[&str],
+                                    title_keys: &[&str],
+                                    default_label: &str|
+                 -> AppResult<(String, String, String, Option<String>, Option<f64>, Option<f64>)> {
+                    if let Some(tid) = opt_str(&args, id_keys) {
+                        if let Some(tr) = self.db.get_local_track(&tid)? {
+                            let label = opt_str(&args, label_keys)
+                                .unwrap_or_else(|| default_label.to_string());
+                            let title = opt_str(&args, title_keys).unwrap_or(tr.title);
+                            return Ok((
+                                label,
+                                title,
+                                tr.file_path,
+                                tr.cue_path,
+                                if tr.start_secs > 0.0 || tr.end_secs.is_some() {
+                                    Some(tr.start_secs)
+                                } else {
+                                    None
+                                },
+                                tr.end_secs,
+                            ));
+                        }
+                    }
+                    let fp = req_str(&args, fp_keys)?;
+                    let label =
+                        opt_str(&args, label_keys).unwrap_or_else(|| default_label.to_string());
+                    let title = opt_str(&args, title_keys).unwrap_or_default();
+                    let cue = opt_str(&args, cue_keys);
+                    let start = opt_f64(&args, start_keys);
+                    let end = opt_f64(&args, end_keys);
+                    Ok((label, title, fp, cue, start, end))
+                };
+
+                let (la, ta, fpa, ca, sa, ea) = resolve_slot(
+                    &["trackIdA"],
+                    &["filePathA", "pathA"],
+                    &["cuePathA"],
+                    &["startSecsA"],
+                    &["endSecsA"],
+                    &["labelA"],
+                    &["titleA"],
+                    "版本 A",
+                )?;
+                let (lb, tb, fpb, cb, sb, eb) = resolve_slot(
+                    &["trackIdB"],
+                    &["filePathB", "pathB"],
+                    &["cuePathB"],
+                    &["startSecsB"],
+                    &["endSecsB"],
+                    &["labelB"],
+                    &["titleB"],
+                    "版本 B",
+                )?;
+                let target_a = crate::forensic::EditionDiffTarget {
+                    label: &la,
+                    title: &ta,
+                    file_path: &fpa,
+                    cue_path: ca.as_deref(),
+                    start_secs: sa,
+                    end_secs: ea,
+                };
+                let target_b = crate::forensic::EditionDiffTarget {
+                    label: &lb,
+                    title: &tb,
+                    file_path: &fpb,
+                    cue_path: cb.as_deref(),
+                    start_secs: sb,
+                    end_secs: eb,
+                };
+                let report = crate::forensic::compare_mastering_editions(&target_a, &target_b)?;
+                to_json(report)
             }
             "forensic_cancel_album_dr" => {
                 self.album_dr_control.cancel();
@@ -1993,12 +2113,31 @@ impl AppCore {
                             });
                         if let Some(rtid) = remote_tid.filter(|s| !s.trim().is_empty()) {
                             if let Ok(val) = self.runtime.block_on(self.pc_home.fetch_remote_lyrics(&rtid)) {
-                                if let Some(arr) = val.get("syncedLyrics").cloned() {
-                                    if let Ok(lines) = serde_json::from_value::<Vec<crate::models::LyricLine>>(arr) {
-                                        if !lines.is_empty() {
-                                            assets.synced_lyrics = lines;
-                                            assets.lyric_source = Some("pcRemote".to_string());
-                                        }
+                                if let Some(arr) = val.get("syncedLyrics").and_then(|v| v.as_array()) {
+                                    let lines: Vec<crate::models::LyricLine> = arr
+                                        .iter()
+                                        .filter_map(|item| {
+                                            let text = item.get("text")?.as_str()?.to_string();
+                                            let t_secs = item
+                                                .get("timeSecs")
+                                                .and_then(|v| v.as_f64())
+                                                .or_else(|| {
+                                                    item.get("timeMs")
+                                                        .and_then(|v| v.as_f64())
+                                                        .map(|ms| ms / 1000.0)
+                                                })?;
+                                            if !t_secs.is_finite() {
+                                                return None;
+                                            }
+                                            Some(crate::models::LyricLine {
+                                                time_secs: t_secs,
+                                                text,
+                                            })
+                                        })
+                                        .collect();
+                                    if !lines.is_empty() {
+                                        assets.synced_lyrics = lines;
+                                        assets.lyric_source = Some("pcRemote".to_string());
                                     }
                                 }
                                 if assets.synced_lyrics.is_empty() {
@@ -6123,7 +6262,7 @@ mod wave2_hub_tests {
         .unwrap();
 
         let core = AppCore::new_in_memory(files_dir, cache_dir, Arc::new(NoopEventSink)).unwrap();
-        assert_eq!(crate::ecosystem::updater::CURRENT_APP_VERSION, "12.0.0");
+        assert_eq!(crate::ecosystem::updater::CURRENT_APP_VERSION, "13.0.0");
 
         let expanded: Vec<LocalTrack> = serde_json::from_value(
             core.dispatch_command(

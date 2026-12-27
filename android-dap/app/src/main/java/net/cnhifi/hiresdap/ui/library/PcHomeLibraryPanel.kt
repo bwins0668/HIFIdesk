@@ -179,6 +179,7 @@ fun PcHomeLibrarySubView(
             onHandoffToPc = viewModel::handoffPlaybackToPc,
             onPlayPlaylist = { plId, idx -> viewModel.playPcPlaylist(plId, idx) },
             onDisconnect = { viewModel.disconnectPcLibrary(forgetSaved = false) },
+            onCancelUpload = viewModel::cancelPcAlbumUpload,
             onOpenAlbum = viewModel::openPcAlbumDetail,
         )
     }
@@ -247,6 +248,7 @@ private fun PcLibraryOverview(
     onHandoffToPc: () -> Unit,
     onPlayPlaylist: (String, Int) -> Unit,
     onDisconnect: () -> Unit,
+    onCancelUpload: () -> Unit,
     onOpenAlbum: (PcRemoteAlbum) -> Unit,
 ) {
     var activeSection by rememberSaveable { mutableStateOf("albums") }
@@ -481,6 +483,91 @@ private fun PcLibraryOverview(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                            }
+                        }
+                    }
+
+                    // Reverse Wireless Archival (DAP -> PC) Live Progress Card
+                    val up = pcState.uploadProgress
+                    if (up != null) {
+                        HorizontalDivider(thickness = 0.5.dp, color = DapColors.borderSubtle)
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = if (up.running) {
+                                        "归档回传至电脑 · ${up.albumTitle.ifBlank { "本机专辑" }}"
+                                    } else if (up.cancelled) {
+                                        "已取消回传 · ${up.albumTitle}"
+                                    } else {
+                                        "回传完成 · ${up.albumTitle}"
+                                    },
+                                    color = if (up.running) DapColors.gold else DapColors.emerald,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "${up.uploadedFiles}/${up.totalFiles} · 跳过 ${up.skippedFiles}",
+                                    color = DapColors.textSecondary,
+                                    style = DapTypography.tabularClock.copy(fontSize = 11.sp),
+                                    maxLines = 1,
+                                )
+                            }
+                            if (up.running) {
+                                val frac = if (up.totalBytes > 0L) {
+                                    (up.uploadedBytes.toFloat() / up.totalBytes.toFloat()).coerceIn(0f, 1f)
+                                } else if (up.totalFiles > 0) {
+                                    (up.uploadedFiles.toFloat() / up.totalFiles.toFloat()).coerceIn(0f, 1f)
+                                } else {
+                                    0f
+                                }
+                                LinearProgressIndicator(
+                                    progress = { frac },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(4.dp)
+                                        .clip(RoundedCornerShape(2.dp)),
+                                    color = DapColors.gold,
+                                    trackColor = DapColors.elevated,
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = up.currentFile.ifBlank { "正在比对差异清单..." },
+                                        color = DapColors.textMuted,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Surface(
+                                        onClick = onCancelUpload,
+                                        modifier = Modifier.heightIn(min = 32.dp),
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = DapColors.elevated,
+                                        border = BorderStroke(0.75.dp, DapColors.border),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text("取消", color = DapColors.amber, fontSize = 11.sp)
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
