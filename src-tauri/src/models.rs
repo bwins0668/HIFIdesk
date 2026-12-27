@@ -359,7 +359,7 @@ pub struct EnqueueTaskRequest {
     pub sync_to_dap: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalAlbum {
     pub id: String,
@@ -376,9 +376,17 @@ pub struct LocalAlbum {
     pub total_duration_secs: f64,
     pub is_favorite: bool,
     pub added_at: i64,
+    #[serde(default)]
+    pub composer: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub catalog_no: String,
+    #[serde(default)]
+    pub release_year: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalTrack {
     pub id: String,
@@ -400,6 +408,8 @@ pub struct LocalTrack {
     pub is_favorite: bool,
     #[serde(default)]
     pub cover_path: Option<String>,
+    #[serde(default)]
+    pub composer: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -792,7 +802,7 @@ pub struct CoverAutoProgressEvent {
     pub current_album_title: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateLocalAlbumMetaRequest {
     pub album_id: String,
@@ -804,6 +814,14 @@ pub struct UpdateLocalAlbumMetaRequest {
     pub new_folder_name: Option<String>,
     #[serde(default)]
     pub update_embedded_tags: bool,
+    #[serde(default)]
+    pub composer: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub catalog_no: Option<String>,
+    #[serde(default)]
+    pub release_year: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1335,6 +1353,22 @@ pub struct LanNowPlayingSnapshot {
     pub current_track: Option<HandoffTrackDescriptor>,
     #[serde(default)]
     pub queue: Vec<HandoffTrackDescriptor>,
+    #[serde(default)]
+    pub queue_index: usize,
+    #[serde(default)]
+    pub duration_secs: f64,
+    #[serde(default)]
+    pub output_device: String,
+    #[serde(default)]
+    pub bit_perfect: bool,
+    #[serde(default)]
+    pub signal_summary: String,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+    #[serde(default)]
+    pub volume_scalar: Option<f64>,
+    #[serde(default)]
+    pub volume_locked_bit_perfect: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1485,4 +1519,208 @@ pub struct RepackageExecuteResult {
     pub bytes_before: u64,
     pub bytes_after: u64,
     pub outcomes: Vec<RepackageTrackOutcome>,
+}
+
+// ============================================================================
+// v11.0 Shared DTOs (LAN Remote Transport, Tag/Filename Sync & Collection Journal)
+// ============================================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanTransportCommand {
+    pub action: String,
+    #[serde(default)]
+    pub position_secs: Option<f64>,
+    #[serde(default)]
+    pub index: Option<usize>,
+    #[serde(default)]
+    pub loop_mode: Option<String>,
+    #[serde(default)]
+    pub album_id: Option<String>,
+    #[serde(default)]
+    pub start_index: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagFilenamePreviewRequest {
+    pub album_id: String,
+    pub direction: String,
+    pub template: String,
+    #[serde(default)]
+    pub only_fill_empty: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagFilenameDiffItem {
+    pub track_id: String,
+    pub file_path: String,
+    pub old_file_name: String,
+    pub new_file_name: String,
+    pub old_disc_no: u32,
+    pub new_disc_no: u32,
+    pub old_track_no: u32,
+    pub new_track_no: u32,
+    pub old_title: String,
+    pub new_title: String,
+    pub old_artist: String,
+    pub new_artist: String,
+    pub changed: bool,
+    pub skipped: bool,
+    pub skip_reason: Option<String>,
+    pub conflict_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagFilenamePreviewResult {
+    pub album_id: String,
+    pub album_title: String,
+    pub direction: String,
+    pub template: String,
+    pub changeable_count: u32,
+    pub skipped_count: u32,
+    pub conflict_count: u32,
+    pub items: Vec<TagFilenameDiffItem>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagFilenameApplyRequest {
+    pub album_id: String,
+    pub direction: String,
+    pub template: String,
+    #[serde(default)]
+    pub only_fill_empty: bool,
+    #[serde(default)]
+    pub track_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagFilenameApplyResult {
+    pub album_id: String,
+    pub direction: String,
+    pub updated_count: u32,
+    pub skipped_count: u32,
+    pub preserved_track_ids: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalAlbumEntry {
+    pub album_leaf: String,
+    #[serde(default)]
+    pub relative_hint: String,
+    pub title: String,
+    pub artist: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalTrackEntry {
+    pub album_leaf: String,
+    pub file_name: String,
+    #[serde(default)]
+    pub relative_hint: String,
+    pub title: String,
+    pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub disc_no: u32,
+    #[serde(default)]
+    pub track_no: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalPlaylistEntry {
+    pub name: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub tracks: Vec<JournalTrackEntry>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalAlbumPlayStat {
+    pub album: JournalAlbumEntry,
+    pub play_count: u32,
+    pub last_played_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalTrackPlayStat {
+    pub track: JournalTrackEntry,
+    pub play_count: u32,
+    pub last_played_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalLyricOffsetEntry {
+    pub track: JournalTrackEntry,
+    pub offset_ms: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectionJournalBundle {
+    pub format_version: u32,
+    pub exported_at: i64,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub favorite_albums: Vec<JournalAlbumEntry>,
+    #[serde(default)]
+    pub favorite_tracks: Vec<JournalTrackEntry>,
+    #[serde(default)]
+    pub playlists: Vec<JournalPlaylistEntry>,
+    #[serde(default)]
+    pub album_play_stats: Vec<JournalAlbumPlayStat>,
+    #[serde(default)]
+    pub track_play_stats: Vec<JournalTrackPlayStat>,
+    #[serde(default)]
+    pub lyric_offsets: Vec<JournalLyricOffsetEntry>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalMergeSummary {
+    pub added_favorite_albums: u32,
+    pub added_favorite_tracks: u32,
+    pub merged_playlists: u32,
+    pub merged_playlist_tracks: u32,
+    pub updated_album_play_stats: u32,
+    pub updated_track_play_stats: u32,
+    pub updated_lyric_offsets: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalSyncResult {
+    pub device_name: String,
+    pub summary: JournalMergeSummary,
+    pub remote_summary: Option<JournalMergeSummary>,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalExportResult {
+    pub path: String,
+    pub bytes_written: u64,
+    pub favorite_albums: u32,
+    pub favorite_tracks: u32,
+    pub playlists: u32,
+    pub play_stat_entries: u32,
+    pub lyric_offsets: u32,
 }

@@ -41,9 +41,10 @@ use crate::models::{
     DapImportToLocalResult, DapJunkCleanupResult, DapJunkProgressEvent, DapLibrarySnapshot,
     DapModifyResult, DapStatusEvent, DapStorageInfo, DapStorageKind, DapSyncProgressEvent,
     DapSyncRequest, DapSyncResult, DapTrack, DapTransport, DapUpdateAlbumRequest,
-    DapUpdateTrackRequest, DownloadTask, HandoffTrackDescriptor, LanDiscoveredDap,
-    LanFavoritesSyncResult, LanHandoffRequest, LanNowPlayingSnapshot, LanPairRequest,
-    LibraryScanSummary, LocalAlbum, LocalTrack, OnlineCoverCandidate, PlaybackState,
+    DapUpdateTrackRequest, DownloadTask, HandoffTrackDescriptor, JournalMergeSummary,
+    JournalSyncResult, LanDiscoveredDap, LanFavoritesSyncResult, LanHandoffRequest,
+    LanNowPlayingSnapshot, LanPairRequest, LanTransportCommand, LibraryScanSummary, LocalAlbum,
+    LocalTrack, OnlineCoverCandidate, PlaybackState,
 };
 
 pub const DAP_STATUS_CHANGED_EVENT: &str = "dap:status-changed";
@@ -1239,6 +1240,95 @@ impl DapService {
             snap.device_name = device_name;
         }
         Ok(snap)
+    }
+
+    /// Send a HiRes Remote transport command to the active connected LAN player, populating
+    /// `device_name` from the paired endpoint when omitted by the player.
+    pub fn send_remote_transport(
+        &self,
+        device_id: Option<&str>,
+        cmd: &LanTransportCommand,
+    ) -> AppResult<LanNowPlayingSnapshot> {
+        let (endpoint, device_name) = self.resolve_active_lan_endpoint(device_id)?;
+        let mut snap = lan_backend::send_lan_transport_command(&endpoint, &endpoint.pin, cmd)?;
+        if snap.device_name.trim().is_empty() {
+            snap.device_name = device_name;
+        }
+        Ok(snap)
+    }
+
+    /// Bidirectionally synchronize the cross-platform Collection Journal (favorites, playlists,
+    /// play stats, and lyric timing offsets) with the active connected LAN player via
+    /// `POST /api/journal/sync`, gracefully falling back to `sync_favorites_with_player` when
+    /// connected to an older player build without `/api/journal/sync`.
+    pub fn sync_journal_with_player(
+        &self,
+        device_id: Option<&str>,
+    ) -> AppResult<JournalSyncResult> {
+        let (endpoint, device_name) = self.resolve_active_lan_endpoint(device_id)?;
+        let local_device_name = std::env::var("COMPUTERNAME")
+            .ok()
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "HiResDesk PC".to_string());
+        let local_device_id = match self.inner.db.get_secret("pc_lan_device_id_v1") {
+            Ok(Some(saved)) if !saved.trim().is_empty() => saved.trim().to_string(),
+            _ => {
+                let fresh = Uuid::new_v4().to_string();
+                let _ = self.inner.db.set_secret("pc_lan_device_id_v1", &fresh);
+                fresh
+            }
+        };
+
+        let local_bundle = crate::journal_sync::export_journal_bundle(
+            &self.inner.db,
+            &local_device_name,
+            &local_device_id,
+        )?;
+
+        let (remote_journal, remote_summary, supported) =
+            lan_backend::sync_lan_journal(&endpoint, &endpoint.pin, &local_bundle)?;
+
+        if supported {
+            let summary = if let Some(remote_bundle) = remote_journal {
+                crate::journal_sync::merge_journal_bundle(&self.inner.db, &remote_bundle)?
+            } else {
+                JournalMergeSummary::default()
+            };
+            return Ok(JournalSyncResult {
+                device_name,
+                summary,
+                remote_summary,
+                note: "已完成双向典藏日志同步".to_string(),
+            });
+        }
+
+        let fav_res = self.sync_favorites_with_player(
+            device_id.or(Some(endpoint.device_id.as_str())),
+        )?;
+        let summary = JournalMergeSummary {
+            added_favorite_tracks: fav_res.pulled_count,
+            ..Default::default()
+        };
+        let fallback_remote_summary = if fav_res.pushed_count > 0 {
+            Some(JournalMergeSummary {
+                added_favorite_tracks: fav_res.pushed_count,
+                ..Default::default()
+            })
+        } else {
+            None
+        };
+        Ok(JournalSyncResult {
+            device_name: if !fav_res.device_name.trim().is_empty() {
+                fav_res.device_name
+            } else {
+                device_name
+            },
+            summary,
+            remote_summary: fallback_remote_summary,
+            note: "播放器为旧版本，已自动回退为双向收藏同步".to_string(),
+        })
     }
 
     /// Push desktop playback state and queue to the active connected LAN player, returning the
@@ -7323,6 +7413,7 @@ fn dap_track_to_local_track(
         bitrate_kbps: track.bitrate_kbps,
         is_favorite: false,
         cover_path,
+        ..Default::default()
     }
 }
 
@@ -8011,6 +8102,7 @@ fn build_handoff_remote_local_track(
         bitrate_kbps: desc.bitrate_kbps,
         is_favorite: false,
         cover_path: None,
+        ..Default::default()
     }
 }
 

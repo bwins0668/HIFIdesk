@@ -1,16 +1,17 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use chrono::Utc;
-use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::config::ParseOptions;
+use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::picture::{MimeType, PictureType};
 use lofty::probe::Probe;
-use lofty::tag::Accessor;
+use lofty::tag::{Accessor, ItemKey, Tag, TagType};
 use md5::{Digest, Md5};
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -19,7 +20,10 @@ use tauri::{AppHandle, Emitter};
 use tracing::{debug, warn};
 use walkdir::WalkDir;
 
-use crate::audio::cue::{parse_cue_file_with_duration_resolver, CueSheet};
+use crate::audio::cue::{
+    decode_cue_bytes, parse_cue_file_with_duration_resolver, parse_cue_str,
+    parse_valid_release_year, CueSheet,
+};
 use crate::audio::mpv::{dsd_tier_label, AudioService};
 use crate::audio::parallel_scan::{parallel_probe_uncached_files, LibraryPruneResult};
 use crate::dap::tags::{extract_audio_cover, write_audio_tags, AudioTagPatch};
@@ -54,6 +58,10 @@ pub struct AudioFileMeta {
     pub album: Option<String>,
     pub track_no: Option<u32>,
     pub disc_no: Option<u32>,
+    pub composer: Option<String>,
+    pub label: Option<String>,
+    pub catalog_no: Option<String>,
+    pub release_year: Option<u32>,
     pub format: String,
     pub sample_rate: u32,
     pub bit_depth: u16,
@@ -70,6 +78,14 @@ struct CachedProbeMeta {
     album: Option<String>,
     track_no: Option<u32>,
     disc_no: Option<u32>,
+    #[serde(default)]
+    composer: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    catalog_no: Option<String>,
+    #[serde(default)]
+    release_year: Option<u32>,
     format: String,
     sample_rate: u32,
     bit_depth: u16,
@@ -78,6 +94,8 @@ struct CachedProbeMeta {
     bitrate_kbps: u32,
     #[serde(default)]
     has_embedded_cover: Option<bool>,
+    #[serde(default)]
+    classical_probed: bool,
 }
 
 impl CachedProbeMeta {
@@ -88,6 +106,10 @@ impl CachedProbeMeta {
             album: meta.album.clone(),
             track_no: meta.track_no,
             disc_no: meta.disc_no,
+            composer: meta.composer.clone(),
+            label: meta.label.clone(),
+            catalog_no: meta.catalog_no.clone(),
+            release_year: meta.release_year,
             format: meta.format.clone(),
             sample_rate: meta.sample_rate,
             bit_depth: meta.bit_depth,
@@ -95,6 +117,7 @@ impl CachedProbeMeta {
             duration_secs: meta.duration_secs,
             bitrate_kbps: meta.bitrate_kbps,
             has_embedded_cover,
+            classical_probed: true,
         }
     }
 
@@ -105,6 +128,10 @@ impl CachedProbeMeta {
             album: self.album,
             track_no: self.track_no,
             disc_no: self.disc_no,
+            composer: self.composer,
+            label: self.label,
+            catalog_no: self.catalog_no,
+            release_year: self.release_year,
             format: self.format,
             sample_rate: self.sample_rate,
             bit_depth: self.bit_depth,
@@ -684,6 +711,187 @@ pub fn parse_wav_header(path: &Path) -> Option<WavHeaderInfo> {
     })
 }
 
+fn clean_classical_tag_value(raw: &str) -> Option<String> {
+    let cleaned = decode_html_entities(&crate::dap::tags::sanitize_tag_text(raw));
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn normalize_custom_tag_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    let stripped = upper
+        .strip_prefix("TXXX:")
+        .or_else(|| upper.strip_prefix("----:COM.APPLE.ITUNES:"))
+        .unwrap_or(upper.as_str());
+    stripped.trim().to_string()
+}
+
+fn extract_classical_from_lofty_tag(tag: &Tag, meta: &mut AudioFileMeta) {
+    if meta.composer.is_none() {
+        let mut composers: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for raw in tag.get_strings(&ItemKey::Composer) {
+            if let Some(val) = clean_classical_tag_value(raw) {
+                let key = val.to_lowercase();
+                if seen.insert(key) {
+                    composers.push(val);
+                }
+            }
+        }
+        if !composers.is_empty() {
+            meta.composer = Some(composers.join("; "));
+        }
+    }
+
+    if meta.label.is_none() {
+        meta.label = tag
+            .get_string(&ItemKey::Label)
+            .and_then(clean_classical_tag_value)
+            .or_else(|| {
+                tag.get_string(&ItemKey::Publisher)
+                    .and_then(clean_classical_tag_value)
+            });
+    }
+
+    if meta.catalog_no.is_none() {
+        meta.catalog_no = tag
+            .get_string(&ItemKey::CatalogNumber)
+            .and_then(clean_classical_tag_value);
+    }
+
+    if meta.release_year.is_none() {
+        meta.release_year = tag
+            .year()
+            .filter(|&y| (1900..=2100).contains(&y))
+            .or_else(|| {
+                [
+                    ItemKey::RecordingDate,
+                    ItemKey::Year,
+                    ItemKey::OriginalReleaseDate,
+                    ItemKey::ReleaseDate,
+                ]
+                .iter()
+                .find_map(|k| tag.get_string(k).and_then(parse_valid_release_year))
+            });
+    }
+
+    if meta.composer.is_some()
+        && meta.label.is_some()
+        && meta.catalog_no.is_some()
+        && meta.release_year.is_some()
+    {
+        return;
+    }
+
+    for item in tag.items() {
+        let ItemKey::Unknown(raw_key) = item.key() else {
+            continue;
+        };
+        let Some(raw_val) = item.value().text() else {
+            continue;
+        };
+
+        let norm_key = {
+            let k = normalize_custom_tag_key(raw_key);
+            if k == "TXXX" && !item.description().trim().is_empty() {
+                normalize_custom_tag_key(item.description())
+            } else {
+                k
+            }
+        };
+
+        match norm_key.as_str() {
+            "COMPOSER" | "TCOM" => {
+                if meta.composer.is_none() {
+                    meta.composer = clean_classical_tag_value(raw_val);
+                }
+            }
+            "ORGANIZATION" | "LABEL" | "PUBLISHER" | "TPUB" | "RECORDLABEL" | "RECORD LABEL" => {
+                if meta.label.is_none() {
+                    meta.label = clean_classical_tag_value(raw_val);
+                }
+            }
+            "CATALOGNUMBER" | "CATALOG" | "CATALOGID" | "LABELNO" | "CATALOG NO"
+            | "CATALOG_NO" | "CATALOGNO" | "CATNO" => {
+                if meta.catalog_no.is_none() {
+                    meta.catalog_no = clean_classical_tag_value(raw_val);
+                }
+            }
+            "DATE" | "YEAR" | "TYER" | "TDRC" | "ORIGINALYEAR" | "ORIGINALDATE"
+            | "RELEASEDATE" => {
+                if meta.release_year.is_none() {
+                    meta.release_year = parse_valid_release_year(raw_val);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Extract classical/label/catalog/year metadata from a Sony `.dsf` trailing ID3v2 chunk
+/// (`TCOM`, `TPUB`, `TXXX:CATALOGNUMBER`, `TYER`/`TDRC`).
+fn extract_dsf_trailing_id3_classical(path: &Path, meta: &mut AudioFileMeta) {
+    const MAX_DSF_ID3_TRAILER_BYTES: u64 = 32 * 1024 * 1024;
+    let Ok(mut f) = File::open(path) else {
+        return;
+    };
+    let Ok(file_meta) = f.metadata() else {
+        return;
+    };
+    let file_len = file_meta.len();
+    if file_len < 28 {
+        return;
+    }
+
+    let mut header = [0u8; 28];
+    if f.read_exact(&mut header).is_err() || &header[0..4] != b"DSD " {
+        return;
+    }
+
+    let Ok(ptr_bytes) = header[20..28].try_into() else {
+        return;
+    };
+    let metadata_pointer = u64::from_le_bytes(ptr_bytes);
+    if metadata_pointer < 28 || metadata_pointer >= file_len {
+        return;
+    }
+
+    let trailer_len = file_len - metadata_pointer;
+    if !(10..=MAX_DSF_ID3_TRAILER_BYTES).contains(&trailer_len) {
+        return;
+    }
+
+    if f.seek(SeekFrom::Start(metadata_pointer)).is_err() {
+        return;
+    }
+    let mut buf = vec![0u8; trailer_len as usize];
+    if f.read_exact(&mut buf).is_err() || !buf.starts_with(b"ID3") {
+        return;
+    }
+
+    let mut parse_buf = Vec::with_capacity(buf.len() + 128);
+    parse_buf.extend_from_slice(&buf);
+    parse_buf.resize(buf.len() + 128, 0u8);
+
+    if let Ok(tagged) = Probe::with_file_type(Cursor::new(&parse_buf), FileType::Mpeg)
+        .options(ParseOptions::new().read_properties(false).read_cover_art(false))
+        .read()
+    {
+        if let Some(tag) = tagged
+            .tag(TagType::Id3v2)
+            .or_else(|| tagged.primary_tag())
+            .or_else(|| tagged.first_tag())
+        {
+            extract_classical_from_lofty_tag(tag, meta);
+        }
+    }
+}
+
 /// Probe an audio file using `lofty`, with custom binary header fallback for `.dsf` / `.dff` / `.aiff` / `.aif`.
 pub fn probe_audio_file(path: &Path, extract_cover: bool) -> AudioFileMeta {
     let ext = path
@@ -698,6 +906,10 @@ pub fn probe_audio_file(path: &Path, extract_cover: bool) -> AudioFileMeta {
         album: None,
         track_no: None,
         disc_no: None,
+        composer: None,
+        label: None,
+        catalog_no: None,
+        release_year: None,
         format: ext.to_ascii_uppercase(),
         sample_rate: 0,
         bit_depth: 0,
@@ -724,6 +936,7 @@ pub fn probe_audio_file(path: &Path, extract_cover: bool) -> AudioFileMeta {
             meta.disc_no = id3.disc_no;
             meta.embedded_cover = id3.embedded_cover;
         }
+        extract_dsf_trailing_id3_classical(path, &mut meta);
     } else if ext == "dff" {
         if let Some(dsd) = parse_dff_header(path) {
             meta.format = dsd.format;
@@ -817,6 +1030,24 @@ pub fn probe_audio_file(path: &Path, extract_cover: bool) -> AudioFileMeta {
                         }
                     }
                 }
+                extract_classical_from_lofty_tag(tag, &mut meta);
+            }
+
+            if meta.composer.is_none()
+                || meta.label.is_none()
+                || meta.catalog_no.is_none()
+                || meta.release_year.is_none()
+            {
+                for extra_tag in tagged.tags() {
+                    extract_classical_from_lofty_tag(extra_tag, &mut meta);
+                    if meta.composer.is_some()
+                        && meta.label.is_some()
+                        && meta.catalog_no.is_some()
+                        && meta.release_year.is_some()
+                    {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -887,6 +1118,18 @@ pub fn probe_audio_file(path: &Path, extract_cover: bool) -> AudioFileMeta {
         .filter(|s| !s.is_empty());
     meta.album = meta
         .album
+        .map(|s| decode_html_entities(&s).trim().to_string())
+        .filter(|s| !s.is_empty());
+    meta.composer = meta
+        .composer
+        .map(|s| decode_html_entities(&s).trim().to_string())
+        .filter(|s| !s.is_empty());
+    meta.label = meta
+        .label
+        .map(|s| decode_html_entities(&s).trim().to_string())
+        .filter(|s| !s.is_empty());
+    meta.catalog_no = meta
+        .catalog_no
         .map(|s| decode_html_entities(&s).trim().to_string())
         .filter(|s| !s.is_empty());
 
@@ -1416,8 +1659,12 @@ impl LibraryService {
                         if let Some((size_bytes, modified_at)) = file_size_and_mtime(audio_path) {
                             let norm_key = normalize_path_key(audio_path);
                             let is_cached = persistent_cache.get(&norm_key).is_some_and(
-                                |(c_size, c_mtime, _)| {
-                                    *c_size == size_bytes && *c_mtime == modified_at
+                                |(c_size, c_mtime, c_json)| {
+                                    *c_size == size_bytes
+                                        && *c_mtime == modified_at
+                                        && serde_json::from_str::<CachedProbeMeta>(c_json)
+                                            .map(|m| m.classical_probed)
+                                            .unwrap_or(false)
                                 },
                             );
                             if !is_cached && seen_batch_keys.insert(norm_key.clone()) {
@@ -1639,8 +1886,8 @@ impl LibraryService {
                 if let Some((c_size, c_mtime, c_json)) = persistent_cache.get(&norm_key) {
                     if *c_size == size_bytes && *c_mtime == modified_at {
                         if let Ok(parsed) = serde_json::from_str::<CachedProbeMeta>(c_json) {
-                            let can_reuse =
-                                !want_cover || parsed.has_embedded_cover == Some(false);
+                            let can_reuse = parsed.classical_probed
+                                && (!want_cover || parsed.has_embedded_cover == Some(false));
                             if can_reuse {
                                 let meta = parsed.into_audio_meta();
                                 probe_cache.insert(p.to_path_buf(), meta.clone());
@@ -1765,6 +2012,10 @@ impl LibraryService {
         let mut tracks: Vec<LocalTrack> = Vec::new();
         let mut inferred_album_title: Option<String> = None;
         let mut inferred_artist: Option<String> = None;
+        let mut inferred_composer: Option<String> = None;
+        let mut inferred_label: Option<String> = None;
+        let mut inferred_catalog_no: Option<String> = None;
+        let mut inferred_release_year: Option<u32> = None;
         let mut embedded_cover_candidate: Option<(Vec<u8>, &'static str)> = None;
 
         for (sheet_idx, sheet) in parsed_sheets.iter().enumerate() {
@@ -1781,6 +2032,24 @@ impl LibraryService {
                     .as_deref()
                     .map(|s| decode_html_entities(s).trim().to_string())
                     .filter(|s| !s.is_empty());
+            }
+            if inferred_composer.is_none() {
+                inferred_composer = sheet
+                    .composer
+                    .as_deref()
+                    .and_then(clean_classical_tag_value);
+            }
+            if inferred_label.is_none() {
+                inferred_label = sheet.label.as_deref().and_then(clean_classical_tag_value);
+            }
+            if inferred_catalog_no.is_none() {
+                inferred_catalog_no = sheet
+                    .catalog_no
+                    .as_deref()
+                    .and_then(clean_classical_tag_value);
+            }
+            if inferred_release_year.is_none() {
+                inferred_release_year = sheet.release_year;
             }
 
             let cue_path_str = sheet.cue_path.to_string_lossy().into_owned();
@@ -1807,6 +2076,18 @@ impl LibraryService {
                 if inferred_artist.is_none() {
                     inferred_artist = audio_meta.artist.clone();
                 }
+                if inferred_composer.is_none() {
+                    inferred_composer = audio_meta.composer.clone();
+                }
+                if inferred_label.is_none() {
+                    inferred_label = audio_meta.label.clone();
+                }
+                if inferred_catalog_no.is_none() {
+                    inferred_catalog_no = audio_meta.catalog_no.clone();
+                }
+                if inferred_release_year.is_none() {
+                    inferred_release_year = audio_meta.release_year;
+                }
 
                 let track_id = stable_md5_id(&format!(
                     "{}|{}|{}|{}",
@@ -1831,6 +2112,18 @@ impl LibraryService {
                     })
                     .or_else(|| audio_meta.artist.clone())
                     .unwrap_or_else(|| "Unknown Artist".to_string());
+                let track_composer = ct
+                    .composer
+                    .as_deref()
+                    .and_then(clean_classical_tag_value)
+                    .or_else(|| {
+                        sheet
+                            .composer
+                            .as_deref()
+                            .and_then(clean_classical_tag_value)
+                    })
+                    .or_else(|| audio_meta.composer.clone())
+                    .unwrap_or_default();
 
                 tracks.push(LocalTrack {
                     id: track_id,
@@ -1855,6 +2148,7 @@ impl LibraryService {
                     channels: audio_meta.channels,
                     bitrate_kbps: audio_meta.bitrate_kbps,
                     is_favorite: false,
+                    composer: track_composer,
                 });
             }
         }
@@ -1881,6 +2175,18 @@ impl LibraryService {
             if inferred_artist.is_none() {
                 inferred_artist = audio_meta.artist.clone();
             }
+            if inferred_composer.is_none() {
+                inferred_composer = audio_meta.composer.clone();
+            }
+            if inferred_label.is_none() {
+                inferred_label = audio_meta.label.clone();
+            }
+            if inferred_catalog_no.is_none() {
+                inferred_catalog_no = audio_meta.catalog_no.clone();
+            }
+            if inferred_release_year.is_none() {
+                inferred_release_year = audio_meta.release_year;
+            }
 
             let (fname_track_no, fname_title) = parse_filename_track_info(audio_path);
             let track_no = audio_meta
@@ -1893,6 +2199,7 @@ impl LibraryService {
                 .artist
                 .or_else(|| inferred_artist.clone())
                 .unwrap_or_else(|| "Unknown Artist".to_string());
+            let track_composer = audio_meta.composer.unwrap_or_default();
 
             let track_id = stable_md5_id(&format!("{}||0", normalize_path_key(audio_path)));
 
@@ -1915,6 +2222,7 @@ impl LibraryService {
                 channels: audio_meta.channels,
                 bitrate_kbps: audio_meta.bitrate_kbps,
                 is_favorite: false,
+                composer: track_composer,
             });
         }
 
@@ -1988,6 +2296,7 @@ impl LibraryService {
                             channels: 2,
                             bitrate_kbps: 5645,
                             is_favorite: false,
+                            ..Default::default()
                         });
                     }
                 }
@@ -2113,6 +2422,40 @@ impl LibraryService {
             .map(|a| a.added_at)
             .unwrap_or_else(|| Utc::now().timestamp());
 
+        let aggregated_composer = aggregate_track_composers(&tracks)
+            .or(inferred_composer)
+            .or_else(|| {
+                existing_album
+                    .as_ref()
+                    .map(|a| a.composer.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_default();
+        let album_label = inferred_label
+            .or_else(|| {
+                existing_album
+                    .as_ref()
+                    .map(|a| a.label.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_default();
+        let album_catalog_no = inferred_catalog_no
+            .or_else(|| {
+                existing_album
+                    .as_ref()
+                    .map(|a| a.catalog_no.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_default();
+        let album_release_year = inferred_release_year
+            .or_else(|| {
+                existing_album
+                    .as_ref()
+                    .map(|a| a.release_year)
+                    .filter(|&y| y > 0)
+            })
+            .unwrap_or(0);
+
         let album = LocalAlbum {
             id: album_id.clone(),
             title: album_title,
@@ -2127,6 +2470,10 @@ impl LibraryService {
             total_duration_secs,
             is_favorite,
             added_at,
+            composer: aggregated_composer,
+            label: album_label,
+            catalog_no: album_catalog_no,
+            release_year: album_release_year,
         };
 
         self.db.upsert_local_album(&album)?;
@@ -2265,13 +2612,9 @@ impl LibraryService {
         }
 
         if req.update_embedded_tags {
-            let patch = AudioTagPatch {
-                title: None,
-                artist: Some(artist.clone()),
-                album: Some(title.clone()),
-                track_no: None,
-                disc_no: None,
-            };
+            let mut patch = AudioTagPatch::default();
+            patch.artist = Some(artist.clone());
+            patch.album = Some(title.clone());
 
             let effective_paths: Vec<String> = if !track_path_updates.is_empty() {
                 track_path_updates.iter().map(|(_, fp, _)| fp.clone()).collect()
@@ -2297,7 +2640,7 @@ impl LibraryService {
             }
         }
 
-        match self.db.update_local_album_meta_and_folder(
+        let updated = match self.db.update_local_album_meta_and_folder(
             &album.id,
             &title,
             &artist,
@@ -2305,14 +2648,42 @@ impl LibraryService {
             new_cover_path.as_deref(),
             &track_path_updates,
         ) {
-            Ok(updated) => Ok(updated),
+            Ok(updated) => updated,
             Err(err) => {
                 if let Some((ref old_dir, ref new_dir)) = did_rename {
                     let _ = rename_dir_retry(new_dir, old_dir);
                 }
-                Err(err)
+                return Err(err);
             }
+        };
+
+        if req.composer.is_some()
+            || req.label.is_some()
+            || req.catalog_no.is_some()
+            || req.release_year.is_some()
+        {
+            let clean_composer = req
+                .composer
+                .as_deref()
+                .map(|s| decode_html_entities(s).trim().to_string());
+            let clean_label = req
+                .label
+                .as_deref()
+                .map(|s| decode_html_entities(s).trim().to_string());
+            let clean_catalog_no = req
+                .catalog_no
+                .as_deref()
+                .map(|s| decode_html_entities(s).trim().to_string());
+            return self.db.update_local_album_classical_fields_opt(
+                &album.id,
+                clean_composer.as_deref(),
+                clean_label.as_deref(),
+                clean_catalog_no.as_deref(),
+                req.release_year,
+            );
         }
+
+        Ok(updated)
     }
 
     // ========================================================================
@@ -3572,7 +3943,161 @@ fn build_probed_local_track(
         bitrate_kbps: audio_meta.bitrate_kbps,
         is_favorite: false,
         cover_path: folder_cover.map(str::to_string),
+        composer: audio_meta.composer.unwrap_or_default(),
     }
+}
+
+fn aggregate_track_composers(tracks: &[LocalTrack]) -> Option<String> {
+    let mut unique: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for track in tracks {
+        for part in track.composer.split([';', '；']) {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if seen.insert(trimmed.to_lowercase()) {
+                unique.push(trimmed.to_string());
+                if unique.len() >= 4 {
+                    return Some(unique.join("; "));
+                }
+            }
+        }
+    }
+    if unique.is_empty() {
+        None
+    } else {
+        Some(unique.join("; "))
+    }
+}
+
+/// Fast, read-only background backfill for pre-v11.0 local albums that have no classical/label/
+/// catalog/year metadata yet. Inspects the first track's file and optional `.cue` sheet on disk
+/// (capped cleanly per invocation) and updates ONLY empty fields without overwriting any existing
+/// or user-edited values.
+pub fn backfill_classical_metadata_from_disk(db: &Database) -> AppResult<u32> {
+    const MAX_BACKFILL_ALBUMS: usize = 500;
+
+    let albums = db.list_local_albums(None, None, false)?;
+    let mut updated_albums: u32 = 0;
+    let mut inspected: usize = 0;
+
+    for album in albums {
+        if !album.composer.trim().is_empty()
+            || !album.label.trim().is_empty()
+            || !album.catalog_no.trim().is_empty()
+            || album.release_year > 0
+        {
+            continue;
+        }
+        if inspected >= MAX_BACKFILL_ALBUMS {
+            break;
+        }
+        inspected += 1;
+
+        let tracks = db.get_album_tracks(&album.id)?;
+        let Some(first_track) = tracks.first() else {
+            continue;
+        };
+
+        let mut cue_composer: Option<String> = None;
+        let mut cue_label: Option<String> = None;
+        let mut cue_catalog_no: Option<String> = None;
+        let mut cue_release_year: Option<u32> = None;
+        let mut cue_track_composers: HashMap<(u32, u32), String> = HashMap::new();
+
+        if let Some(cue_str) = first_track.cue_path.as_deref().filter(|s| {
+            !s.trim().is_empty()
+                && crate::audio::sacd_iso::parse_sacd_track_uri(Some(s)).is_none()
+        }) {
+            let cue_path = Path::new(cue_str);
+            if cue_path.is_file() {
+                if let Ok(raw_bytes) = fs::read(cue_path) {
+                    let decoded = decode_cue_bytes(&raw_bytes);
+                    let cue_dir = cue_path.parent().unwrap_or_else(|| Path::new("."));
+                    if let Ok(sheet) = parse_cue_str(&decoded, cue_path, cue_dir) {
+                        cue_composer = sheet.composer.as_deref().and_then(clean_classical_tag_value);
+                        cue_label = sheet.label.as_deref().and_then(clean_classical_tag_value);
+                        cue_catalog_no = sheet
+                            .catalog_no
+                            .as_deref()
+                            .and_then(clean_classical_tag_value);
+                        cue_release_year = sheet.release_year;
+                        for ct in &sheet.tracks {
+                            if let Some(tc) = ct.composer.as_deref().and_then(clean_classical_tag_value) {
+                                cue_track_composers.insert((ct.disc_no, ct.track_no), tc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let first_path = Path::new(&first_track.file_path);
+        let is_iso = first_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("iso"));
+        let probed_opt = if !is_iso && first_path.is_file() {
+            Some(probe_audio_file(first_path, false))
+        } else {
+            None
+        };
+
+        let composer = cue_composer
+            .or_else(|| probed_opt.as_ref().and_then(|m| m.composer.clone()))
+            .unwrap_or_default();
+        let label = cue_label
+            .or_else(|| probed_opt.as_ref().and_then(|m| m.label.clone()))
+            .unwrap_or_default();
+        let catalog_no = cue_catalog_no
+            .or_else(|| probed_opt.as_ref().and_then(|m| m.catalog_no.clone()))
+            .unwrap_or_default();
+        let release_year = cue_release_year
+            .or_else(|| probed_opt.as_ref().and_then(|m| m.release_year))
+            .unwrap_or(0);
+
+        if !composer.is_empty()
+            || !label.is_empty()
+            || !catalog_no.is_empty()
+            || release_year > 0
+        {
+            db.update_album_classical_metadata(
+                &album.id,
+                &composer,
+                &label,
+                &catalog_no,
+                release_year,
+            )?;
+            updated_albums = updated_albums.saturating_add(1);
+        }
+
+        let first_file_key = normalize_path_key(first_path);
+        let probed_composer = probed_opt
+            .as_ref()
+            .and_then(|m| m.composer.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        for (idx, track) in tracks.iter().enumerate() {
+            if !track.composer.trim().is_empty() {
+                continue;
+            }
+            if let Some(tc) = cue_track_composers.get(&(track.disc_no, track.track_no)) {
+                db.update_track_composer(&track.id, tc)?;
+            } else if (idx == 0 || normalize_path_key(Path::new(&track.file_path)) == first_file_key)
+                && probed_composer.is_some()
+            {
+                if let Some(pc) = probed_composer {
+                    db.update_track_composer(&track.id, pc)?;
+                }
+            } else if track.cue_path.is_some() && !composer.is_empty() {
+                db.update_track_composer(&track.id, &composer)?;
+            }
+        }
+    }
+
+    Ok(updated_albums)
 }
 
 fn probe_direct_audio_tracks_in_dir(dir: &Path) -> Vec<LocalTrack> {
@@ -4604,6 +5129,7 @@ mod scanner_meta_and_cover_tests {
             rename_folder: true,
             new_folder_name: Some("Existing Sibling".to_string()),
             update_embedded_tags: false,
+            ..Default::default()
         });
         assert!(collision_err.is_err());
         assert!(old_dir.is_dir());
@@ -4617,6 +5143,7 @@ mod scanner_meta_and_cover_tests {
                 rename_folder: true,
                 new_folder_name: Some("WENDY - 웬디 - Cerulean Verge [FLAC_96kHz_24bit]".to_string()),
                 update_embedded_tags: true,
+                ..Default::default()
             })
             .unwrap();
 
@@ -4979,13 +5506,12 @@ mod scanner_meta_and_cover_tests {
         let flac_sacd = edition_sacd.join("01 - Hotel California.flac");
         make_minimal_flac(&flac_jp);
         make_minimal_flac(&flac_sacd);
-        let shared_tags = AudioTagPatch {
-            title: Some("Hotel California".to_string()),
-            artist: Some("Eagles".to_string()),
-            album: Some("Hotel California".to_string()),
-            track_no: Some(1),
-            disc_no: Some(1),
-        };
+        let mut shared_tags = AudioTagPatch::default();
+        shared_tags.title = Some("Hotel California".to_string());
+        shared_tags.artist = Some("Eagles".to_string());
+        shared_tags.album = Some("Hotel California".to_string());
+        shared_tags.track_no = Some(1);
+        shared_tags.disc_no = Some(1);
         let _ = write_audio_tags(&flac_jp, &shared_tags);
         let _ = write_audio_tags(&flac_sacd, &shared_tags);
 
@@ -5242,5 +5768,253 @@ FILE "CDImage.wav" WAVE
         assert_eq!(unindexed_playable[0].format, "FLAC");
         assert_eq!(unindexed_playable[0].sample_rate, 96_000);
         assert_eq!(unindexed_playable[0].bit_depth, 24);
+    }
+
+    fn make_flac_with_vorbis_comments(path: &Path, comments: &[(&str, &str)]) {
+        let mut vc = Vec::new();
+        let vendor = b"HiResDeskTest";
+        vc.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        vc.extend_from_slice(vendor);
+        vc.extend_from_slice(&(comments.len() as u32).to_le_bytes());
+        for (k, v) in comments {
+            let entry = format!("{k}={v}");
+            let eb = entry.as_bytes();
+            vc.extend_from_slice(&(eb.len() as u32).to_le_bytes());
+            vc.extend_from_slice(eb);
+        }
+
+        let mut buf = Vec::with_capacity(64 + 4 + vc.len());
+        buf.extend_from_slice(b"fLaC");
+        // STREAMINFO (not last: 0x00)
+        buf.push(0x00);
+        buf.extend_from_slice(&[0x00, 0x00, 34]);
+        buf.extend_from_slice(&4096u16.to_be_bytes());
+        buf.extend_from_slice(&4096u16.to_be_bytes());
+        buf.extend_from_slice(&[0u8; 6]);
+        let packed: u64 =
+            ((96_000u64 & 0xF_FFFF) << 44) | (1u64 << 41) | ((23u64 & 0x1F) << 36) | 96_000;
+        buf.extend_from_slice(&packed.to_be_bytes());
+        buf.extend_from_slice(&[0u8; 16]);
+        // VORBIS_COMMENT (last: 0x84)
+        let vc_len = vc.len() as u32;
+        buf.push(0x84);
+        buf.push(((vc_len >> 16) & 0xFF) as u8);
+        buf.push(((vc_len >> 8) & 0xFF) as u8);
+        buf.push((vc_len & 0xFF) as u8);
+        buf.extend_from_slice(&vc);
+
+        fs::write(path, &buf).unwrap();
+    }
+
+    fn make_dsf_with_classical_id3v23(
+        path: &Path,
+        title: &str,
+        artist: &str,
+        album: &str,
+        composer: &str,
+        publisher: &str,
+        catalog_no: &str,
+        year: &str,
+    ) {
+        let mut frames = Vec::new();
+        let push_text = |out: &mut Vec<u8>, id: &[u8; 4], val: &str| {
+            let payload_len = 1 + val.len();
+            out.extend_from_slice(id);
+            out.extend_from_slice(&(payload_len as u32).to_be_bytes());
+            out.extend_from_slice(&[0x00, 0x00]);
+            out.push(0x00); // ISO-8859-1
+            out.extend_from_slice(val.as_bytes());
+        };
+        push_text(&mut frames, b"TIT2", title);
+        push_text(&mut frames, b"TPE1", artist);
+        push_text(&mut frames, b"TALB", album);
+        push_text(&mut frames, b"TCOM", composer);
+        push_text(&mut frames, b"TPUB", publisher);
+        push_text(&mut frames, b"TYER", year);
+
+        // TXXX:CATALOGNUMBER
+        let desc = b"CATALOGNUMBER";
+        let txxx_len = 1 + desc.len() + 1 + catalog_no.len();
+        frames.extend_from_slice(b"TXXX");
+        frames.extend_from_slice(&(txxx_len as u32).to_be_bytes());
+        frames.extend_from_slice(&[0x00, 0x00]);
+        frames.push(0x00);
+        frames.extend_from_slice(desc);
+        frames.push(0x00);
+        frames.extend_from_slice(catalog_no.as_bytes());
+
+        let body_len = frames.len() as u32;
+        let syncsafe = [
+            ((body_len >> 21) & 0x7F) as u8,
+            ((body_len >> 14) & 0x7F) as u8,
+            ((body_len >> 7) & 0x7F) as u8,
+            (body_len & 0x7F) as u8,
+        ];
+        let mut id3 = Vec::with_capacity(10 + frames.len());
+        id3.extend_from_slice(b"ID3");
+        id3.extend_from_slice(&[0x03, 0x00, 0x00]);
+        id3.extend_from_slice(&syncsafe);
+        id3.extend_from_slice(&frames);
+
+        let metadata_pointer: u64 = 28 + 52 + 12;
+        let total_size = metadata_pointer + (id3.len() as u64);
+        let sample_rate: u32 = 2_822_400;
+        let sample_count: u64 = (sample_rate as u64) * 60;
+
+        let mut dsf = Vec::with_capacity(total_size as usize);
+        dsf.extend_from_slice(b"DSD ");
+        dsf.extend_from_slice(&28u64.to_le_bytes());
+        dsf.extend_from_slice(&total_size.to_le_bytes());
+        dsf.extend_from_slice(&metadata_pointer.to_le_bytes());
+
+        dsf.extend_from_slice(b"fmt ");
+        dsf.extend_from_slice(&52u64.to_le_bytes());
+        dsf.extend_from_slice(&1u32.to_le_bytes());
+        dsf.extend_from_slice(&0u32.to_le_bytes());
+        dsf.extend_from_slice(&2u32.to_le_bytes());
+        dsf.extend_from_slice(&2u32.to_le_bytes());
+        dsf.extend_from_slice(&sample_rate.to_le_bytes());
+        dsf.extend_from_slice(&1u32.to_le_bytes());
+        dsf.extend_from_slice(&sample_count.to_le_bytes());
+        dsf.extend_from_slice(&4096u32.to_le_bytes());
+        dsf.extend_from_slice(&0u32.to_le_bytes());
+
+        dsf.extend_from_slice(b"data");
+        dsf.extend_from_slice(&12u64.to_le_bytes());
+        dsf.extend_from_slice(&id3);
+
+        fs::write(path, &dsf).unwrap();
+    }
+
+    #[test]
+    fn v11_classical_metadata_extraction_flac_dsf_cue_and_backfill() {
+        let tmp = TempDir::new().unwrap();
+        let db = Database::new_in_memory().unwrap();
+        let lib = LibraryService::with_covers_dir(db.clone(), tmp.path().join("covers"));
+
+        // 1. FLAC with VorbisComments (COMPOSER, ORGANIZATION, CATALOGNUMBER, DATE)
+        let flac_dir = tmp.path().join("Keith Jarrett - The Koln Concert");
+        fs::create_dir_all(&flac_dir).unwrap();
+        let flac_file = flac_dir.join("01 - Part I.flac");
+        make_flac_with_vorbis_comments(
+            &flac_file,
+            &[
+                ("TITLE", "Part I"),
+                ("ARTIST", "Keith Jarrett"),
+                ("ALBUM", "The Koln Concert"),
+                ("COMPOSER", "Keith Jarrett"),
+                ("ORGANIZATION", "ECM Records"),
+                ("CATALOGNUMBER", "ECM 1064/65"),
+                ("DATE", "1975-01-24"),
+            ],
+        );
+
+        let probed_flac = probe_audio_file(&flac_file, false);
+        assert_eq!(probed_flac.composer.as_deref(), Some("Keith Jarrett"));
+        assert_eq!(probed_flac.label.as_deref(), Some("ECM Records"));
+        assert_eq!(probed_flac.catalog_no.as_deref(), Some("ECM 1064/65"));
+        assert_eq!(probed_flac.release_year, Some(1975));
+
+        // 2. Sony DSF with trailing ID3v2.3 (TCOM, TPUB, TXXX:CATALOGNUMBER, TYER)
+        let dsf_dir = tmp.path().join("Karajan - Mahler 5");
+        fs::create_dir_all(&dsf_dir).unwrap();
+        let dsf_file = dsf_dir.join("01 - Trauermarsch.dsf");
+        make_dsf_with_classical_id3v23(
+            &dsf_file,
+            "I. Trauermarsch",
+            "Berliner Philharmoniker",
+            "Symphony No. 5",
+            "Gustav Mahler",
+            "Deutsche Grammophon",
+            "DG 477 5569",
+            "1973",
+        );
+
+        let probed_dsf = probe_audio_file(&dsf_file, false);
+        assert_eq!(probed_dsf.composer.as_deref(), Some("Gustav Mahler"));
+        assert_eq!(probed_dsf.label.as_deref(), Some("Deutsche Grammophon"));
+        assert_eq!(probed_dsf.catalog_no.as_deref(), Some("DG 477 5569"));
+        assert_eq!(probed_dsf.release_year, Some(1973));
+
+        // 3. CUE sheet with REM COMPOSER / REM LABEL / REM CATALOGNUMBER / REM DATE + track SONGWRITER
+        let cue_dir = tmp.path().join("Miles Davis - Kind of Blue");
+        fs::create_dir_all(&cue_dir).unwrap();
+        let cue_flac = cue_dir.join("KindOfBlue.flac");
+        make_minimal_flac(&cue_flac);
+        let cue_text = r#"REM COMPOSER "Miles Davis"
+REM LABEL "Columbia / Blue Note"
+REM CATALOGNUMBER "CS 8163"
+REM DATE 1959
+PERFORMER "Miles Davis"
+TITLE "Kind of Blue"
+FILE "KindOfBlue.flac" WAVE
+  TRACK 01 AUDIO
+    TITLE "So What"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE "Blue in Green"
+    SONGWRITER "Bill Evans"
+    INDEX 01 00:00:30
+"#;
+        fs::write(cue_dir.join("KindOfBlue.cue"), cue_text).unwrap();
+
+        let scanned = lib.scan_album_folder(tmp.path()).unwrap();
+        assert_eq!(scanned.len(), 3);
+
+        let ecm_alb = db.list_local_albums(None, Some("ECM"), false).unwrap();
+        assert_eq!(ecm_alb.len(), 1);
+        assert_eq!(ecm_alb[0].label, "ECM Records");
+        assert_eq!(ecm_alb[0].catalog_no, "ECM 1064/65");
+        assert_eq!(ecm_alb[0].release_year, 1975);
+        assert_eq!(ecm_alb[0].composer, "Keith Jarrett");
+
+        let dg_alb = db.list_local_albums(None, Some("Mahler"), false).unwrap();
+        assert_eq!(dg_alb.len(), 1);
+        assert_eq!(dg_alb[0].label, "Deutsche Grammophon");
+        assert_eq!(dg_alb[0].catalog_no, "DG 477 5569");
+        assert_eq!(dg_alb[0].release_year, 1973);
+
+        let kob_alb = db.list_local_albums(None, Some("1959"), false).unwrap();
+        assert_eq!(kob_alb.len(), 1);
+        assert_eq!(kob_alb[0].composer, "Miles Davis; Bill Evans");
+        let kob_tracks = db.get_album_tracks(&kob_alb[0].id).unwrap();
+        assert_eq!(kob_tracks[0].composer, "Miles Davis");
+        assert_eq!(kob_tracks[1].composer, "Bill Evans");
+
+        // 4. Test `backfill_classical_metadata_from_disk` on legacy empty album without touching user-edited album
+        let legacy_id = ecm_alb[0].id.clone();
+        let user_edited_id = dg_alb[0].id.clone();
+        db.with_transaction(|tx| {
+            tx.execute(
+                "UPDATE local_albums SET composer = '', label = '', catalog_no = '', release_year = 0 WHERE id = ?1",
+                rusqlite::params![legacy_id],
+            )?;
+            tx.execute(
+                "UPDATE local_tracks SET composer = '' WHERE album_id = ?1",
+                rusqlite::params![legacy_id],
+            )?;
+            tx.execute(
+                "UPDATE local_albums SET label = 'User Custom DG' WHERE id = ?1",
+                rusqlite::params![user_edited_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let backfilled_count = backfill_classical_metadata_from_disk(&db).unwrap();
+        assert_eq!(backfilled_count, 1);
+
+        let restored = db.get_local_album(&legacy_id).unwrap().unwrap();
+        assert_eq!(restored.composer, "Keith Jarrett");
+        assert_eq!(restored.label, "ECM Records");
+        assert_eq!(restored.catalog_no, "ECM 1064/65");
+        assert_eq!(restored.release_year, 1975);
+        assert_eq!(
+            db.get_album_tracks(&legacy_id).unwrap()[0].composer,
+            "Keith Jarrett"
+        );
+
+        let preserved = db.get_local_album(&user_edited_id).unwrap().unwrap();
+        assert_eq!(preserved.label, "User Custom DG");
     }
 }

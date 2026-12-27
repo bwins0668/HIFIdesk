@@ -249,6 +249,7 @@ fn make_track(
         bitrate_kbps: 2_304,
         is_favorite: false,
         cover_path: None,
+        ..Default::default()
     }
 }
 
@@ -1173,6 +1174,7 @@ fn test_database_album_play_stats_roundtrip_and_cleanup() {
             total_duration_secs: 240.0,
             is_favorite: false,
             added_at: now,
+            ..Default::default()
         };
 
         db.upsert_local_album(&make_album("alb-older", "Older Master", r"D:\Lib\Older"))

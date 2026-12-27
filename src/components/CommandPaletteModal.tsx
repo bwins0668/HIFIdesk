@@ -789,15 +789,23 @@ export const CommandPaletteModal: React.FC = () => {
     if (tokens.length > 0) {
       // 1. Local Albums (instant client-side match on localAlbums, top 6)
       const matchedLocalAlbums = localAlbums
-        .map((album) => ({
-          album,
-          score: computeMatchScore(tokens, [
-            album.title,
-            album.artist,
-            album.formatBadge,
-            album.folderPath,
-          ]),
-        }))
+        .map((album) => {
+          const yearStr =
+            album.releaseYear && album.releaseYear > 0 ? String(album.releaseYear) : '';
+          return {
+            album,
+            score: computeMatchScore(tokens, [
+              album.title,
+              album.artist,
+              album.composer,
+              album.label,
+              album.catalogNo,
+              yearStr,
+              album.formatBadge,
+              album.folderPath,
+            ]),
+          };
+        })
         .filter((item) => item.score >= 0)
         .sort((a, b) => b.score - a.score || b.album.addedAt - a.album.addedAt)
         .slice(0, 6);
@@ -807,27 +815,51 @@ export const CommandPaletteModal: React.FC = () => {
           id: 'local-albums',
           title: '本地专辑',
           countLabel: `${matchedLocalAlbums.length}`,
-          items: matchedLocalAlbums.map(({ album }) => ({
-            id: `local-album:${album.id}`,
-            kind: 'local-album',
-            title: album.title,
-            subtitle: album.artist || '未知艺人',
-            coverSrc: resolveCoverSrc(album.coverPath, album.coverUpdatedAt),
-            icon: Disc3,
-            metaPrimary: formatAudioSpec(album.sampleRate, album.bitDepth, album.formatBadge),
-            metaSecondary: `${album.trackCount} 首`,
-            onSelect: () => {
-              closePalette();
-              void playAlbum(album.id);
-            },
-            secondaryAction: {
-              label: '曲库',
-              onClick: () => {
+          items: matchedLocalAlbums.map(({ album }) => {
+            const labelText = album.label?.trim() || '';
+            const yearText =
+              album.releaseYear && album.releaseYear > 0 ? String(album.releaseYear) : '';
+            const catalogText = album.catalogNo?.trim() || '';
+            const composerText = album.composer?.trim() || '';
+            const subtitleParts: string[] = [album.artist || '未知艺人'];
+            if (labelText) subtitleParts.push(labelText);
+            if (yearText) subtitleParts.push(yearText);
+            if (
+              catalogText &&
+              !labelText.toLowerCase().includes(catalogText.toLowerCase()) &&
+              tokens.some((tok) => catalogText.toLowerCase().includes(tok))
+            ) {
+              subtitleParts.push(catalogText);
+            }
+            if (
+              composerText &&
+              composerText.toLowerCase() !== (album.artist || '').trim().toLowerCase() &&
+              tokens.some((tok) => composerText.toLowerCase().includes(tok))
+            ) {
+              subtitleParts.push(composerText);
+            }
+            return {
+              id: `local-album:${album.id}`,
+              kind: 'local-album',
+              title: album.title,
+              subtitle: subtitleParts.join(' · '),
+              coverSrc: resolveCoverSrc(album.coverPath, album.coverUpdatedAt),
+              icon: Disc3,
+              metaPrimary: formatAudioSpec(album.sampleRate, album.bitDepth, album.formatBadge),
+              metaSecondary: `${album.trackCount} 首`,
+              onSelect: () => {
                 closePalette();
-                setWorkspace('library');
+                void playAlbum(album.id);
               },
-            },
-          })),
+              secondaryAction: {
+                label: '曲库',
+                onClick: () => {
+                  closePalette();
+                  setWorkspace('library');
+                },
+              },
+            };
+          }),
         });
       }
 

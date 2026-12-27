@@ -558,6 +558,7 @@ mod tests {
             bitrate_kbps: 2_304,
             is_favorite: false,
             cover_path: None,
+            ..Default::default()
         }
     }
 

@@ -159,7 +159,11 @@ impl Database {
                 track_count INTEGER NOT NULL DEFAULT 0,
                 total_duration_secs REAL NOT NULL DEFAULT 0.0,
                 is_favorite INTEGER NOT NULL DEFAULT 0,
-                added_at INTEGER NOT NULL
+                added_at INTEGER NOT NULL,
+                composer TEXT NOT NULL DEFAULT '',
+                label TEXT NOT NULL DEFAULT '',
+                catalog_no TEXT NOT NULL DEFAULT '',
+                release_year INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS cover_fetch_attempts (
@@ -186,7 +190,8 @@ impl Database {
                 bit_depth INTEGER NOT NULL DEFAULT 0,
                 channels INTEGER NOT NULL DEFAULT 2,
                 bitrate_kbps INTEGER NOT NULL DEFAULT 0,
-                is_favorite INTEGER NOT NULL DEFAULT 0
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                composer TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_local_tracks_album ON local_tracks(album_id, disc_no, track_no);
             CREATE INDEX IF NOT EXISTS idx_local_tracks_path ON local_tracks(file_path);
@@ -312,6 +317,19 @@ impl Database {
             )?;
         }
 
+        let add_column_if_missing =
+            |cols: &std::collections::HashSet<String>, col_name: &str, alter_sql: &str| -> AppResult<()> {
+                if !cols.contains(col_name) {
+                    if let Err(err) = conn.execute(alter_sql, []) {
+                        let msg = err.to_string().to_ascii_lowercase();
+                        if !msg.contains("duplicate column") {
+                            return Err(err.into());
+                        }
+                    }
+                }
+                Ok(())
+            };
+
         let mut album_cols = std::collections::HashSet::new();
         {
             let mut stmt = conn.prepare("PRAGMA table_info(local_albums)")?;
@@ -320,17 +338,54 @@ impl Database {
                 album_cols.insert(col);
             }
         }
-        if !album_cols.contains("cover_updated_at") {
-            if let Err(err) = conn.execute(
-                "ALTER TABLE local_albums ADD COLUMN cover_updated_at INTEGER NOT NULL DEFAULT 0",
-                [],
-            ) {
-                let msg = err.to_string().to_ascii_lowercase();
-                if !msg.contains("duplicate column") {
-                    return Err(err.into());
-                }
+        add_column_if_missing(
+            &album_cols,
+            "cover_updated_at",
+            "ALTER TABLE local_albums ADD COLUMN cover_updated_at INTEGER NOT NULL DEFAULT 0",
+        )?;
+        add_column_if_missing(
+            &album_cols,
+            "composer",
+            "ALTER TABLE local_albums ADD COLUMN composer TEXT NOT NULL DEFAULT ''",
+        )?;
+        add_column_if_missing(
+            &album_cols,
+            "label",
+            "ALTER TABLE local_albums ADD COLUMN label TEXT NOT NULL DEFAULT ''",
+        )?;
+        add_column_if_missing(
+            &album_cols,
+            "catalog_no",
+            "ALTER TABLE local_albums ADD COLUMN catalog_no TEXT NOT NULL DEFAULT ''",
+        )?;
+        add_column_if_missing(
+            &album_cols,
+            "release_year",
+            "ALTER TABLE local_albums ADD COLUMN release_year INTEGER NOT NULL DEFAULT 0",
+        )?;
+
+        let mut track_cols = std::collections::HashSet::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(local_tracks)")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for col in rows.flatten() {
+                track_cols.insert(col);
             }
         }
+        add_column_if_missing(
+            &track_cols,
+            "composer",
+            "ALTER TABLE local_tracks ADD COLUMN composer TEXT NOT NULL DEFAULT ''",
+        )?;
+
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_local_albums_composer
+                ON local_albums(composer COLLATE NOCASE);
+             CREATE INDEX IF NOT EXISTS idx_local_albums_label
+                ON local_albums(label COLLATE NOCASE);
+             CREATE INDEX IF NOT EXISTS idx_local_albums_year
+                ON local_albums(release_year);",
+        )?;
 
         crate::audio::history::ensure_play_stats_schema(&conn)?;
         conn.execute_batch(
@@ -339,6 +394,17 @@ impl Database {
         )?;
 
         Ok(())
+    }
+
+    pub fn with_transaction<T, F>(&self, f: F) -> AppResult<T>
+    where
+        F: FnOnce(&rusqlite::Transaction<'_>) -> AppResult<T>,
+    {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let result = f(&tx)?;
+        tx.commit()?;
+        Ok(result)
     }
 
     // -------------------------------------------------------------------------
@@ -721,8 +787,8 @@ impl Database {
             INSERT INTO local_albums (
                 id, title, artist, format_badge, sample_rate, bit_depth,
                 cover_path, cover_updated_at, folder_path, track_count, total_duration_secs,
-                is_favorite, added_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                is_favorite, added_at, composer, label, catalog_no, release_year
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
             ON CONFLICT(folder_path) DO UPDATE SET
                 title = excluded.title,
                 artist = excluded.artist,
@@ -737,7 +803,11 @@ impl Database {
                     ELSE local_albums.cover_updated_at
                 END,
                 track_count = excluded.track_count,
-                total_duration_secs = excluded.total_duration_secs
+                total_duration_secs = excluded.total_duration_secs,
+                composer = CASE WHEN excluded.composer != '' THEN excluded.composer ELSE local_albums.composer END,
+                label = CASE WHEN excluded.label != '' THEN excluded.label ELSE local_albums.label END,
+                catalog_no = CASE WHEN excluded.catalog_no != '' THEN excluded.catalog_no ELSE local_albums.catalog_no END,
+                release_year = CASE WHEN excluded.release_year > 0 THEN excluded.release_year ELSE local_albums.release_year END
             "#,
             params![
                 album.id,
@@ -753,6 +823,10 @@ impl Database {
                 album.total_duration_secs,
                 if album.is_favorite { 1 } else { 0 },
                 album.added_at,
+                album.composer.trim(),
+                album.label.trim(),
+                album.catalog_no.trim(),
+                album.release_year as i64,
             ],
         )?;
         Ok(())
@@ -763,6 +837,7 @@ impl Database {
         let bd: i64 = row.get(5)?;
         let tc: i64 = row.get(9)?;
         let fav: i64 = row.get(11)?;
+        let release_year: i64 = row.get(16)?;
         Ok(LocalAlbum {
             id: row.get(0)?,
             title: row.get(1)?,
@@ -777,6 +852,10 @@ impl Database {
             total_duration_secs: row.get(10)?,
             is_favorite: fav != 0,
             added_at: row.get(12)?,
+            composer: row.get(13)?,
+            label: row.get(14)?,
+            catalog_no: row.get(15)?,
+            release_year: release_year.max(0) as u32,
         })
     }
 
@@ -786,7 +865,7 @@ impl Database {
             .query_row(
                 "SELECT id, title, artist, format_badge, sample_rate, bit_depth,
                         cover_path, cover_updated_at, folder_path, track_count, total_duration_secs,
-                        is_favorite, added_at
+                        is_favorite, added_at, composer, label, catalog_no, release_year
                  FROM local_albums WHERE id = ?1",
                 params![id],
                 Self::row_to_album,
@@ -801,7 +880,7 @@ impl Database {
             .query_row(
                 "SELECT id, title, artist, format_badge, sample_rate, bit_depth,
                         cover_path, cover_updated_at, folder_path, track_count, total_duration_secs,
-                        is_favorite, added_at
+                        is_favorite, added_at, composer, label, catalog_no, release_year
                  FROM local_albums WHERE folder_path = ?1",
                 params![folder_path],
                 Self::row_to_album,
@@ -820,7 +899,7 @@ impl Database {
         let mut sql = String::from(
             "SELECT id, title, artist, format_badge, sample_rate, bit_depth,
                     cover_path, cover_updated_at, folder_path, track_count, total_duration_secs,
-                    is_favorite, added_at
+                    is_favorite, added_at, composer, label, catalog_no, release_year
              FROM local_albums WHERE 1=1",
         );
         let mut bind_values: Vec<String> = Vec::new();
@@ -834,12 +913,15 @@ impl Database {
         }
         if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
             let pattern = format!("%{}%", q.to_lowercase());
-            bind_values.push(pattern.clone());
-            let idx1 = bind_values.len();
             bind_values.push(pattern);
-            let idx2 = bind_values.len();
+            let idx = bind_values.len();
             sql.push_str(&format!(
-                " AND (LOWER(title) LIKE ?{idx1} OR LOWER(artist) LIKE ?{idx2})"
+                " AND (LOWER(title) LIKE ?{idx}
+                      OR LOWER(artist) LIKE ?{idx}
+                      OR LOWER(composer) LIKE ?{idx}
+                      OR LOWER(label) LIKE ?{idx}
+                      OR LOWER(catalog_no) LIKE ?{idx}
+                      OR (release_year > 0 AND CAST(release_year AS TEXT) LIKE ?{idx}))"
             ));
         }
         sql.push_str(" ORDER BY added_at DESC, title COLLATE NOCASE ASC");
@@ -853,6 +935,104 @@ impl Database {
             albums.push(row?);
         }
         Ok(albums)
+    }
+
+    pub fn update_album_classical_metadata(
+        &self,
+        album_id: &str,
+        composer: &str,
+        label: &str,
+        catalog_no: &str,
+        release_year: u32,
+    ) -> AppResult<()> {
+        let comp = composer.trim();
+        let lbl = label.trim();
+        let cat = catalog_no.trim();
+        if comp.is_empty() && lbl.is_empty() && cat.is_empty() && release_year == 0 {
+            return Ok(());
+        }
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE local_albums
+             SET composer = CASE WHEN ?2 != '' THEN ?2 ELSE composer END,
+                 label = CASE WHEN ?3 != '' THEN ?3 ELSE label END,
+                 catalog_no = CASE WHEN ?4 != '' THEN ?4 ELSE catalog_no END,
+                 release_year = CASE WHEN ?5 > 0 THEN ?5 ELSE release_year END
+             WHERE id = ?1",
+            params![album_id, comp, lbl, cat, release_year as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_local_album_classical_fields_opt(
+        &self,
+        album_id: &str,
+        composer: Option<&str>,
+        label: Option<&str>,
+        catalog_no: Option<&str>,
+        release_year: Option<u32>,
+    ) -> AppResult<LocalAlbum> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        let existing: Option<(String, String, String, i64)> = tx
+            .query_row(
+                "SELECT composer, label, catalog_no, release_year FROM local_albums WHERE id = ?1",
+                params![album_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((old_composer, old_label, old_catalog_no, old_release_year)) = existing else {
+            return Err(AppError::NotFound(format!("Album {album_id} not found")));
+        };
+
+        let next_composer = composer
+            .map(|s| s.trim().to_string())
+            .unwrap_or(old_composer);
+        let next_label = label.map(|s| s.trim().to_string()).unwrap_or(old_label);
+        let next_catalog_no = catalog_no
+            .map(|s| s.trim().to_string())
+            .unwrap_or(old_catalog_no);
+        let next_release_year = release_year
+            .map(|y| y as i64)
+            .unwrap_or(old_release_year);
+
+        tx.execute(
+            "UPDATE local_albums
+             SET composer = ?2, label = ?3, catalog_no = ?4, release_year = ?5
+             WHERE id = ?1",
+            params![
+                album_id,
+                next_composer,
+                next_label,
+                next_catalog_no,
+                next_release_year,
+            ],
+        )?;
+
+        let updated = tx.query_row(
+            "SELECT id, title, artist, format_badge, sample_rate, bit_depth,
+                    cover_path, cover_updated_at, folder_path, track_count, total_duration_secs,
+                    is_favorite, added_at, composer, label, catalog_no, release_year
+             FROM local_albums WHERE id = ?1",
+            params![album_id],
+            Self::row_to_album,
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn update_track_composer(&self, track_id: &str, composer: &str) -> AppResult<()> {
+        let clean = composer.trim();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE local_tracks SET composer = ?2 WHERE id = ?1",
+            params![track_id, clean],
+        )?;
+        Ok(())
     }
 
     pub fn update_local_album_cover(
@@ -979,7 +1159,7 @@ impl Database {
         let updated = tx.query_row(
             "SELECT id, title, artist, format_badge, sample_rate, bit_depth,
                     cover_path, cover_updated_at, folder_path, track_count, total_duration_secs,
-                    is_favorite, added_at
+                    is_favorite, added_at, composer, label, catalog_no, release_year
              FROM local_albums WHERE id = ?1",
             params![album_id],
             Self::row_to_album,
@@ -1313,6 +1493,29 @@ impl Database {
         Ok(clamped)
     }
 
+    pub fn list_all_lyric_offsets(&self) -> AppResult<Vec<(String, i64, i64)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT track_key, offset_ms, updated_at
+             FROM track_lyric_offsets
+             WHERE offset_ms != 0
+             ORDER BY updated_at DESC, track_key ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let raw_offset: i64 = row.get(1)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                raw_offset.clamp(-30_000, 30_000),
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub fn get_lyrics_cache_entry(
         &self,
         lookup_key: &str,
@@ -1420,21 +1623,66 @@ impl Database {
         Ok(next)
     }
 
+    fn normalize_track_path_key(raw_path: &str) -> String {
+        let trimmed = raw_path.trim();
+        let stripped = trimmed
+            .strip_prefix(r"\\?\UNC\")
+            .map(|rest| format!(r"\\{rest}"))
+            .unwrap_or_else(|| trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed).to_string());
+        let unified = stripped.replace('\\', "/");
+        let trimmed_end = if unified.len() > 3 {
+            unified.trim_end_matches('/')
+        } else {
+            unified.as_str()
+        };
+        if cfg!(target_os = "windows") {
+            trimmed_end.to_lowercase()
+        } else {
+            trimmed_end.to_string()
+        }
+    }
+
     pub fn replace_album_tracks(&self, album_id: &str, tracks: &[LocalTrack]) -> AppResult<()> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
 
-        // Preserve favorite status & playlist memberships by track ID across rescans
+        // Preserve track IDs across path renames/swaps (via `(normalize_path_key(file_path), start_centis)`),
+        // along with favorite status, composers, playlist links, play stats, and lyric offsets.
         let mut prev_favs: HashMap<String, bool> = HashMap::new();
+        let mut prev_composers: HashMap<String, String> = HashMap::new();
+        let mut existing_by_path_start: HashMap<(String, i64), Option<String>> = HashMap::new();
         {
-            let mut stmt =
-                tx.prepare("SELECT id, is_favorite FROM local_tracks WHERE album_id = ?1")?;
+            let mut stmt = tx.prepare(
+                "SELECT id, file_path, start_secs, is_favorite, composer
+                 FROM local_tracks
+                 WHERE album_id = ?1",
+            )?;
             let rows = stmt.query_map(params![album_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get::<_, String>(4)?,
+                ))
             })?;
             for row in rows {
-                let (tid, fav) = row?;
-                prev_favs.insert(tid, fav);
+                let (tid, file_path, start_secs, fav, composer) = row?;
+                prev_favs.insert(tid.clone(), fav);
+                if !composer.trim().is_empty() {
+                    prev_composers.insert(tid.clone(), composer);
+                }
+                let path_key = (
+                    Self::normalize_track_path_key(&file_path),
+                    (start_secs * 100.0).round() as i64,
+                );
+                existing_by_path_start
+                    .entry(path_key)
+                    .and_modify(|slot| {
+                        // Ambiguous (e.g. multiple SACD ISO tracks sharing file_path & start_secs=0)
+                        *slot = None;
+                    })
+                    .or_insert_with(|| Some(tid));
             }
         }
 
@@ -1454,22 +1702,66 @@ impl Database {
             }
         }
 
+        // Two-pass ID assignment:
+        // Pass 1: Reuse existing track ID whenever `(normalize_path_key(file_path), start_centis)` uniquely matches.
+        // Pass 2: Assign incoming `t.id` (or fresh UUID if already claimed by Pass 1) for remaining tracks.
+        let mut resolved_ids: Vec<Option<String>> = vec![None; tracks.len()];
+        let mut claimed_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(tracks.len());
+
+        for (idx, t) in tracks.iter().enumerate() {
+            let path_key = (
+                Self::normalize_track_path_key(&t.file_path),
+                (t.start_secs * 100.0).round() as i64,
+            );
+            if let Some(Some(existing_id)) = existing_by_path_start.get(&path_key) {
+                if claimed_ids.insert(existing_id.clone()) {
+                    resolved_ids[idx] = Some(existing_id.clone());
+                }
+            }
+        }
+
+        for (idx, t) in tracks.iter().enumerate() {
+            if resolved_ids[idx].is_some() {
+                continue;
+            }
+            if claimed_ids.insert(t.id.clone()) {
+                resolved_ids[idx] = Some(t.id.clone());
+            } else {
+                let fallback_id = Uuid::new_v4().to_string();
+                claimed_ids.insert(fallback_id.clone());
+                resolved_ids[idx] = Some(fallback_id);
+            }
+        }
+
         tx.execute("DELETE FROM local_tracks WHERE album_id = ?1", params![album_id])?;
 
-        let mut inserted_ids = std::collections::HashSet::new();
-        for t in tracks {
-            let fav = prev_favs.get(&t.id).copied().unwrap_or(t.is_favorite);
-            inserted_ids.insert(t.id.clone());
+        let mut inserted_ids = std::collections::HashSet::with_capacity(tracks.len());
+        for (idx, t) in tracks.iter().enumerate() {
+            let effective_id = resolved_ids[idx]
+                .as_deref()
+                .unwrap_or(t.id.as_str())
+                .to_string();
+            let fav = prev_favs.get(&effective_id).copied().unwrap_or(t.is_favorite);
+            let effective_composer = if t.composer.trim().is_empty() {
+                prev_composers
+                    .get(&effective_id)
+                    .map(String::as_str)
+                    .unwrap_or("")
+            } else {
+                t.composer.trim()
+            };
+            inserted_ids.insert(effective_id.clone());
             tx.execute(
                 r#"
                 INSERT INTO local_tracks (
                     id, album_id, disc_no, track_no, title, artist,
                     file_path, cue_path, start_secs, end_secs, duration_secs,
-                    format, sample_rate, bit_depth, channels, bitrate_kbps, is_favorite
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                    format, sample_rate, bit_depth, channels, bitrate_kbps, is_favorite, composer
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
                 "#,
                 params![
-                    t.id,
+                    effective_id,
                     album_id,
                     t.disc_no as i64,
                     t.track_no as i64,
@@ -1486,6 +1778,7 @@ impl Database {
                     t.channels as i64,
                     t.bitrate_kbps as i64,
                     if fav { 1 } else { 0 },
+                    effective_composer,
                 ],
             )?;
         }
@@ -1502,6 +1795,57 @@ impl Database {
 
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn update_tracks_file_paths_in_place(&self, updates: &[(String, String)]) -> AppResult<u32> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut updated: u32 = 0;
+        {
+            let mut stmt = tx.prepare("UPDATE local_tracks SET file_path = ?1 WHERE id = ?2")?;
+            for (track_id, new_file_path) in updates {
+                let affected = stmt.execute(params![new_file_path, track_id])?;
+                updated = updated.saturating_add(affected as u32);
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn update_tracks_tags_in_place(
+        &self,
+        album_id: &str,
+        updates: &[(String, u32, u32, String, String)],
+    ) -> AppResult<u32> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut updated: u32 = 0;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE local_tracks
+                 SET disc_no = ?1, track_no = ?2, title = ?3, artist = ?4
+                 WHERE id = ?5 AND album_id = ?6",
+            )?;
+            for (track_id, disc_no, track_no, title, artist) in updates {
+                let affected = stmt.execute(params![
+                    (*disc_no).max(1) as i64,
+                    (*track_no).max(1) as i64,
+                    title,
+                    artist,
+                    track_id,
+                    album_id,
+                ])?;
+                updated = updated.saturating_add(affected as u32);
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
     }
 
     fn row_to_track(row: &rusqlite::Row<'_>) -> rusqlite::Result<LocalTrack> {
@@ -1531,6 +1875,7 @@ impl Database {
             bitrate_kbps: br.max(0) as u32,
             is_favorite: fav != 0,
             cover_path: row.get(17)?,
+            composer: row.get(18)?,
         })
     }
 
@@ -1540,7 +1885,7 @@ impl Database {
             "SELECT lt.id, lt.album_id, lt.disc_no, lt.track_no, lt.title, lt.artist,
                     lt.file_path, lt.cue_path, lt.start_secs, lt.end_secs, lt.duration_secs,
                     lt.format, lt.sample_rate, lt.bit_depth, lt.channels, lt.bitrate_kbps,
-                    lt.is_favorite, la.cover_path
+                    lt.is_favorite, la.cover_path, lt.composer
              FROM local_tracks lt
              LEFT JOIN local_albums la ON la.id = lt.album_id
              WHERE lt.album_id = ?1
@@ -1561,7 +1906,7 @@ impl Database {
                 "SELECT lt.id, lt.album_id, lt.disc_no, lt.track_no, lt.title, lt.artist,
                         lt.file_path, lt.cue_path, lt.start_secs, lt.end_secs, lt.duration_secs,
                         lt.format, lt.sample_rate, lt.bit_depth, lt.channels, lt.bitrate_kbps,
-                        lt.is_favorite, la.cover_path
+                        lt.is_favorite, la.cover_path, lt.composer
                  FROM local_tracks lt
                  LEFT JOIN local_albums la ON la.id = lt.album_id
                  WHERE lt.id = ?1",
@@ -1578,7 +1923,7 @@ impl Database {
             "SELECT lt.id, lt.album_id, lt.disc_no, lt.track_no, lt.title, lt.artist,
                     lt.file_path, lt.cue_path, lt.start_secs, lt.end_secs, lt.duration_secs,
                     lt.format, lt.sample_rate, lt.bit_depth, lt.channels, lt.bitrate_kbps,
-                    lt.is_favorite, la.cover_path
+                    lt.is_favorite, la.cover_path, lt.composer
              FROM local_tracks lt
              LEFT JOIN local_albums la ON la.id = lt.album_id
              WHERE lt.is_favorite = 1
@@ -1602,7 +1947,7 @@ impl Database {
             "SELECT lt.id, lt.album_id, lt.disc_no, lt.track_no, lt.title, lt.artist,
                     lt.file_path, lt.cue_path, lt.start_secs, lt.end_secs, lt.duration_secs,
                     lt.format, lt.sample_rate, lt.bit_depth, lt.channels, lt.bitrate_kbps,
-                    lt.is_favorite, la.cover_path
+                    lt.is_favorite, la.cover_path, lt.composer
              FROM local_tracks lt
              LEFT JOIN local_albums la ON la.id = lt.album_id",
         );
@@ -1615,8 +1960,13 @@ impl Database {
             sql.push_str(&format!(
                 " WHERE (LOWER(lt.title) LIKE ?{idx}
                       OR LOWER(lt.artist) LIKE ?{idx}
+                      OR LOWER(lt.composer) LIKE ?{idx}
                       OR LOWER(lt.file_path) LIKE ?{idx}
-                      OR LOWER(COALESCE(la.title, '')) LIKE ?{idx})"
+                      OR LOWER(COALESCE(la.title, '')) LIKE ?{idx}
+                      OR LOWER(COALESCE(la.composer, '')) LIKE ?{idx}
+                      OR LOWER(COALESCE(la.label, '')) LIKE ?{idx}
+                      OR LOWER(COALESCE(la.catalog_no, '')) LIKE ?{idx}
+                      OR (COALESCE(la.release_year, 0) > 0 AND CAST(la.release_year AS TEXT) LIKE ?{idx}))"
             ));
         }
 
@@ -1847,7 +2197,7 @@ impl Database {
             "SELECT lt.id, lt.album_id, lt.disc_no, lt.track_no, lt.title, lt.artist,
                     lt.file_path, lt.cue_path, lt.start_secs, lt.end_secs, lt.duration_secs,
                     lt.format, lt.sample_rate, lt.bit_depth, lt.channels, lt.bitrate_kbps,
-                    lt.is_favorite, la.cover_path
+                    lt.is_favorite, la.cover_path, lt.composer
              FROM local_tracks lt
              INNER JOIN playlist_tracks pt ON pt.track_id = lt.id
              LEFT JOIN local_albums la ON la.id = lt.album_id
@@ -2391,6 +2741,38 @@ impl Database {
         Ok(())
     }
 
+    pub fn invalidate_probe_cache_paths(&self, paths: &[String]) -> AppResult<usize> {
+        if paths.is_empty() {
+            return Ok(0);
+        }
+        let mut keys = std::collections::HashSet::with_capacity(paths.len() * 2);
+        for raw in paths {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            keys.insert(trimmed.to_string());
+            keys.insert(Self::normalize_track_path_key(trimmed));
+            keys.insert(Self::normalize_cache_path_key(Path::new(trimmed)));
+        }
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut removed = 0usize;
+        {
+            let mut stmt =
+                tx.prepare("DELETE FROM local_file_probe_cache WHERE file_path = ?1")?;
+            for key in &keys {
+                let affected = stmt.execute(params![key])?;
+                removed = removed.saturating_add(affected);
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
     // -------------------------------------------------------------------------
     // Optical Disc Metadata & High-Res Cover Cache
     // -------------------------------------------------------------------------
@@ -2876,6 +3258,7 @@ mod tests {
             total_duration_secs: 562.0,
             is_favorite: false,
             added_at: now,
+            ..Default::default()
         };
         db.upsert_local_album(&album).unwrap();
         let track = LocalTrack {
@@ -2897,6 +3280,7 @@ mod tests {
             bitrate_kbps: 4800,
             is_favorite: false,
             cover_path: None,
+            ..Default::default()
         };
         db.replace_album_tracks("la1", &[track]).unwrap();
         assert!(db.toggle_album_favorite("la1").unwrap());
@@ -2949,6 +3333,7 @@ mod tests {
             total_duration_secs: 300.0,
             is_favorite: false,
             added_at: now,
+            ..Default::default()
         };
         let album2 = LocalAlbum {
             id: "alb-2".to_string(),
@@ -2964,6 +3349,7 @@ mod tests {
             total_duration_secs: 180.0,
             is_favorite: false,
             added_at: now,
+            ..Default::default()
         };
         db.upsert_local_album(&album1).unwrap();
         db.upsert_local_album(&album2).unwrap();
@@ -2992,6 +3378,7 @@ mod tests {
             bitrate_kbps: 3000,
             is_favorite: false,
             cover_path: None,
+            ..Default::default()
         };
         let t2 = LocalTrack {
             id: "t-2".to_string(),
@@ -3012,6 +3399,7 @@ mod tests {
             bitrate_kbps: 3000,
             is_favorite: false,
             cover_path: None,
+            ..Default::default()
         };
         db.replace_album_tracks("alb-1", &[t1, t2]).unwrap();
 
@@ -3064,6 +3452,7 @@ mod tests {
             total_duration_secs: 300.0,
             is_favorite: false,
             added_at: now,
+            ..Default::default()
         };
         db.upsert_local_album(&album).unwrap();
 
@@ -3087,6 +3476,7 @@ mod tests {
                 bitrate_kbps: 3200,
                 is_favorite: false,
                 cover_path: None,
+                ..Default::default()
             },
             LocalTrack {
                 id: "tm-2".to_string(),
@@ -3107,6 +3497,7 @@ mod tests {
                 bitrate_kbps: 3200,
                 is_favorite: false,
                 cover_path: None,
+                ..Default::default()
             },
         ];
         db.replace_album_tracks("alb-meta", &tracks).unwrap();
@@ -3411,6 +3802,7 @@ mod tests {
             total_duration_secs: 900.0,
             is_favorite: false,
             added_at: now,
+            ..Default::default()
         };
         let alb_b = LocalAlbum {
             id: "alb-b".to_string(),
@@ -3426,6 +3818,7 @@ mod tests {
             total_duration_secs: 240.0,
             is_favorite: false,
             added_at: now,
+            ..Default::default()
         };
         db.upsert_local_album(&alb_a).unwrap();
         db.upsert_local_album(&alb_b).unwrap();
@@ -3452,6 +3845,7 @@ mod tests {
                     bitrate_kbps: 4800,
                     is_favorite: false,
                     cover_path: None,
+                    ..Default::default()
                 },
                 LocalTrack {
                     id: "ta-2".to_string(),
@@ -3472,6 +3866,7 @@ mod tests {
                     bitrate_kbps: 4600,
                     is_favorite: false,
                     cover_path: None,
+                    ..Default::default()
                 },
             ],
         )
@@ -3497,6 +3892,7 @@ mod tests {
                 bitrate_kbps: 5644,
                 is_favorite: false,
                 cover_path: None,
+                ..Default::default()
             }],
         )
         .unwrap();
@@ -3558,6 +3954,7 @@ mod tests {
                 total_duration_secs: 200.0,
                 is_favorite: false,
                 added_at: now,
+                ..Default::default()
             })
             .unwrap();
         }
@@ -3581,6 +3978,7 @@ mod tests {
             bitrate_kbps: 3000,
             is_favorite: false,
             cover_path: None,
+            ..Default::default()
         };
 
         db.replace_album_tracks(
@@ -4113,6 +4511,7 @@ mod tests {
             total_duration_secs: 300.0,
             is_favorite: false,
             added_at: 1,
+            ..Default::default()
         })
         .unwrap();
 
@@ -4206,6 +4605,396 @@ mod tests {
                 Some(r"C:\cache\abc.lrc".to_string()),
                 1_700_000_500
             ))
+        );
+    }
+
+    #[test]
+    fn v11_classical_schema_migration_idempotent_search_and_metadata_persistence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("legacy_v10.db");
+
+        // 1. Seed a legacy pre-v11.0 SQLite database WITHOUT composer/label/catalog_no/release_year columns
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE local_albums (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    artist TEXT NOT NULL,
+                    format_badge TEXT NOT NULL,
+                    sample_rate INTEGER NOT NULL DEFAULT 0,
+                    bit_depth INTEGER NOT NULL DEFAULT 0,
+                    cover_path TEXT,
+                    cover_updated_at INTEGER NOT NULL DEFAULT 0,
+                    folder_path TEXT NOT NULL UNIQUE,
+                    track_count INTEGER NOT NULL DEFAULT 0,
+                    total_duration_secs REAL NOT NULL DEFAULT 0.0,
+                    is_favorite INTEGER NOT NULL DEFAULT 0,
+                    added_at INTEGER NOT NULL
+                );
+                CREATE TABLE local_tracks (
+                    id TEXT PRIMARY KEY,
+                    album_id TEXT NOT NULL REFERENCES local_albums(id) ON DELETE CASCADE,
+                    disc_no INTEGER NOT NULL DEFAULT 1,
+                    track_no INTEGER NOT NULL DEFAULT 1,
+                    title TEXT NOT NULL,
+                    artist TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    cue_path TEXT,
+                    start_secs REAL NOT NULL DEFAULT 0.0,
+                    end_secs REAL,
+                    duration_secs REAL NOT NULL DEFAULT 0.0,
+                    format TEXT NOT NULL DEFAULT '',
+                    sample_rate INTEGER NOT NULL DEFAULT 0,
+                    bit_depth INTEGER NOT NULL DEFAULT 0,
+                    channels INTEGER NOT NULL DEFAULT 2,
+                    bitrate_kbps INTEGER NOT NULL DEFAULT 0,
+                    is_favorite INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO local_albums (
+                    id, title, artist, format_badge, sample_rate, bit_depth,
+                    folder_path, track_count, total_duration_secs, is_favorite, added_at
+                ) VALUES (
+                    'legacy-alb', 'Legacy Album', 'Legacy Artist', 'FLAC 24bit/96kHz', 96000, 24,
+                    'C:\Music\Legacy', 1, 240.0, 0, 100
+                );
+                "#,
+            )
+            .unwrap();
+        }
+
+        // Opening twice proves idempotent ALTER TABLE migration & index creation
+        let db1 = Database::open(&db_path).unwrap();
+        drop(db1);
+        let db = Database::open(&db_path).unwrap();
+
+        {
+            let conn = db.lock().unwrap();
+            for idx in [
+                "idx_local_albums_composer",
+                "idx_local_albums_label",
+                "idx_local_albums_year",
+            ] {
+                let exists: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(1) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                        params![idx],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(exists, 1, "missing v11.0 index {idx}");
+            }
+        }
+
+        let legacy = db.get_local_album("legacy-alb").unwrap().unwrap();
+        assert_eq!(legacy.composer, "");
+        assert_eq!(legacy.label, "");
+        assert_eq!(legacy.catalog_no, "");
+        assert_eq!(legacy.release_year, 0);
+
+        // 2. Insert classical & jazz albums with rich composer/label/catalog_no/release_year
+        let now = Utc::now().timestamp();
+        let mahler = LocalAlbum {
+            id: "alb-mahler".to_string(),
+            title: "Symphony No. 5".to_string(),
+            artist: "Berliner Philharmoniker".to_string(),
+            format_badge: "FLAC 24bit/96kHz".to_string(),
+            sample_rate: 96_000,
+            bit_depth: 24,
+            folder_path: r"C:\Music\Mahler5".to_string(),
+            track_count: 1,
+            total_duration_secs: 700.0,
+            added_at: now,
+            composer: "Gustav Mahler".to_string(),
+            label: "Deutsche Grammophon".to_string(),
+            catalog_no: "DG 477 5569".to_string(),
+            release_year: 1973,
+            ..Default::default()
+        };
+        let koln = LocalAlbum {
+            id: "alb-ecm".to_string(),
+            title: "The Koln Concert".to_string(),
+            artist: "Keith Jarrett".to_string(),
+            format_badge: "FLAC 24bit/96kHz".to_string(),
+            sample_rate: 96_000,
+            bit_depth: 24,
+            folder_path: r"C:\Music\Koln".to_string(),
+            track_count: 1,
+            total_duration_secs: 1500.0,
+            added_at: now,
+            composer: "Keith Jarrett".to_string(),
+            label: "ECM Records".to_string(),
+            catalog_no: "ECM 1064/65".to_string(),
+            release_year: 1975,
+            ..Default::default()
+        };
+        let kind_of_blue = LocalAlbum {
+            id: "alb-1959".to_string(),
+            title: "Kind of Blue".to_string(),
+            artist: "Miles Davis".to_string(),
+            format_badge: "DSD64".to_string(),
+            sample_rate: 2_822_400,
+            bit_depth: 1,
+            folder_path: r"C:\Music\KOB".to_string(),
+            track_count: 1,
+            total_duration_secs: 560.0,
+            added_at: now,
+            composer: "Miles Davis".to_string(),
+            label: "Blue Note / Columbia".to_string(),
+            catalog_no: "CS 8163".to_string(),
+            release_year: 1959,
+            ..Default::default()
+        };
+        for alb in [&mahler, &koln, &kind_of_blue] {
+            db.upsert_local_album(alb).unwrap();
+        }
+        db.replace_album_tracks(
+            "alb-mahler",
+            &[LocalTrack {
+                id: "t-m5-1".to_string(),
+                album_id: "alb-mahler".to_string(),
+                disc_no: 1,
+                track_no: 1,
+                title: "I. Trauermarsch".to_string(),
+                artist: "Berliner Philharmoniker".to_string(),
+                file_path: r"C:\Music\Mahler5\01.flac".to_string(),
+                duration_secs: 700.0,
+                format: "FLAC".to_string(),
+                sample_rate: 96_000,
+                bit_depth: 24,
+                channels: 2,
+                composer: "Gustav Mahler".to_string(),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+
+        // Search across composer, label, catalog_no, and release_year
+        assert_eq!(db.list_local_albums(None, Some("ECM"), false).unwrap().len(), 1);
+        assert_eq!(db.list_local_albums(None, Some("Blue Note"), false).unwrap().len(), 1);
+        assert_eq!(db.list_local_albums(None, Some("DG"), false).unwrap().len(), 1);
+        assert_eq!(db.list_local_albums(None, Some("Mahler"), false).unwrap().len(), 1);
+        assert_eq!(db.list_local_albums(None, Some("1959"), false).unwrap().len(), 1);
+        assert_eq!(db.list_all_local_tracks(Some("Mahler"), None).unwrap().len(), 1);
+        assert_eq!(db.list_all_local_tracks(Some("DG 477"), None).unwrap().len(), 1);
+        assert_eq!(db.list_all_local_tracks(Some("1973"), None).unwrap().len(), 1);
+
+        // Optional metadata update preserves non-empty fields when None
+        let updated = db
+            .update_local_album_classical_fields_opt(
+                "alb-mahler",
+                None,
+                Some("Deutsche Grammophon Originals"),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(updated.composer, "Gustav Mahler");
+        assert_eq!(updated.label, "Deutsche Grammophon Originals");
+        assert_eq!(updated.catalog_no, "DG 477 5569");
+        assert_eq!(updated.release_year, 1973);
+
+        // Backfill helper updates empty legacy album + track composer cleanly
+        db.update_album_classical_metadata("legacy-alb", "J.S. Bach", "Sony Classical", "SMK 52619", 1981)
+            .unwrap();
+        let backfilled = db.get_local_album("legacy-alb").unwrap().unwrap();
+        assert_eq!(backfilled.composer, "J.S. Bach");
+        assert_eq!(backfilled.label, "Sony Classical");
+        assert_eq!(backfilled.catalog_no, "SMK 52619");
+        assert_eq!(backfilled.release_year, 1981);
+
+        db.update_track_composer("t-m5-1", "Gustav Mahler (1860-1911)")
+            .unwrap();
+        assert_eq!(
+            db.get_local_track("t-m5-1").unwrap().unwrap().composer,
+            "Gustav Mahler (1860-1911)"
+        );
+    }
+
+    #[test]
+    fn v11_replace_album_tracks_preserves_ids_across_rename_and_swap_plus_in_place_helpers() {
+        let db = Database::new_in_memory().unwrap();
+        let now = Utc::now().timestamp();
+
+        db.upsert_local_album(&LocalAlbum {
+            id: "alb-norm".to_string(),
+            title: "Kind of Blue".to_string(),
+            artist: "Miles Davis".to_string(),
+            format_badge: "FLAC 24bit/192kHz".to_string(),
+            sample_rate: 192_000,
+            bit_depth: 24,
+            folder_path: r"C:\Music\KOB".to_string(),
+            track_count: 2,
+            total_duration_secs: 900.0,
+            added_at: now,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let t1 = LocalTrack {
+            id: "orig-id-1".to_string(),
+            album_id: "alb-norm".to_string(),
+            disc_no: 1,
+            track_no: 1,
+            title: "So What".to_string(),
+            artist: "Miles Davis".to_string(),
+            file_path: r"C:\Music\KOB\01.flac".to_string(),
+            duration_secs: 562.0,
+            format: "FLAC".to_string(),
+            sample_rate: 192_000,
+            bit_depth: 24,
+            channels: 2,
+            composer: "Miles Davis".to_string(),
+            ..Default::default()
+        };
+        let t2 = LocalTrack {
+            id: "orig-id-2".to_string(),
+            album_id: "alb-norm".to_string(),
+            disc_no: 1,
+            track_no: 2,
+            title: "Freddie Freeloader".to_string(),
+            artist: "Miles Davis".to_string(),
+            file_path: r"C:\Music\KOB\02.flac".to_string(),
+            duration_secs: 338.0,
+            format: "FLAC".to_string(),
+            sample_rate: 192_000,
+            bit_depth: 24,
+            channels: 2,
+            ..Default::default()
+        };
+        db.replace_album_tracks("alb-norm", &[t1, t2]).unwrap();
+
+        // Attach favorites, playlist entry, play stats, lyric offsets, and probe cache
+        assert!(db.toggle_track_favorite("orig-id-1").unwrap());
+        let pl = db.create_playlist("Jazz Canon").unwrap();
+        db.add_to_playlist(&pl.id, "orig-id-1").unwrap();
+        db.record_track_play("orig-id-1", "alb-norm").unwrap();
+        db.record_track_play("orig-id-1", "alb-norm").unwrap();
+        db.set_lyric_offset("orig-id-1", 1_250).unwrap();
+        db.set_lyric_offset("zero-key", 0).unwrap();
+
+        let offsets = db.list_all_lyric_offsets().unwrap();
+        assert_eq!(offsets.len(), 1);
+        assert_eq!(offsets[0].0, "orig-id-1");
+        assert_eq!(offsets[0].1, 1_250);
+
+        db.upsert_local_probe_cache_batch(&[
+            (r"c:/music/kob/01.flac".to_string(), 1000, 10, "{}".to_string()),
+            (r"C:\Music\KOB\02.flac".to_string(), 2000, 20, "{}".to_string()),
+        ])
+        .unwrap();
+
+        // In-place file path rename + probe cache invalidation + tag update
+        let updated_paths = db
+            .update_tracks_file_paths_in_place(&[
+                ("orig-id-1".to_string(), r"C:\Music\KOB\01 - So What.flac".to_string()),
+                ("orig-id-2".to_string(), r"C:\Music\KOB\02 - Freddie Freeloader.flac".to_string()),
+            ])
+            .unwrap();
+        assert_eq!(updated_paths, 2);
+
+        let invalidated = db
+            .invalidate_probe_cache_paths(&[
+                r"C:\Music\KOB\01.flac".to_string(),
+                r"C:\Music\KOB\02.flac".to_string(),
+            ])
+            .unwrap();
+        assert_eq!(invalidated, 2);
+        assert!(db.load_local_probe_cache_map().unwrap().is_empty());
+
+        let updated_tags = db
+            .update_tracks_tags_in_place(
+                "alb-norm",
+                &[(
+                    "orig-id-2".to_string(),
+                    1,
+                    2,
+                    "Freddie Freeloader (Master)".to_string(),
+                    "Miles Davis Sextet".to_string(),
+                )],
+            )
+            .unwrap();
+        assert_eq!(updated_tags, 1);
+        assert_eq!(
+            db.get_local_track("orig-id-2").unwrap().unwrap().title,
+            "Freddie Freeloader (Master)"
+        );
+
+        // Simulate future scanner rescan generating brand-new MD5 IDs for the renamed paths!
+        let rescanned_t1 = LocalTrack {
+            id: "new-md5-id-1".to_string(),
+            album_id: "alb-norm".to_string(),
+            disc_no: 1,
+            track_no: 1,
+            title: "So What".to_string(),
+            artist: "Miles Davis".to_string(),
+            file_path: r"C:\Music\KOB\01 - So What.flac".to_string(),
+            duration_secs: 562.0,
+            format: "FLAC".to_string(),
+            sample_rate: 192_000,
+            bit_depth: 24,
+            channels: 2,
+            ..Default::default()
+        };
+        let rescanned_t2 = LocalTrack {
+            id: "new-md5-id-2".to_string(),
+            album_id: "alb-norm".to_string(),
+            disc_no: 1,
+            track_no: 2,
+            title: "Freddie Freeloader (Master)".to_string(),
+            artist: "Miles Davis Sextet".to_string(),
+            file_path: r"C:\Music\KOB\02 - Freddie Freeloader.flac".to_string(),
+            duration_secs: 338.0,
+            format: "FLAC".to_string(),
+            sample_rate: 192_000,
+            bit_depth: 24,
+            channels: 2,
+            ..Default::default()
+        };
+        db.replace_album_tracks("alb-norm", &[rescanned_t1, rescanned_t2])
+            .unwrap();
+
+        // Verify original track IDs, favorites, playlists, play stats, lyric offsets & composer ALL survived!
+        let tracks_after = db.get_album_tracks("alb-norm").unwrap();
+        assert_eq!(tracks_after.len(), 2);
+        assert_eq!(tracks_after[0].id, "orig-id-1");
+        assert!(tracks_after[0].is_favorite);
+        assert_eq!(tracks_after[0].composer, "Miles Davis");
+        assert_eq!(tracks_after[1].id, "orig-id-2");
+
+        let pl_tracks = db.get_playlist_tracks(&pl.id).unwrap();
+        assert_eq!(pl_tracks.len(), 1);
+        assert_eq!(pl_tracks[0].id, "orig-id-1");
+
+        let hist = db.get_play_history().unwrap();
+        assert_eq!(hist.track_stats.len(), 1);
+        assert_eq!(hist.track_stats[0].track_id, "orig-id-1");
+        assert_eq!(hist.track_stats[0].play_count, 2);
+        assert_eq!(db.get_lyric_offset("orig-id-1").unwrap(), 1_250);
+
+        // Also test `with_transaction` rollback on error and commit on Ok
+        let err_res: AppResult<()> = db.with_transaction(|tx| {
+            tx.execute(
+                "UPDATE local_albums SET label = 'SHOULD_ROLLBACK' WHERE id = 'alb-norm'",
+                [],
+            )?;
+            Err(AppError::Internal("abort".to_string()))
+        });
+        assert!(err_res.is_err());
+        assert_eq!(db.get_local_album("alb-norm").unwrap().unwrap().label, "");
+
+        db.with_transaction(|tx| {
+            tx.execute(
+                "UPDATE local_albums SET label = 'Columbia' WHERE id = 'alb-norm'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            db.get_local_album("alb-norm").unwrap().unwrap().label,
+            "Columbia"
         );
     }
 }

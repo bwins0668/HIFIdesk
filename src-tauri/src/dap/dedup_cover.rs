@@ -1675,6 +1675,7 @@ pub fn build_dap_album_forensics(
                 bitrate_kbps: dt.bitrate_kbps,
                 is_favorite: false,
                 cover_path: album.cover_path.clone(),
+                ..Default::default()
             }
         })
         .collect();
@@ -1717,6 +1718,7 @@ pub fn build_dap_album_forensics(
         total_duration_secs: album.total_duration_secs,
         is_favorite: false,
         added_at: 0,
+        ..Default::default()
     };
 
     AlbumForensics::analyze(&local_album, &local_tracks)
@@ -2062,6 +2064,7 @@ fn compute_dap_track_effective_specs_and_score(
         bitrate_kbps: final_br,
         is_favorite: false,
         cover_path: None,
+        ..Default::default()
     };
 
     let score = compute_audiophile_track_quality_score(&local_view);
@@ -2083,6 +2086,7 @@ fn compute_dap_album_quality_score(album: &DapAlbum, max_track_score: u64) -> u6
         total_duration_secs: album.total_duration_secs,
         is_favorite: false,
         added_at: 0,
+        ..Default::default()
     };
 
     let badge_score = compute_audiophile_album_quality_score(&local_view);

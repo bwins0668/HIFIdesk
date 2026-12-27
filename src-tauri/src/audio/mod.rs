@@ -24,9 +24,11 @@ pub mod sacd_iso;
 pub mod scanner;
 pub mod session_store;
 pub mod spectrum_audit;
+pub mod tag_normalizer;
 pub mod taskbar_thumb;
 pub mod watcher;
 pub mod waveform;
+pub mod wireless_lookahead;
 
 #[cfg(test)]
 mod tests;

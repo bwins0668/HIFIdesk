@@ -38,6 +38,7 @@ import {
   Scissors,
   Search,
   Smartphone,
+  Tags,
   Trash2,
   Upload,
   Users,
@@ -97,6 +98,30 @@ type FormatFilter = 'ALL' | 'FLAC' | 'WAV' | 'DSD';
 type SortKey = 'recent' | 'recentPlayed' | 'title' | 'artist' | 'quality';
 type ViewMode = 'grid' | 'list';
 type HistoryMode = 'recent' | 'top';
+type ArtistDimension = 'performer' | 'composer' | 'label';
+
+function splitComposerNames(raw?: string | null): string[] {
+  if (!raw) return [];
+  const parts = raw
+    .split(/[;；]/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of parts) {
+    const key = part.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(part);
+    }
+  }
+  return out;
+}
+
+function buildAlbumSearchHaystack(album: LocalAlbum): string {
+  const yearText = album.releaseYear && album.releaseYear > 0 ? String(album.releaseYear) : '';
+  return `${album.title} ${album.artist} ${album.composer || ''} ${album.label || ''} ${album.catalogNo || ''} ${yearText} ${album.formatBadge}`.toLowerCase();
+}
 
 interface ArtistGroup {
   key: string;
@@ -242,6 +267,7 @@ interface PersistedLibraryBrowseState {
   selectedDiscFilter: number | 'ALL';
   selectedPlaylistId: string | null;
   selectedArtistKey: string | null;
+  artistDimension: ArtistDimension;
   currentFolderPath: string | null;
   historyMode: HistoryMode;
   mainScrollTop: number;
@@ -262,6 +288,7 @@ const persistedLibraryState: PersistedLibraryBrowseState = {
   selectedDiscFilter: 'ALL',
   selectedPlaylistId: null,
   selectedArtistKey: null,
+  artistDimension: 'performer',
   currentFolderPath: null,
   historyMode: 'recent',
   mainScrollTop: 0,
@@ -370,6 +397,7 @@ export const LibraryPage: React.FC = () => {
   const openRipLogModal = useAppStore((s) => s.openRipLogModal);
   const openAlbumDrModal = useAppStore((s) => s.openAlbumDrModal);
   const openRepackageModal = useAppStore((s) => s.openRepackageModal);
+  const openTagFilenameModal = useAppStore((s) => s.openTagFilenameModal);
   const extractSacdIsoToDsf = useAppStore((s) => s.extractSacdIsoToDsf);
   const cancelSacdExtract = useAppStore((s) => s.cancelSacdExtract);
   const setFocusLibraryAlbumId = useAppStore((s) => s.setFocusLibraryAlbumId);
@@ -446,6 +474,9 @@ export const LibraryPage: React.FC = () => {
   const albumMoreMenuRef = useRef<HTMLDivElement | null>(null);
 
   // v8.0 Artists / Folders / History browse state
+  const [artistDimension, setArtistDimension] = useState<ArtistDimension>(
+    () => persistedLibraryState.artistDimension,
+  );
   const [selectedArtistKey, setSelectedArtistKey] = useState<string | null>(
     () => persistedLibraryState.selectedArtistKey,
   );
@@ -584,8 +615,7 @@ export const LibraryPage: React.FC = () => {
         return false;
       }
       if (q) {
-        const hay = `${album.title} ${album.artist} ${album.formatBadge}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+        if (!buildAlbumSearchHaystack(album).includes(q)) return false;
       }
       return true;
     });
@@ -643,12 +673,27 @@ export const LibraryPage: React.FC = () => {
         return false;
       }
       if (q) {
-        const hay = `${tr.title} ${tr.artist} ${tr.format}`.toLowerCase();
+        const parentAlbum = albumById.get(tr.albumId);
+        const yearText =
+          parentAlbum?.releaseYear && parentAlbum.releaseYear > 0
+            ? String(parentAlbum.releaseYear)
+            : '';
+        const hay =
+          `${tr.title} ${tr.artist} ${tr.composer || ''} ${parentAlbum?.title || ''} ${parentAlbum?.composer || ''} ${parentAlbum?.label || ''} ${parentAlbum?.catalogNo || ''} ${yearText} ${tr.format}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [favoriteTracks, tab, formatFilter, highResOnly, unplayedOnly, playedAlbumIds, deferredQuery]);
+  }, [
+    favoriteTracks,
+    tab,
+    formatFilter,
+    highResOnly,
+    unplayedOnly,
+    playedAlbumIds,
+    deferredQuery,
+    albumById,
+  ]);
 
   const filteredAllTracks = useMemo(() => {
     if (tab !== 'tracks') return [];
@@ -662,24 +707,43 @@ export const LibraryPage: React.FC = () => {
         return false;
       }
       if (q) {
-        const albumTitle = albumTitleById.get(tr.albumId) || '';
-        const hay = `${tr.title} ${tr.artist} ${albumTitle} ${tr.format}`.toLowerCase();
+        const parentAlbum = albumById.get(tr.albumId);
+        const albumTitle = parentAlbum?.title || '';
+        const yearText =
+          parentAlbum?.releaseYear && parentAlbum.releaseYear > 0
+            ? String(parentAlbum.releaseYear)
+            : '';
+        const hay =
+          `${tr.title} ${tr.artist} ${tr.composer || ''} ${albumTitle} ${parentAlbum?.composer || ''} ${parentAlbum?.label || ''} ${parentAlbum?.catalogNo || ''} ${yearText} ${tr.format}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [allLocalTracks, tab, formatFilter, highResOnly, deferredQuery, albumTitleById]);
+  }, [allLocalTracks, tab, formatFilter, highResOnly, deferredQuery, albumById]);
 
   filteredAllTracksRef.current = filteredAllTracks;
 
-  // v8.0 Artist aggregation & drill-down
+  const hasAnyComposerMeta = useMemo(
+    () => localAlbums.some((a) => Boolean(a.composer?.trim())),
+    [localAlbums],
+  );
+
+  const hasAnyLabelMeta = useMemo(
+    () => localAlbums.some((a) => Boolean(a.label?.trim())),
+    [localAlbums],
+  );
+
+  const artistDimensionLabel =
+    artistDimension === 'composer'
+      ? '作曲家'
+      : artistDimension === 'label'
+        ? '厂牌'
+        : '艺人';
+
+  // v8.0 / v11.0 Performer / Composer / Label aggregation & drill-down
   const allArtistGroups = useMemo<ArtistGroup[]>(() => {
     const map = new Map<string, ArtistGroup>();
-    for (const album of localAlbums) {
-      if (!matchesFormatFilter(album.formatBadge, formatFilter)) continue;
-      if (highResOnly && (album.sampleRate || 0) < 96000) continue;
-      if (unplayedOnly && playedAlbumIds.has(album.id)) continue;
-      const displayName = album.artist?.trim() || '未知艺人';
+    const appendAlbumToGroup = (displayName: string, album: LocalAlbum) => {
       const key = displayName.toLowerCase();
       const existing = map.get(key);
       if (existing) {
@@ -703,6 +767,27 @@ export const LibraryPage: React.FC = () => {
           coverUpdatedAt: album.coverUpdatedAt,
         });
       }
+    };
+
+    for (const album of localAlbums) {
+      if (!matchesFormatFilter(album.formatBadge, formatFilter)) continue;
+      if (highResOnly && (album.sampleRate || 0) < 96000) continue;
+      if (unplayedOnly && playedAlbumIds.has(album.id)) continue;
+
+      if (artistDimension === 'composer') {
+        const composers = splitComposerNames(album.composer);
+        for (const composerName of composers) {
+          appendAlbumToGroup(composerName, album);
+        }
+      } else if (artistDimension === 'label') {
+        const labelName = album.label?.trim();
+        if (labelName) {
+          appendAlbumToGroup(labelName, album);
+        }
+      } else {
+        const displayName = album.artist?.trim() || '未知艺人';
+        appendAlbumToGroup(displayName, album);
+      }
     }
     const groups = Array.from(map.values());
     groups.sort((a, b) => compareByAlphaKey(a.name, b.name));
@@ -710,14 +795,14 @@ export const LibraryPage: React.FC = () => {
       group.albums.sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
     }
     return groups;
-  }, [localAlbums, formatFilter, highResOnly, unplayedOnly, playedAlbumIds]);
+  }, [localAlbums, artistDimension, formatFilter, highResOnly, unplayedOnly, playedAlbumIds]);
 
   const artistGroups = useMemo<ArtistGroup[]>(() => {
     const q = deferredQuery.trim().toLowerCase();
     if (!q) return allArtistGroups;
     return allArtistGroups.filter((group) => {
       if (group.name.toLowerCase().includes(q)) return true;
-      return group.albums.some((alb) => alb.title.toLowerCase().includes(q));
+      return group.albums.some((alb) => buildAlbumSearchHaystack(alb).includes(q));
     });
   }, [allArtistGroups, deferredQuery]);
 
@@ -734,7 +819,7 @@ export const LibraryPage: React.FC = () => {
       return selectedArtistGroup.albums;
     }
     return selectedArtistGroup.albums.filter((alb) =>
-      `${alb.title} ${alb.formatBadge}`.toLowerCase().includes(q),
+      buildAlbumSearchHaystack(alb).includes(q),
     );
   }, [selectedArtistGroup, deferredQuery]);
 
@@ -762,13 +847,19 @@ export const LibraryPage: React.FC = () => {
     return tracks.filter((tr) => {
       if (!matchesFormatFilter(tr.format, formatFilter)) return false;
       if (q) {
-        const albumTitle = albumTitleById.get(tr.albumId) || '';
-        const hay = `${tr.title} ${tr.artist} ${albumTitle} ${tr.format}`.toLowerCase();
+        const parentAlbum = albumById.get(tr.albumId);
+        const albumTitle = parentAlbum?.title || '';
+        const yearText =
+          parentAlbum?.releaseYear && parentAlbum.releaseYear > 0
+            ? String(parentAlbum.releaseYear)
+            : '';
+        const hay =
+          `${tr.title} ${tr.artist} ${tr.composer || ''} ${albumTitle} ${parentAlbum?.composer || ''} ${parentAlbum?.label || ''} ${parentAlbum?.catalogNo || ''} ${yearText} ${tr.format}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [folderBrowseData?.tracks, formatFilter, deferredQuery, albumTitleById]);
+  }, [folderBrowseData?.tracks, formatFilter, deferredQuery, albumById]);
 
   const folderBreadcrumbs = useMemo(
     () => buildFolderBreadcrumbs(currentFolderPath, folderBrowseData?.roots ?? []),
@@ -921,8 +1012,7 @@ export const LibraryPage: React.FC = () => {
       if (!album) continue;
       if (!matchesFormatFilter(album.formatBadge, formatFilter)) continue;
       if (q) {
-        const hay = `${album.title} ${album.artist} ${album.formatBadge}`.toLowerCase();
-        if (!hay.includes(q)) continue;
+        if (!buildAlbumSearchHaystack(album).includes(q)) continue;
       }
       list.push({
         album,
@@ -946,8 +1036,14 @@ export const LibraryPage: React.FC = () => {
       if (!track) continue;
       if (!matchesFormatFilter(track.format, formatFilter)) continue;
       if (q) {
-        const albumTitle = albumTitleById.get(track.albumId) || '';
-        const hay = `${track.title} ${track.artist} ${albumTitle} ${track.format}`.toLowerCase();
+        const parentAlbum = albumById.get(track.albumId);
+        const albumTitle = parentAlbum?.title || '';
+        const yearText =
+          parentAlbum?.releaseYear && parentAlbum.releaseYear > 0
+            ? String(parentAlbum.releaseYear)
+            : '';
+        const hay =
+          `${track.title} ${track.artist} ${track.composer || ''} ${albumTitle} ${parentAlbum?.composer || ''} ${parentAlbum?.label || ''} ${parentAlbum?.catalogNo || ''} ${yearText} ${track.format}`.toLowerCase();
         if (!hay.includes(q)) continue;
       }
       list.push({
@@ -962,7 +1058,7 @@ export const LibraryPage: React.FC = () => {
         : b.lastPlayedAt - a.lastPlayedAt || b.playCount - a.playCount,
     );
     return list;
-  }, [playHistory.trackStats, allTrackById, albumTitleById, formatFilter, deferredQuery, historyMode]);
+  }, [playHistory.trackStats, allTrackById, albumById, formatFilter, deferredQuery, historyMode]);
 
   const historyTrackIds = useMemo(
     () => historyTracks.map((item) => item.track.id),
@@ -1088,6 +1184,7 @@ export const LibraryPage: React.FC = () => {
     persistedLibraryState.selectedDiscFilter = selectedDiscFilter;
     persistedLibraryState.selectedPlaylistId = selectedPlaylistId;
     persistedLibraryState.selectedArtistKey = selectedArtistKey;
+    persistedLibraryState.artistDimension = artistDimension;
     persistedLibraryState.currentFolderPath = currentFolderPath;
     persistedLibraryState.historyMode = historyMode;
   }, [
@@ -1103,6 +1200,7 @@ export const LibraryPage: React.FC = () => {
     selectedDiscFilter,
     selectedPlaylistId,
     selectedArtistKey,
+    artistDimension,
     currentFolderPath,
     historyMode,
   ]);
@@ -1255,6 +1353,24 @@ export const LibraryPage: React.FC = () => {
       });
     });
   }, []);
+
+  const handleSwitchArtistDimension = useCallback(
+    (next: ArtistDimension) => {
+      if (next === artistDimension) return;
+      setArtistDimension(next);
+      setSelectedArtistKey(null);
+      setSelectedAlbumId(null);
+      setActiveAlphaBucket(null);
+      artistsGridScrollRef.current = 0;
+      artistsMainScrollRef.current = 0;
+      persistedLibraryState.artistsMainScrollTop = 0;
+      const mainEl = document.getElementById('hiresdesk-main-scroll');
+      if (mainEl) {
+        mainEl.scrollTo({ top: 0, behavior: 'instant' });
+      }
+    },
+    [artistDimension, artistsGridScrollRef],
+  );
 
   const loadFolderBrowse = useCallback(
     async (folderPath: string | null, force = false) => {
@@ -1626,12 +1742,12 @@ export const LibraryPage: React.FC = () => {
     }
   }, [localAlbums.length, currentFolderPath, loadFolderBrowse]);
 
-  // Reset selectedArtistKey if that artist disappears after album deletion
+  // Reset selectedArtistKey if that group disappears after album deletion or dimension change
   useEffect(() => {
-    if (selectedArtistKey && allArtistGroups.length > 0 && !selectedArtistGroup) {
+    if (selectedArtistKey && localAlbums.length > 0 && !selectedArtistGroup) {
       setSelectedArtistKey(null);
     }
-  }, [selectedArtistKey, allArtistGroups.length, selectedArtistGroup]);
+  }, [selectedArtistKey, localAlbums.length, selectedArtistGroup]);
 
   useEffect(() => {
     setTrackFavoriteOverrides({});
@@ -1697,7 +1813,7 @@ export const LibraryPage: React.FC = () => {
 
   useEffect(() => {
     setActiveAlphaBucket(null);
-  }, [tab, sortBy, formatFilter, highResOnly, unplayedOnly, deferredQuery]);
+  }, [tab, artistDimension, sortBy, formatFilter, highResOnly, unplayedOnly, deferredQuery]);
 
   const isVirtualizedAlbumGrid = filteredAlbums.length > 60;
   const isVirtualizedArtistGrid = artistGroups.length > 60;
@@ -3076,7 +3192,7 @@ export const LibraryPage: React.FC = () => {
       try {
         const tracks = await collectTracksForAlbums(group.albums);
         if (tracks.length === 0) {
-          pushToast({ tone: 'warning', title: '该艺人暂无可播放曲目' });
+          pushToast({ tone: 'warning', title: `该${artistDimensionLabel}暂无可播放曲目` });
           return;
         }
         await playTrack(
@@ -3087,7 +3203,7 @@ export const LibraryPage: React.FC = () => {
         setPlayingArtistKey((cur) => (cur === group.key ? null : cur));
       }
     },
-    [playingArtistKey, collectTracksForAlbums, playTrack, pushToast],
+    [playingArtistKey, collectTracksForAlbums, playTrack, pushToast, artistDimensionLabel],
   );
 
   const handleSyncPlaylistToDap = useCallback(
@@ -3612,7 +3728,7 @@ export const LibraryPage: React.FC = () => {
                 <ArrowLeft className="w-3.5 h-3.5 text-[#D4A853]" />
                 <span>
                   {tab === 'artists' && selectedArtistGroup
-                    ? '返回艺人专辑'
+                    ? `返回${artistDimensionLabel}专辑`
                     : tab === 'history'
                       ? '返回播放历史'
                       : '返回专辑列表'}
@@ -3627,7 +3743,7 @@ export const LibraryPage: React.FC = () => {
                       onClick={handleBackToArtists}
                       className="hover:text-[#ECEEF2] transition-colors shrink-0"
                     >
-                      艺人
+                      {artistDimensionLabel}
                     </button>
                     <ChevronRight className="w-3.5 h-3.5 shrink-0" />
                     <button
@@ -3671,7 +3787,7 @@ export const LibraryPage: React.FC = () => {
                 className="px-3 py-1.5 rounded-lg bg-[#161920] hover:bg-[#1C2029] text-[#ECEEF2] text-[12px] font-medium inline-flex items-center gap-1.5 shrink-0 transition-colors"
               >
                 <ArrowLeft className="w-3.5 h-3.5 text-[#D4A853]" />
-                <span>返回艺人列表</span>
+                <span>返回{artistDimensionLabel}列表</span>
               </button>
 
               <div className="flex items-center gap-1.5 text-[12px] text-[#636978] min-w-0">
@@ -3680,7 +3796,7 @@ export const LibraryPage: React.FC = () => {
                   onClick={handleBackToArtists}
                   className="hover:text-[#ECEEF2] transition-colors shrink-0"
                 >
-                  艺人
+                  {artistDimensionLabel}
                 </button>
                 <ChevronRight className="w-3.5 h-3.5 shrink-0" />
                 <span
@@ -3693,7 +3809,7 @@ export const LibraryPage: React.FC = () => {
             </div>
 
             <span className="text-[11px] font-mono text-[#636978] hidden sm:inline">
-              Esc / Alt+← / 鼠标侧键返回艺人列表
+              Esc / Alt+← / 鼠标侧键返回{artistDimensionLabel}列表
             </span>
           </div>
         ) : (
@@ -3872,12 +3988,16 @@ export const LibraryPage: React.FC = () => {
                     onChange={(e) => setQuery(e.target.value)}
                     placeholder={
                       tab === 'artists'
-                        ? '筛选艺人或专辑...'
+                        ? artistDimension === 'composer'
+                          ? '筛选作曲家或专辑...'
+                          : artistDimension === 'label'
+                            ? '筛选厂牌或专辑...'
+                            : '筛选艺人或专辑...'
                         : tab === 'folders'
                           ? '筛选当前目录...'
                           : tab === 'history'
                             ? '筛选播放记录...'
-                            : '筛选专辑、单曲或艺人...'
+                            : '筛选专辑、单曲、作曲家或厂牌...'
                     }
                     className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-[#161920] border border-white/[0.08] focus:border-[#D4A853]/60 focus:outline-none text-[12px] text-[#ECEEF2] placeholder:text-[#636978]"
                   />
@@ -3966,6 +4086,33 @@ export const LibraryPage: React.FC = () => {
                         {formatDuration(selectedAlbum.totalDurationSecs)}
                       </span>
                     </p>
+                    {(() => {
+                      const editionMetaParts = [
+                        selectedAlbum.label?.trim(),
+                        selectedAlbum.catalogNo?.trim(),
+                        selectedAlbum.releaseYear && selectedAlbum.releaseYear > 0
+                          ? String(selectedAlbum.releaseYear)
+                          : '',
+                      ].filter(Boolean) as string[];
+                      const composerText = selectedAlbum.composer?.trim() || '';
+                      if (editionMetaParts.length === 0 && !composerText) return null;
+                      const lineParts: string[] = [];
+                      if (editionMetaParts.length > 0) {
+                        lineParts.push(editionMetaParts.join(' · '));
+                      }
+                      if (composerText) {
+                        lineParts.push(`作曲：${composerText}`);
+                      }
+                      const classicalLine = lineParts.join(' · ');
+                      return (
+                        <p
+                          title={classicalLine}
+                          className="text-[12px] text-[#9BA1AE] font-mono tabular-nums truncate"
+                        >
+                          {classicalLine}
+                        </p>
+                      );
+                    })()}
                     <p
                       title={selectedAlbum.folderPath}
                       className="text-[11px] font-mono text-[#636978] truncate"
@@ -4190,6 +4337,19 @@ export const LibraryPage: React.FC = () => {
                           >
                             <Package className="w-3.5 h-3.5 text-[#D4A853] shrink-0" />
                             <span>无损重封装</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setAlbumMoreMenuOpen(false);
+                              openTagFilenameModal(selectedAlbum.id, selectedAlbum.title);
+                            }}
+                            className="w-full px-3.5 py-2 text-left text-[12px] text-[#ECEEF2] hover:bg-white/[0.06] inline-flex items-center gap-2.5 transition-colors"
+                          >
+                            <Tags className="w-3.5 h-3.5 text-[#D4A853] shrink-0" />
+                            <span>标签与文件名整理</span>
                           </button>
 
                           <button
@@ -4998,6 +5158,14 @@ export const LibraryPage: React.FC = () => {
                                 </span>
                               )}
                             </div>
+                            {artistDimension !== 'performer' && album.artist?.trim() && (
+                              <p
+                                title={album.artist}
+                                className="text-[12px] text-[#9BA1AE] truncate"
+                              >
+                                {album.artist}
+                              </p>
+                            )}
                           </div>
                           <div className="flex items-center justify-between gap-1.5 pt-0.5 text-[11px] font-mono tabular-nums text-[#9BA1AE]">
                             <span
@@ -5020,158 +5188,220 @@ export const LibraryPage: React.FC = () => {
                 </div>
               )}
             </div>
-          ) : localLoading ? (
-            <div className="py-16 flex justify-center">
-              <Loader2 className="w-5 h-5 animate-spin text-[#D4A853]" />
-            </div>
-          ) : artistGroups.length === 0 ? (
-            <div className="py-20 text-center space-y-2.5 rounded-xl bg-[#121419] border border-white/[0.07]">
-              <Users className="w-9 h-9 text-[#636978] opacity-40 mx-auto" />
-              <p className="text-[15px] font-medium text-[#ECEEF2]">
-                {localAlbums.length === 0 ? '本地曲库为空' : '无匹配艺人'}
-              </p>
-              <p className="text-[12px] text-[#636978]">
-                {localAlbums.length === 0
-                  ? '添加音乐文件夹并扫描曲库后将按艺人归档'
-                  : unplayedOnly && !highResOnly && formatFilter === 'ALL' && !query.trim()
-                    ? '当前视图中的所有专辑均已播放'
-                    : '请尝试调整筛选条件或搜索词'}
-              </p>
-              {localAlbums.length > 0 &&
-                (formatFilter !== 'ALL' || highResOnly || unplayedOnly || query.trim() !== '') && (
-                  <div className="pt-1.5 flex items-center justify-center">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFormatFilter('ALL');
-                        setHighResOnly(false);
-                        setUnplayedOnly(false);
-                        setQuery('');
-                      }}
-                      className="px-4 py-1.5 rounded-lg bg-[#D4A853] hover:bg-[#DFB968] text-[#111215] text-[12px] font-medium"
-                    >
-                      清除筛选
-                    </button>
-                  </div>
-                )}
-            </div>
           ) : (
             <div className="space-y-3.5">
-              <div className="flex items-center justify-between gap-2 text-[12px] font-mono tabular-nums text-[#9BA1AE]">
-                <span>
-                  共 <strong className="text-[#ECEEF2]">{artistGroups.length}</strong> 位艺人
-                </span>
+              {/* Classical / Label 3-Dimension Segmented Switcher */}
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div
+                  role="tablist"
+                  aria-label="曲库多维索引"
+                  className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#121419] border border-white/[0.07]"
+                >
+                  {(
+                    [
+                      { id: 'performer', label: '演出者' },
+                      { id: 'composer', label: '作曲家' },
+                      { id: 'label', label: '厂牌' },
+                    ] as const
+                  ).map((dim) => {
+                    const active = artistDimension === dim.id;
+                    return (
+                      <button
+                        key={dim.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => handleSwitchArtistDimension(dim.id)}
+                        className={`px-3.5 py-1.5 rounded-lg text-[12px] font-medium transition-colors ${
+                          active
+                            ? 'bg-[#D4A853]/15 text-[#D4A853]'
+                            : 'text-[#9BA1AE] hover:text-[#ECEEF2]'
+                        }`}
+                      >
+                        {dim.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {!localLoading && artistGroups.length > 0 && (
+                  <span className="text-[12px] font-mono tabular-nums text-[#9BA1AE]">
+                    共 <strong className="text-[#ECEEF2]">{artistGroups.length}</strong>{' '}
+                    {artistDimension === 'label'
+                      ? '家厂牌'
+                      : artistDimension === 'composer'
+                        ? '位作曲家'
+                        : '位艺人'}
+                  </span>
+                )}
               </div>
-              {(() => {
-                const renderArtistCard = (group: ArtistGroup) => {
-                  const coverSrc = resolveCoverSrc(group.coverPath, group.coverUpdatedAt);
-                  const alphaBucket = getInitialBucket(group.name);
-                  const isPlayingThisArtist = playingArtistKey === group.key;
-                  return (
-                    <div
-                      key={group.key}
-                      data-artist-key={group.key}
-                      data-alpha-bucket={alphaBucket}
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => handleSelectArtist(group)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          handleSelectArtist(group);
-                        }
-                      }}
-                      className="group h-full flex flex-col rounded-xl bg-[#121419] border border-white/[0.07] hover:border-white/[0.14] hover:bg-[#161920] transition-colors overflow-hidden cursor-pointer"
-                    >
-                      <div className="relative aspect-square bg-[#0C0D10] overflow-hidden shrink-0">
-                        {coverSrc && !failedCoverUrls.has(coverSrc) ? (
-                          <img
-                            src={coverSrc}
-                            alt={group.name}
-                            loading="lazy"
-                            onError={() => markCoverFailed(coverSrc)}
-                            className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                          />
-                        ) : (
-                          <VinylCoverPlaceholder className="w-full h-full" iconSize="md" />
-                        )}
 
-                        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/70 to-transparent opacity-0 group-hover:opacity-100 transition-opacity" />
-
+              {localLoading ? (
+                <div className="py-16 flex justify-center">
+                  <Loader2 className="w-5 h-5 animate-spin text-[#D4A853]" />
+                </div>
+              ) : artistGroups.length === 0 ? (
+                <div className="py-20 text-center space-y-2.5 rounded-xl bg-[#121419] border border-white/[0.07]">
+                  <Users className="w-9 h-9 text-[#636978] opacity-40 mx-auto" />
+                  <p className="text-[15px] font-medium text-[#ECEEF2]">
+                    {artistDimension === 'composer' && !hasAnyComposerMeta
+                      ? '暂无作曲家索引'
+                      : artistDimension === 'label' && !hasAnyLabelMeta
+                        ? '暂无厂牌索引'
+                        : localAlbums.length === 0
+                          ? '本地曲库为空'
+                          : `无匹配${artistDimensionLabel}`}
+                  </p>
+                  <p className="text-[12px] text-[#636978]">
+                    {artistDimension === 'composer' && !hasAnyComposerMeta
+                      ? '曲库内暂未解析到 Composer 标签'
+                      : artistDimension === 'label' && !hasAnyLabelMeta
+                        ? '曲库内暂未解析到 Label / Publisher 标签'
+                        : localAlbums.length === 0
+                          ? '添加音乐文件夹并扫描曲库后将按艺人归档'
+                          : unplayedOnly &&
+                              !highResOnly &&
+                              formatFilter === 'ALL' &&
+                              !query.trim()
+                            ? '当前视图中的所有专辑均已播放'
+                            : '请尝试调整筛选条件或搜索词'}
+                  </p>
+                  {localAlbums.length > 0 &&
+                    (artistDimension === 'performer' ||
+                      (artistDimension === 'composer' && hasAnyComposerMeta) ||
+                      (artistDimension === 'label' && hasAnyLabelMeta)) &&
+                    (formatFilter !== 'ALL' ||
+                      highResOnly ||
+                      unplayedOnly ||
+                      query.trim() !== '') && (
+                      <div className="pt-1.5 flex items-center justify-center">
                         <button
                           type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handlePlayArtistAll(group);
+                          onClick={() => {
+                            setFormatFilter('ALL');
+                            setHighResOnly(false);
+                            setUnplayedOnly(false);
+                            setQuery('');
                           }}
-                          disabled={isPlayingThisArtist}
-                          title={`播放 ${group.name} 全部曲目`}
-                          className="absolute right-2.5 bottom-2.5 w-9 h-9 rounded-full bg-[#D4A853] hover:bg-[#DFB968] text-[#111215] flex items-center justify-center shadow-lg opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 transition-all disabled:opacity-100"
+                          className="px-4 py-1.5 rounded-lg bg-[#D4A853] hover:bg-[#DFB968] text-[#111215] text-[12px] font-medium"
                         >
-                          {isPlayingThisArtist ? (
-                            <Loader2 className="w-4 h-4 animate-spin" />
-                          ) : (
-                            <Play className="w-4 h-4 fill-current ml-0.5" />
-                          )}
+                          清除筛选
                         </button>
                       </div>
+                    )}
+                </div>
+              ) : (
+                (() => {
+                  const renderArtistCard = (group: ArtistGroup) => {
+                    const coverSrc = resolveCoverSrc(group.coverPath, group.coverUpdatedAt);
+                    const alphaBucket = getInitialBucket(group.name);
+                    const isPlayingThisArtist = playingArtistKey === group.key;
+                    return (
+                      <div
+                        key={group.key}
+                        data-artist-key={group.key}
+                        data-alpha-bucket={alphaBucket}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => handleSelectArtist(group)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            handleSelectArtist(group);
+                          }
+                        }}
+                        className="group h-full flex flex-col rounded-xl bg-[#121419] border border-white/[0.07] hover:border-white/[0.14] hover:bg-[#161920] transition-colors overflow-hidden cursor-pointer"
+                      >
+                        <div className="relative aspect-square bg-[#0C0D10] overflow-hidden shrink-0">
+                          {coverSrc && !failedCoverUrls.has(coverSrc) ? (
+                            <img
+                              src={coverSrc}
+                              alt={group.name}
+                              loading="lazy"
+                              onError={() => markCoverFailed(coverSrc)}
+                              className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                            />
+                          ) : (
+                            <VinylCoverPlaceholder className="w-full h-full" iconSize="md" />
+                          )}
 
-                      <div className="p-3 space-y-1 flex-1 flex flex-col justify-between">
-                        <h3
-                          title={group.name}
-                          className="text-[13px] font-medium text-[#ECEEF2] group-hover:text-[#D4A853] transition-colors truncate"
-                        >
-                          {group.name}
-                        </h3>
-                        <div className="flex items-center justify-between gap-1.5 text-[11px] font-mono tabular-nums text-[#9BA1AE]">
-                          <span className="truncate">
-                            {group.albumCount} 专辑 · {group.trackCount} 首
-                          </span>
-                          <span className="text-[#636978] shrink-0">
-                            {formatDuration(group.totalDurationSecs)}
-                          </span>
+                          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/70 to-transparent opacity-0 group-hover:opacity-100 transition-opacity" />
+
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handlePlayArtistAll(group);
+                            }}
+                            disabled={isPlayingThisArtist}
+                            title={`播放 ${group.name} 全部曲目`}
+                            className="absolute right-2.5 bottom-2.5 w-9 h-9 rounded-full bg-[#D4A853] hover:bg-[#DFB968] text-[#111215] flex items-center justify-center shadow-lg opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 transition-all disabled:opacity-100"
+                          >
+                            {isPlayingThisArtist ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <Play className="w-4 h-4 fill-current ml-0.5" />
+                            )}
+                          </button>
+                        </div>
+
+                        <div className="p-3 space-y-1 flex-1 flex flex-col justify-between">
+                          <h3
+                            title={group.name}
+                            className="text-[13px] font-medium text-[#ECEEF2] group-hover:text-[#D4A853] transition-colors truncate"
+                          >
+                            {group.name}
+                          </h3>
+                          <div className="flex items-center justify-between gap-1.5 text-[11px] font-mono tabular-nums text-[#9BA1AE]">
+                            <span className="truncate">
+                              {group.albumCount} 专辑 · {group.trackCount} 首
+                            </span>
+                            <span className="text-[#636978] shrink-0">
+                              {formatDuration(group.totalDurationSecs)}
+                            </span>
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  );
-                };
+                    );
+                  };
 
-                if (isVirtualizedArtistGrid) {
+                  if (isVirtualizedArtistGrid) {
+                    return (
+                      <div ref={artistGridWrapperRef} className="relative">
+                        <VirtualGrid
+                          items={artistGroups}
+                          minItemWidth={185}
+                          gap={16}
+                          minColumns={2}
+                          maxColumns={6}
+                          metaHeight={82}
+                          overscanRows={3}
+                          getKey={(g) => g.key}
+                          renderItem={(g) => renderArtistCard(g)}
+                          resetScrollKey={`artists-${artistDimension}-${formatFilter}-${highResOnly ? 'hr' : 'all'}-${unplayedOnly ? 'unp' : 'all'}-${deferredQuery}`}
+                          scrollPositionRef={artistsGridScrollRef}
+                          restoreScrollToken={restoreArtistsScrollToken}
+                          hasFloatingBar={abCompareActive}
+                          className={`h-[calc(100vh-280px)] min-h-[440px] overflow-y-auto ${
+                            showAlphaRail ? 'pr-6' : 'pr-1'
+                          }`}
+                        />
+                      </div>
+                    );
+                  }
+
                   return (
-                    <div ref={artistGridWrapperRef} className="relative">
-                      <VirtualGrid
-                        items={artistGroups}
-                        minItemWidth={185}
-                        gap={16}
-                        minColumns={2}
-                        maxColumns={6}
-                        metaHeight={82}
-                        overscanRows={3}
-                        getKey={(g) => g.key}
-                        renderItem={(g) => renderArtistCard(g)}
-                        resetScrollKey={`artists-${formatFilter}-${highResOnly ? 'hr' : 'all'}-${unplayedOnly ? 'unp' : 'all'}-${deferredQuery}`}
-                        scrollPositionRef={artistsGridScrollRef}
-                        restoreScrollToken={restoreArtistsScrollToken}
-                        hasFloatingBar={abCompareActive}
-                        className={`h-[calc(100vh-280px)] min-h-[440px] overflow-y-auto ${
-                          showAlphaRail ? 'pr-6' : 'pr-1'
-                        }`}
-                      />
+                    <div
+                      ref={artistGridWrapperRef}
+                      className={`grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-4 ${
+                        showAlphaRail ? 'pr-5' : ''
+                      }`}
+                    >
+                      {artistGroups.map(renderArtistCard)}
                     </div>
                   );
-                }
-
-                return (
-                  <div
-                    ref={artistGridWrapperRef}
-                    className={`grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-4 ${
-                      showAlphaRail ? 'pr-5' : ''
-                    }`}
-                  >
-                    {artistGroups.map(renderArtistCard)}
-                  </div>
-                );
-              })()}
+                })()
+              )}
             </div>
           )
         ) : tab === 'folders' ? (

@@ -440,6 +440,7 @@ impl AlbumForensics {
             total_duration_secs: 0.0,
             is_favorite: false,
             added_at: 0,
+            ..Default::default()
         };
         Self::analyze(&dummy, &[])
     }
@@ -2202,6 +2203,7 @@ mod tests {
             bitrate_kbps: 2800,
             is_favorite: false,
             cover_path: None,
+            ..Default::default()
         }
     }
 
@@ -2276,6 +2278,7 @@ mod tests {
             total_duration_secs: 720.0,
             is_favorite: false,
             added_at: 1_700_000_000,
+            ..Default::default()
         };
         let tracks = vec![
             sample_track("t1", "alb_alan_cd1", 1, "Track 01", "Unknown Artist"),
@@ -2384,6 +2387,7 @@ mod tests {
             total_duration_secs: 200.0,
             is_favorite: false,
             added_at: 300,
+            ..Default::default()
         };
 
         // Album 2: Missing cover -> high-score 1000x1000 JPEG updates cleanly
@@ -2403,6 +2407,7 @@ mod tests {
             total_duration_secs: 200.0,
             is_favorite: false,
             added_at: 200,
+            ..Default::default()
         };
 
         // Album 3: Missing cover -> low-confidence candidate (0.50 < 0.76 strict threshold) is skipped
@@ -2422,6 +2427,7 @@ mod tests {
             total_duration_secs: 200.0,
             is_favorite: false,
             added_at: 100,
+            ..Default::default()
         };
 
         db.upsert_local_album(&alb1).unwrap();
@@ -2524,6 +2530,7 @@ mod tests {
                 total_duration_secs: 180.0,
                 is_favorite: false,
                 added_at: i as i64,
+                ..Default::default()
             })
             .unwrap();
         }

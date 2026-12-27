@@ -17,6 +17,7 @@ pub struct CueTrack {
     pub disc_no: u32,
     pub title: String,
     pub performer: Option<String>,
+    pub composer: Option<String>,
     pub declared_file: String,
     pub audio_file: PathBuf,
     pub index00_secs: Option<f64>,
@@ -33,9 +34,61 @@ pub struct CueSheet {
     pub album_performer: Option<String>,
     pub genre: Option<String>,
     pub date: Option<String>,
+    pub composer: Option<String>,
+    pub label: Option<String>,
+    pub catalog_no: Option<String>,
+    pub release_year: Option<u32>,
     pub disc_no: u32,
     pub referenced_files: Vec<PathBuf>,
     pub tracks: Vec<CueTrack>,
+}
+
+/// Extract a valid 4-digit release year in `1900..=2100` from a date/year tag or CUE `REM DATE`/`REM YEAR`.
+pub fn parse_valid_release_year(raw: &str) -> Option<u32> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '[' | ']'))
+        .trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && !matches!(bytes.get(4), Some(b) if b.is_ascii_digit())
+    {
+        if let Ok(year_str) = std::str::from_utf8(&bytes[0..4]) {
+            if let Ok(year) = year_str.parse::<u32>() {
+                if (1900..=2100).contains(&year) {
+                    return Some(year);
+                }
+            }
+        }
+    }
+
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i - start == 4 {
+            if let Ok(year_str) = std::str::from_utf8(&bytes[start..i]) {
+                if let Ok(year) = year_str.parse::<u32>() {
+                    if (1900..=2100).contains(&year) {
+                        return Some(year);
+                    }
+                }
+            }
+        }
+    }
+
+    None
 }
 
 /// Detect and decode raw `.cue` file bytes into UTF-8 text.
@@ -189,6 +242,10 @@ pub fn parse_cue_str(content: &str, cue_path: &Path, cue_dir: &Path) -> AppResul
     let mut album_performer: Option<String> = None;
     let mut genre: Option<String> = None;
     let mut date: Option<String> = None;
+    let mut album_composer: Option<String> = None;
+    let mut label: Option<String> = None;
+    let mut catalog_no: Option<String> = None;
+    let mut release_year: Option<u32> = None;
     let mut disc_no: u32 = 1;
 
     let mut current_declared_file: Option<String> = None;
@@ -201,6 +258,7 @@ pub fn parse_cue_str(content: &str, cue_path: &Path, cue_dir: &Path) -> AppResul
         track_no: u32,
         title: Option<String>,
         performer: Option<String>,
+        composer: Option<String>,
         declared_file: String,
         audio_file: PathBuf,
         index00_secs: Option<f64>,
@@ -228,8 +286,25 @@ pub fn parse_cue_str(content: &str, cue_path: &Path, cue_dir: &Path) -> AppResul
                     continue;
                 }
                 match rem_key.to_ascii_uppercase().as_str() {
-                    "GENRE" => genre = Some(val),
-                    "DATE" => date = Some(val),
+                    "GENRE" => {
+                        if current_track.is_none() || genre.is_none() {
+                            genre = Some(val);
+                        }
+                    }
+                    "DATE" | "YEAR" => {
+                        if current_track.is_none() {
+                            if date.is_none() || rem_key.eq_ignore_ascii_case("DATE") {
+                                date = Some(val.clone());
+                            }
+                            if let Some(y) = parse_valid_release_year(&val) {
+                                release_year = Some(y);
+                            }
+                        } else if release_year.is_none() {
+                            if let Some(y) = parse_valid_release_year(&val) {
+                                release_year = Some(y);
+                            }
+                        }
+                    }
                     "DISCNUMBER" | "DISC" => {
                         let head = val.split('/').next().unwrap_or(&val).trim();
                         if let Ok(n) = head.parse::<u32>() {
@@ -238,7 +313,49 @@ pub fn parse_cue_str(content: &str, cue_path: &Path, cue_dir: &Path) -> AppResul
                             }
                         }
                     }
+                    "COMPOSER" => {
+                        if !in_non_audio_track {
+                            if let Some(track) = current_track.as_mut() {
+                                track.composer = Some(val);
+                            } else {
+                                album_composer = Some(val);
+                            }
+                        }
+                    }
+                    "LABEL" | "PUBLISHER" | "ORGANIZATION" => {
+                        if current_track.is_none() || label.is_none() {
+                            label = Some(val);
+                        }
+                    }
+                    "CATALOG" | "CATALOGNUMBER" | "CATALOGID" | "LABELNO" => {
+                        if current_track.is_none() || catalog_no.is_none() {
+                            catalog_no = Some(val);
+                        }
+                    }
                     _ => {}
+                }
+            }
+            "CATALOG" => {
+                if current_track.is_none() {
+                    let val = unquote(rest);
+                    if !val.is_empty() && catalog_no.is_none() {
+                        catalog_no = Some(val);
+                    }
+                }
+            }
+            "SONGWRITER" => {
+                if in_non_audio_track {
+                    continue;
+                }
+                let val = unquote(rest);
+                if !val.is_empty() {
+                    if let Some(track) = current_track.as_mut() {
+                        if track.composer.is_none() {
+                            track.composer = Some(val);
+                        }
+                    } else if album_composer.is_none() {
+                        album_composer = Some(val);
+                    }
                 }
             }
             "PERFORMER" => {
@@ -305,6 +422,7 @@ pub fn parse_cue_str(content: &str, cue_path: &Path, cue_dir: &Path) -> AppResul
                         track_no,
                         title: None,
                         performer: None,
+                        composer: None,
                         declared_file: declared,
                         audio_file: resolved,
                         index00_secs: None,
@@ -357,6 +475,7 @@ pub fn parse_cue_str(content: &str, cue_path: &Path, cue_dir: &Path) -> AppResul
                 disc_no,
                 title,
                 performer: pt.performer.or_else(|| album_performer.clone()),
+                composer: pt.composer.or_else(|| album_composer.clone()),
                 declared_file: pt.declared_file,
                 audio_file: pt.audio_file,
                 index00_secs: pt.index00_secs,
@@ -378,6 +497,10 @@ pub fn parse_cue_str(content: &str, cue_path: &Path, cue_dir: &Path) -> AppResul
         album_performer,
         genre,
         date,
+        composer: album_composer,
+        label,
+        catalog_no,
+        release_year,
         disc_no,
         referenced_files,
         tracks,
@@ -767,5 +890,75 @@ FILE "D:\Rip\12_Inch_Master.wav" WAVE
         assert_eq!(parsed_file, "Nonexistent \"Quoted\" Name.ape");
         let resolved_single = resolve_cue_audio_file(tmp.path(), &cue_path, &parsed_file);
         assert_eq!(resolved_single, actual_single);
+    }
+
+    #[test]
+    fn test_cue_classical_label_catalog_year_and_track_composer_parsing() {
+        let tmp = TempDir::new().unwrap();
+        let flac_path = tmp.path().join("Mahler5.flac");
+        fs::write(&flac_path, b"dummy").unwrap();
+        let cue_path = tmp.path().join("Mahler5.cue");
+
+        let cue_content = r#"CATALOG 0028947755692
+REM GENRE Classical
+REM COMPOSER "Gustav Mahler"
+REM LABEL "Deutsche Grammophon"
+REM CATALOGNUMBER "DG 477 5569"
+REM DATE 1973-02-10
+PERFORMER "Herbert von Karajan / Berliner Philharmoniker"
+TITLE "Symphony No. 5"
+FILE "Mahler5.flac" WAVE
+  TRACK 01 AUDIO
+    TITLE "I. Trauermarsch"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE "Adagietto (Special Encore)"
+    REM COMPOSER "Gustav Mahler (arr. Karajan)"
+    INDEX 01 12:30:00
+  TRACK 03 AUDIO
+    TITLE "Bonus: Vocalise"
+    SONGWRITER "Sergei Rachmaninoff"
+    INDEX 01 22:00:00
+"#;
+
+        let sheet = parse_cue_str(cue_content, &cue_path, tmp.path()).unwrap();
+        assert_eq!(sheet.composer.as_deref(), Some("Gustav Mahler"));
+        assert_eq!(sheet.label.as_deref(), Some("Deutsche Grammophon"));
+        assert_eq!(sheet.catalog_no.as_deref(), Some("DG 477 5569"));
+        assert_eq!(sheet.release_year, Some(1973));
+        assert_eq!(sheet.tracks.len(), 3);
+        assert_eq!(sheet.tracks[0].composer.as_deref(), Some("Gustav Mahler"));
+        assert_eq!(
+            sheet.tracks[1].composer.as_deref(),
+            Some("Gustav Mahler (arr. Karajan)")
+        );
+        assert_eq!(
+            sheet.tracks[2].composer.as_deref(),
+            Some("Sergei Rachmaninoff")
+        );
+
+        // Fallback to top-level CATALOG + REM PUBLISHER + REM YEAR when REM CATALOGNUMBER is absent
+        let cue_fallback = r#"CATALOG "ECM 1064/65"
+REM PUBLISHER "ECM Records"
+REM YEAR 1975
+PERFORMER "Keith Jarrett"
+TITLE "The Koln Concert"
+FILE "Mahler5.flac" WAVE
+  TRACK 01 AUDIO
+    TITLE "Part I"
+    INDEX 01 00:00:00
+"#;
+        let sheet2 = parse_cue_str(cue_fallback, &cue_path, tmp.path()).unwrap();
+        assert_eq!(sheet2.label.as_deref(), Some("ECM Records"));
+        assert_eq!(sheet2.catalog_no.as_deref(), Some("ECM 1064/65"));
+        assert_eq!(sheet2.release_year, Some(1975));
+
+        // Year bounds validation
+        assert_eq!(parse_valid_release_year("1900"), Some(1900));
+        assert_eq!(parse_valid_release_year("1959-08-17"), Some(1959));
+        assert_eq!(parse_valid_release_year("2100"), Some(2100));
+        assert_eq!(parse_valid_release_year("1899"), None);
+        assert_eq!(parse_valid_release_year("2101"), None);
+        assert_eq!(parse_valid_release_year("19850"), None);
     }
 }

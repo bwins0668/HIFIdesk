@@ -429,6 +429,7 @@ mod tests {
             bitrate_kbps: 2800,
             is_favorite: false,
             cover_path: None,
+            ..Default::default()
         }
     }
 

@@ -128,6 +128,7 @@ impl OpticalTrack {
             bitrate_kbps: self.bitrate_kbps,
             is_favorite: false,
             cover_path: cover_path.map(str::to_string),
+            ..Default::default()
         }
     }
 }

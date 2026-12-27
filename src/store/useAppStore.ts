@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import type {
   AbCompareState,
   AlbumCard,
@@ -51,10 +52,13 @@ import type {
   DownloadTask,
   EnqueueTaskRequest,
   GracefulStopMode,
+  JournalSyncResult,
   LanDiscoveredDap,
   LanFavoritesSyncResult,
   LanHandoffResult,
+  LanNowPlayingSnapshot,
   LanPairRequest,
+  LanTransportCommand,
   LibraryDeleteResult,
   LibraryPlayHistorySnapshot,
   LibraryPruneResult,
@@ -643,6 +647,9 @@ interface AppStoreState {
   repackageAlbumId: string | null;
   repackageAlbumTitle: string | null;
   repackageProgress: RepackageProgressEvent | null;
+  tagFilenameModalOpen: boolean;
+  tagFilenameAlbumId: string | null;
+  tagFilenameAlbumTitle: string | null;
   batchPurityModalOpen: boolean;
   duplicateEditionsModalOpen: boolean;
   coverRematchModalOpen: boolean;
@@ -691,6 +698,7 @@ interface AppStoreState {
   pcLanBusy: boolean;
   handoffBusy: boolean;
   dapFavSyncing: boolean;
+  journalSyncing: boolean;
   dapSyncProgress: DapSyncProgressEvent | null;
   dapBatchProgress: DapBatchProgressEvent | null;
   dapEnrichProgress: DapEnrichProgressEvent | null;
@@ -761,6 +769,8 @@ interface AppStoreState {
   openRepackageModal: (albumId: string, title: string) => void;
   closeRepackageModal: () => void;
   handleRepackageProgress: (ev: RepackageProgressEvent) => void;
+  openTagFilenameModal: (albumId: string, title: string) => void;
+  closeTagFilenameModal: () => void;
   setFocusLibraryAlbumId: (albumId: string | null) => void;
   setFocusDapAlbumId: (albumId: string | null) => void;
   locateCurrentTrackAlbum: () => void;
@@ -888,6 +898,11 @@ interface AppStoreState {
   pushHandoffToPlayer: (deviceId?: string) => Promise<LanHandoffResult | null>;
   pullHandoffFromPlayer: (deviceId?: string) => Promise<LanHandoffResult | null>;
   syncDapFavorites: (deviceId?: string) => Promise<LanFavoritesSyncResult | null>;
+  syncDapJournal: (deviceId?: string) => Promise<JournalSyncResult | null>;
+  sendDapRemoteTransport: (
+    command: LanTransportCommand,
+    deviceId?: string,
+  ) => Promise<LanNowPlayingSnapshot | null>;
   loadDapLanAlbumTracks: (deviceId: string, albumId: string) => Promise<DapTrack[]>;
   syncPlaylistToDap: (playlistId: string, deviceId?: string | null) => Promise<void>;
   scanDapLibrary: (deviceId?: string | null) => Promise<DapLibrarySnapshot | null>;
@@ -1095,6 +1110,8 @@ interface AppStoreState {
   setMediaKeysEnabled: (enabled: boolean) => Promise<void>;
   exportBackupBundle: () => Promise<void>;
   importBackupBundle: () => Promise<void>;
+  exportJournalSnapshot: () => Promise<void>;
+  importJournalSnapshot: () => Promise<void>;
   handleNewReleaseEvent: (notice: NewReleaseNotice) => void;
 }
 
@@ -1141,6 +1158,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   repackageAlbumId: null,
   repackageAlbumTitle: null,
   repackageProgress: null,
+  tagFilenameModalOpen: false,
+  tagFilenameAlbumId: null,
+  tagFilenameAlbumTitle: null,
   batchPurityModalOpen: false,
   duplicateEditionsModalOpen: false,
   coverRematchModalOpen: false,
@@ -1185,6 +1205,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   pcLanBusy: false,
   handoffBusy: false,
   dapFavSyncing: false,
+  journalSyncing: false,
   dapSyncProgress: null,
   dapBatchProgress: null,
   dapEnrichProgress: null,
@@ -1427,6 +1448,25 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   handleRepackageProgress: (ev) => {
     set({ repackageProgress: ev.running ? ev : null });
+  },
+
+  openTagFilenameModal: (albumId, title) => {
+    const trimmedId = (albumId || '').trim();
+    if (!trimmedId) return;
+    const cleanTitle = (title || '').trim() || null;
+    set({
+      tagFilenameModalOpen: true,
+      tagFilenameAlbumId: trimmedId,
+      tagFilenameAlbumTitle: cleanTitle,
+    });
+  },
+
+  closeTagFilenameModal: () => {
+    set({
+      tagFilenameModalOpen: false,
+      tagFilenameAlbumId: null,
+      tagFilenameAlbumTitle: null,
+    });
   },
 
   setFocusLibraryAlbumId: (albumId) => set({ focusLibraryAlbumId: albumId }),
@@ -4028,6 +4068,88 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         tone: 'error',
         title: '同步收藏失败',
         description: parseIpcError(err).message,
+      });
+      return null;
+    }
+  },
+
+  syncDapJournal: async (deviceId) => {
+    if (!isTauriRuntime() || get().journalSyncing) return null;
+    const targetDeviceId =
+      deviceId ??
+      get().dapSnapshot.device?.deviceId ??
+      get().settings.preferredDapDeviceId ??
+      null;
+    set({ journalSyncing: true });
+    try {
+      const result = await tauriApi.dapSyncJournalWithPlayer(targetDeviceId);
+      const reloadOps: Promise<unknown>[] = [
+        get().refreshLibrary(),
+        get().refreshPlayHistory(),
+        get().refreshFavoriteTracks(),
+        get().refreshPlaylists(),
+      ];
+      if (get().allLocalTracks.length > 0) {
+        reloadOps.push(get().refreshAllLocalTracks());
+      }
+      await Promise.allSettled(reloadOps);
+      set({ journalSyncing: false });
+
+      const s = result.summary;
+      const addedFavs = (s.addedFavoriteAlbums || 0) + (s.addedFavoriteTracks || 0);
+      const mergedPlaylists = s.mergedPlaylists || 0;
+      const mergedPlaylistTracks = s.mergedPlaylistTracks || 0;
+      const updatedPlays =
+        (s.updatedAlbumPlayStats || 0) + (s.updatedTrackPlayStats || 0);
+      const updatedOffsets = s.updatedLyricOffsets || 0;
+      const playlistSegment =
+        mergedPlaylists > 0
+          ? `歌单 +${mergedPlaylists}`
+          : mergedPlaylistTracks > 0
+            ? `歌单曲目 +${mergedPlaylistTracks}`
+            : '歌单 +0';
+      const titleParts = [
+        `收藏 +${addedFavs}`,
+        playlistSegment,
+        `播放记录 +${updatedPlays}`,
+      ];
+      if (updatedOffsets > 0) {
+        titleParts.push(`歌词偏移 +${updatedOffsets}`);
+      }
+
+      get().pushToast({
+        tone: 'success',
+        title: `日志已同步：${titleParts.join(' · ')}`,
+        description: result.note?.trim() || undefined,
+      });
+      return result;
+    } catch (err) {
+      set({ journalSyncing: false });
+      const parsed = parseIpcError(err);
+      get().pushToast({
+        tone: parsed.isLanPinRequired ? 'warning' : 'error',
+        title: parsed.isLanPinRequired ? '配对码验证失败' : '同步典藏日志失败',
+        description: parsed.message,
+      });
+      return null;
+    }
+  },
+
+  sendDapRemoteTransport: async (command, deviceId) => {
+    if (!isTauriRuntime()) return null;
+    const targetDeviceId =
+      deviceId ??
+      get().dapSnapshot.device?.deviceId ??
+      get().settings.preferredDapDeviceId ??
+      null;
+    try {
+      return await tauriApi.dapRemoteSendTransport(command, targetDeviceId);
+    } catch (err) {
+      const parsed = parseIpcError(err);
+      get().pushToast({
+        tone: parsed.isLanPinRequired ? 'warning' : 'error',
+        title: parsed.isLanPinRequired ? '配对码验证失败' : '无线遥控指令失败',
+        description: parsed.message,
       });
       return null;
     }
@@ -7185,6 +7307,95 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       get().pushToast({
         tone: 'error',
         title: '导入备份失败',
+        description: parseIpcError(err).message,
+      });
+    }
+  },
+
+  exportJournalSnapshot: async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const selected = await saveDialog({
+        title: '导出典藏日志快照',
+        defaultPath: 'hiresdesk-journal.hiressnap.json',
+        filters: [{ name: 'HiResDesk 典藏快照', extensions: ['json'] }],
+      });
+      if (typeof selected !== 'string' || !selected.trim()) return;
+      const res = await tauriApi.journalExportSnapshot(selected);
+      const totalFavs = (res.favoriteAlbums || 0) + (res.favoriteTracks || 0);
+      const parts = [
+        `收藏 ${totalFavs}`,
+        `歌单 ${res.playlists || 0}`,
+        `播放记录 ${res.playStatEntries || 0}`,
+      ];
+      if ((res.lyricOffsets || 0) > 0) {
+        parts.push(`歌词偏移 ${res.lyricOffsets}`);
+      }
+      get().pushToast({
+        tone: 'success',
+        title: '典藏快照已导出',
+        description: `${parts.join(' · ')} · ${formatBytes(res.bytesWritten)}`,
+      });
+    } catch (err) {
+      get().pushToast({
+        tone: 'error',
+        title: '导出典藏快照失败',
+        description: parseIpcError(err).message,
+      });
+    }
+  },
+
+  importJournalSnapshot: async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const selected = await openDialog({
+        directory: false,
+        multiple: false,
+        title: '导入典藏日志快照',
+        filters: [{ name: 'HiResDesk 典藏快照', extensions: ['json'] }],
+      });
+      if (typeof selected !== 'string' || !selected.trim()) return;
+      const s = await tauriApi.journalImportSnapshot(selected);
+      const reloadOps: Promise<unknown>[] = [
+        get().refreshLibrary(),
+        get().refreshPlayHistory(),
+        get().refreshFavoriteTracks(),
+        get().refreshPlaylists(),
+      ];
+      if (get().allLocalTracks.length > 0) {
+        reloadOps.push(get().refreshAllLocalTracks());
+      }
+      await Promise.allSettled(reloadOps);
+
+      const addedFavs = (s.addedFavoriteAlbums || 0) + (s.addedFavoriteTracks || 0);
+      const mergedPlaylists = s.mergedPlaylists || 0;
+      const mergedPlaylistTracks = s.mergedPlaylistTracks || 0;
+      const updatedPlays =
+        (s.updatedAlbumPlayStats || 0) + (s.updatedTrackPlayStats || 0);
+      const updatedOffsets = s.updatedLyricOffsets || 0;
+      const playlistSegment =
+        mergedPlaylists > 0
+          ? `歌单 +${mergedPlaylists}`
+          : mergedPlaylistTracks > 0
+            ? `歌单曲目 +${mergedPlaylistTracks}`
+            : '歌单 +0';
+      const titleParts = [
+        `收藏 +${addedFavs}`,
+        playlistSegment,
+        `播放记录 +${updatedPlays}`,
+      ];
+      if (updatedOffsets > 0) {
+        titleParts.push(`歌词偏移 +${updatedOffsets}`);
+      }
+
+      get().pushToast({
+        tone: 'success',
+        title: `典藏快照已合并：${titleParts.join(' · ')}`,
+      });
+    } catch (err) {
+      get().pushToast({
+        tone: 'error',
+        title: '导入典藏快照失败',
         description: parseIpcError(err).message,
       });
     }

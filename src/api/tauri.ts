@@ -76,11 +76,15 @@ import {
   type EnqueueTaskRequest,
   type FullLibraryDedupReport,
   type GracefulStopMode,
+  type JournalExportResult,
+  type JournalMergeSummary,
+  type JournalSyncResult,
   type LanDiscoveredDap,
   type LanFavoritesSyncResult,
   type LanHandoffResult,
   type LanNowPlayingSnapshot,
   type LanPairRequest,
+  type LanTransportCommand,
   type LibraryDeleteResult,
   type LibraryFolderBrowseResult,
   type LibraryPlayHistorySnapshot,
@@ -116,6 +120,10 @@ import {
   type SacdExportResult,
   type SacdIsoInfo,
   type SiteAuthStatus,
+  type TagFilenameApplyRequest,
+  type TagFilenameApplyResult,
+  type TagFilenamePreviewRequest,
+  type TagFilenamePreviewResult,
   type TrackMediaAssets,
   type UpdateLocalAlbumMetaRequest,
   type WaveformEnvelope,
@@ -1345,6 +1353,22 @@ export const tauriApi = {
     return invoke<boolean>('library_cancel_repackage');
   },
 
+  libraryPreviewTagFilename(
+    request: TagFilenamePreviewRequest,
+  ): Promise<TagFilenamePreviewResult> {
+    return invoke<TagFilenamePreviewResult>('library_preview_tag_filename', { request });
+  },
+
+  libraryApplyTagFilename(
+    request: TagFilenameApplyRequest,
+  ): Promise<TagFilenameApplyResult> {
+    return invoke<TagFilenameApplyResult>('library_apply_tag_filename', { request });
+  },
+
+  libraryBackfillClassicalMeta(): Promise<number> {
+    return invoke<number>('library_backfill_classical_meta');
+  },
+
   // --- Audio Player (`libmpv`) ---
   playerGetState(): Promise<PlaybackState> {
     return invoke<PlaybackState>('player_get_state');
@@ -1980,6 +2004,22 @@ export const tauriApi = {
     });
   },
 
+  dapRemoteSendTransport(
+    command: LanTransportCommand,
+    deviceId?: string | null,
+  ): Promise<LanNowPlayingSnapshot> {
+    return invoke<LanNowPlayingSnapshot>('dap_remote_send_transport', {
+      command,
+      deviceId: deviceId ?? null,
+    });
+  },
+
+  dapSyncJournalWithPlayer(deviceId?: string | null): Promise<JournalSyncResult> {
+    return invoke<JournalSyncResult>('dap_sync_journal_with_player', {
+      deviceId: deviceId ?? null,
+    });
+  },
+
   // --- PC LAN Media Server ---
   pcLanGetStatus(): Promise<PcLanServerStatus> {
     return invoke<PcLanServerStatus>('pc_lan_get_status');
@@ -2039,6 +2079,14 @@ export const tauriApi = {
 
   backupImportBundle(srcPath: string): Promise<BackupRestoreSummary> {
     return invoke<BackupRestoreSummary>('backup_import_bundle', { srcPath });
+  },
+
+  journalExportSnapshot(destPath: string): Promise<JournalExportResult> {
+    return invoke<JournalExportResult>('journal_export_snapshot', { destPath });
+  },
+
+  journalImportSnapshot(srcPath: string): Promise<JournalMergeSummary> {
+    return invoke<JournalMergeSummary>('journal_import_snapshot', { srcPath });
   },
 
   updaterCheck(): Promise<AppUpdateCheckResult> {

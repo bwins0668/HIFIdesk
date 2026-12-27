@@ -874,6 +874,7 @@ mod tests {
             total_duration_secs: 180.0,
             is_favorite: false,
             added_at: 1_700_000_000,
+            ..Default::default()
         }
     }
 
@@ -905,6 +906,7 @@ mod tests {
             bitrate_kbps: 4608,
             is_favorite: false,
             cover_path: None,
+            ..Default::default()
         }
     }
 

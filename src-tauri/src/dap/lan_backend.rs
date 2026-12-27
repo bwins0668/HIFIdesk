@@ -28,9 +28,9 @@ use crate::dap::{
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    CachedDapTrackMeta, DapAlbum, DapDeviceInfo, DapStorageInfo, DapStorageKind, DapTrack,
-    DapTransport, HandoffTrackDescriptor, LanDiscoveredDap, LanHandoffRequest,
-    LanNowPlayingSnapshot,
+    CachedDapTrackMeta, CollectionJournalBundle, DapAlbum, DapDeviceInfo, DapStorageInfo,
+    DapStorageKind, DapTrack, DapTransport, HandoffTrackDescriptor, JournalMergeSummary,
+    LanDiscoveredDap, LanHandoffRequest, LanNowPlayingSnapshot, LanTransportCommand,
 };
 
 pub const LAN_DISCOVERY_PORT: u16 = 28921;
@@ -53,6 +53,7 @@ const LAN_ALBUM_TIMEOUT_SECS: u64 = 10;
 const LAN_COVER_TIMEOUT_SECS: u64 = 10;
 const LAN_DIFF_TIMEOUT_SECS: u64 = 15;
 const LAN_SYNC_META_TIMEOUT_SECS: u64 = 12;
+const LAN_JOURNAL_SYNC_TIMEOUT_SECS: u64 = 15;
 const LAN_HANDOFF_TIMEOUT_SECS: u64 = 6;
 const LAN_PAUSE_TIMEOUT_MS: u64 = 1500;
 
@@ -2286,9 +2287,82 @@ pub async fn sync_lan_favorites_async(
 }
 
 // ============================================================================
-// `:28920` HTTP Protocol — Cross-Device Playback Handoff
-// (`GET /api/now-playing`, `POST /api/handoff`, `POST /api/playback/pause`)
+// `:28920` HTTP Protocol — Cross-Device Playback Handoff, HiRes Remote & Journal Sync
+// (`GET /api/now-playing`, `POST /api/transport`, `POST /api/handoff`,
+//  `POST /api/pause`, `POST /api/playback/pause`, `POST /api/journal/sync`)
 // ============================================================================
+
+fn url_has_query_param(url: &str, param_name: &str) -> bool {
+    let without_frag = url.split('#').next().unwrap_or(url);
+    let Some((_, query)) = without_frag.split_once('?') else {
+        return false;
+    };
+    query.split('&').any(|pair| {
+        let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
+        key.eq_ignore_ascii_case(param_name)
+    })
+}
+
+fn append_pin_query_if_missing(url: &str, effective_pin: &str) -> String {
+    if effective_pin.is_empty() || url_has_query_param(url, "pin") {
+        return url.to_string();
+    }
+    let encoded_pin = urlencoding::encode(effective_pin);
+    let (base_part, frag_part) = match url.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (url, None),
+    };
+    let sep = if base_part.contains('?') {
+        if base_part.ends_with('?') || base_part.ends_with('&') {
+            ""
+        } else {
+            "&"
+        }
+    } else {
+        "?"
+    };
+    match frag_part {
+        Some(frag) => format!("{base_part}{sep}pin={encoded_pin}#{frag}"),
+        None => format!("{base_part}{sep}pin={encoded_pin}"),
+    }
+}
+
+/// Resolve a remote `cover_url` (relative `/api/cover?albumId=...` or absolute `http://...`)
+/// into a direct WebView-loadable authenticated `http://<host>:<port>...&pin=<urlencoded>` URL.
+pub(crate) fn normalize_lan_cover_url(
+    raw_cover_url: Option<&str>,
+    endpoint: &LanEndpoint,
+    pin: &str,
+) -> Option<String> {
+    let trimmed = raw_cover_url.map(str::trim).filter(|s| !s.is_empty())?;
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("data:")
+        || lower.starts_with("blob:")
+        || lower.starts_with("asset:")
+        || lower.starts_with("tauri:")
+    {
+        return Some(trimmed.to_string());
+    }
+
+    let effective_pin = if !pin.trim().is_empty() {
+        pin.trim()
+    } else {
+        endpoint.pin.trim()
+    };
+
+    let resolved = if lower.starts_with("http://") || lower.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        let base = format_base_url(&endpoint.last_ip, endpoint.port);
+        if trimmed.starts_with('/') {
+            format!("{base}{trimmed}")
+        } else {
+            format!("{base}/{trimmed}")
+        }
+    };
+
+    Some(append_pin_query_if_missing(&resolved, effective_pin))
+}
 
 fn default_handoff_wire_disc_one() -> u32 {
     1
@@ -2380,28 +2454,91 @@ struct LanNowPlayingSnapshotWire {
     current_track: Option<LanNowPlayingTrackWire>,
     #[serde(default)]
     queue: Vec<LanNowPlayingTrackWire>,
+    #[serde(default, alias = "queue_index")]
+    queue_index: i64,
+    #[serde(default, alias = "duration_secs")]
+    duration_secs: f64,
+    #[serde(default, alias = "output_device")]
+    output_device: String,
+    #[serde(default, alias = "bit_perfect")]
+    bit_perfect: bool,
+    #[serde(default, alias = "signal_summary")]
+    signal_summary: String,
+    #[serde(default, alias = "cover_url")]
+    cover_url: Option<String>,
+    #[serde(default, alias = "volume_scalar")]
+    volume_scalar: Option<f64>,
+    #[serde(default, alias = "volume_locked_bit_perfect")]
+    volume_locked_bit_perfect: bool,
+    #[serde(default, alias = "nowPlaying", alias = "now_playing")]
+    snapshot: Option<Box<LanNowPlayingSnapshotWire>>,
 }
 
 impl From<LanNowPlayingSnapshotWire> for LanNowPlayingSnapshot {
-    fn from(wire: LanNowPlayingSnapshotWire) -> Self {
+    fn from(mut wire: LanNowPlayingSnapshotWire) -> Self {
+        let outer_ok = wire.ok;
+        let effective = match wire.snapshot.take() {
+            Some(inner) => *inner,
+            None => wire,
+        };
+        let current_track = effective.current_track.map(HandoffTrackDescriptor::from);
+        let duration_secs =
+            if effective.duration_secs.is_finite() && effective.duration_secs > 0.0 {
+                effective.duration_secs
+            } else {
+                current_track
+                    .as_ref()
+                    .map(|t| t.duration_secs)
+                    .filter(|d| d.is_finite() && *d > 0.0)
+                    .unwrap_or(0.0)
+            };
+        let volume_scalar = effective
+            .volume_scalar
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0));
+        let cover_url = effective
+            .cover_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         Self {
-            ok: wire.ok,
-            is_playing: wire.is_playing,
-            position_secs: if wire.position_secs.is_finite() {
-                wire.position_secs.max(0.0)
+            ok: effective.ok || outer_ok,
+            is_playing: effective.is_playing,
+            position_secs: if effective.position_secs.is_finite() {
+                effective.position_secs.max(0.0)
             } else {
                 0.0
             },
-            loop_mode: wire.loop_mode,
-            device_name: wire.device_name,
-            current_track: wire.current_track.map(HandoffTrackDescriptor::from),
-            queue: wire
+            loop_mode: effective.loop_mode,
+            device_name: effective.device_name,
+            current_track,
+            queue: effective
                 .queue
                 .into_iter()
                 .map(HandoffTrackDescriptor::from)
                 .collect(),
+            queue_index: effective.queue_index.max(0) as usize,
+            duration_secs,
+            output_device: effective.output_device,
+            bit_perfect: effective.bit_perfect,
+            signal_summary: effective.signal_summary,
+            cover_url,
+            volume_scalar,
+            volume_locked_bit_perfect: effective.volume_locked_bit_perfect,
         }
     }
+}
+
+fn parse_lan_now_playing_snapshot(
+    raw_bytes: &[u8],
+    endpoint: &LanEndpoint,
+    effective_pin: &str,
+) -> AppResult<LanNowPlayingSnapshot> {
+    let wire: LanNowPlayingSnapshotWire = serde_json::from_slice(raw_bytes)
+        .map_err(|e| AppError::Parse(format!("解析无线播放器当前播放状态失败: {e}")))?;
+    let mut snap = LanNowPlayingSnapshot::from(wire);
+    snap.cover_url = normalize_lan_cover_url(snap.cover_url.as_deref(), endpoint, effective_pin);
+    Ok(snap)
 }
 
 /// Fetch live playback state snapshot from a paired LAN player
@@ -2457,9 +2594,287 @@ pub async fn fetch_lan_now_playing_async(
         .bytes()
         .await
         .map_err(|e| AppError::Network(format!("读取无线播放器当前播放响应失败: {e}")))?;
-    let wire: LanNowPlayingSnapshotWire = serde_json::from_slice(&raw_bytes)
-        .map_err(|e| AppError::Parse(format!("解析无线播放器当前播放状态失败: {e}")))?;
-    Ok(LanNowPlayingSnapshot::from(wire))
+    parse_lan_now_playing_snapshot(&raw_bytes, endpoint, effective_pin)
+}
+
+/// Send a HiRes Remote transport command to a paired LAN player
+/// (`POST http://<host>:<port>/api/transport?pin=<urlencoded>` with `X-HiRes-Pin`).
+/// On older builds returning `404`/`405`/`501`, `action == "pause"` falls back gracefully to
+/// `POST /api/pause` (then `/api/playback/pause`) + `fetch_lan_now_playing`.
+pub fn send_lan_transport_command(
+    endpoint: &LanEndpoint,
+    pin: &str,
+    cmd: &LanTransportCommand,
+) -> AppResult<LanNowPlayingSnapshot> {
+    let ep = endpoint.clone();
+    let pin_owned = pin.to_string();
+    let cmd_owned = cmd.clone();
+    block_on_lan(async move {
+        send_lan_transport_command_async(&ep, &pin_owned, &cmd_owned).await
+    })
+}
+
+pub async fn send_lan_transport_command_async(
+    endpoint: &LanEndpoint,
+    pin: &str,
+    cmd: &LanTransportCommand,
+) -> AppResult<LanNowPlayingSnapshot> {
+    let effective_pin = if !pin.trim().is_empty() {
+        pin.trim()
+    } else {
+        endpoint.pin.trim()
+    };
+
+    let client = build_lan_http_client(Some(Duration::from_secs(LAN_HANDOFF_TIMEOUT_SECS)))?;
+    let base = format_base_url(&endpoint.last_ip, endpoint.port);
+    let encoded_pin = urlencoding::encode(effective_pin);
+    let url = format!("{base}/api/transport?pin={encoded_pin}");
+    let headers = build_pin_headers(effective_pin)?;
+
+    let resp = client
+        .post(&url)
+        .headers(headers.clone())
+        .json(cmd)
+        .send()
+        .await
+        .map_err(|e| AppError::Network(format!("发送无线遥控指令失败: {e}")))?;
+
+    let status = resp.status();
+    check_lan_auth_status(status)?;
+    if status == StatusCode::NOT_FOUND
+        || status == StatusCode::METHOD_NOT_ALLOWED
+        || status == StatusCode::NOT_IMPLEMENTED
+    {
+        if cmd.action.trim().eq_ignore_ascii_case("pause") {
+            let pause_url = format!("{base}/api/pause?pin={encoded_pin}");
+            let pause_resp = client
+                .post(&pause_url)
+                .headers(headers.clone())
+                .send()
+                .await
+                .map_err(|e| AppError::Network(format!("发送无线暂停指令失败: {e}")))?;
+            let pause_status = pause_resp.status();
+            check_lan_auth_status(pause_status)?;
+            if pause_status == StatusCode::NOT_FOUND
+                || pause_status == StatusCode::METHOD_NOT_ALLOWED
+                || pause_status == StatusCode::NOT_IMPLEMENTED
+            {
+                let legacy_pause_url = format!("{base}/api/playback/pause?pin={encoded_pin}");
+                let legacy_resp = client
+                    .post(&legacy_pause_url)
+                    .headers(headers)
+                    .send()
+                    .await
+                    .map_err(|e| AppError::Network(format!("发送无线暂停指令失败: {e}")))?;
+                let legacy_status = legacy_resp.status();
+                check_lan_auth_status(legacy_status)?;
+                if !legacy_status.is_success() {
+                    return Err(AppError::Network(
+                        "当前播放器版本暂不支持无线遥控指令".to_string(),
+                    ));
+                }
+            } else if !pause_status.is_success() {
+                return Err(AppError::Network(format!(
+                    "发送无线暂停指令返回异常 ({pause_status})"
+                )));
+            }
+            return fetch_lan_now_playing_async(endpoint, effective_pin).await;
+        }
+        return Err(AppError::Network(
+            "当前播放器版本暂不支持无线遥控指令".to_string(),
+        ));
+    }
+    if !status.is_success() {
+        let err_detail = resp
+            .bytes()
+            .await
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| {
+                v.get("message")
+                    .or_else(|| v.get("error"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+        return match err_detail {
+            Some(detail) => Err(AppError::Network(format!(
+                "无线遥控指令执行失败 ({status}): {detail}"
+            ))),
+            None => Err(AppError::Network(format!(
+                "无线遥控接口返回异常 ({status})"
+            ))),
+        };
+    }
+
+    let raw_bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| AppError::Network(format!("读取无线遥控响应失败: {e}")))?;
+    if raw_bytes.is_empty() {
+        return fetch_lan_now_playing_async(endpoint, effective_pin).await;
+    }
+    parse_lan_now_playing_snapshot(&raw_bytes, endpoint, effective_pin)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JournalMergeSummaryWire {
+    #[serde(default, alias = "added_favorite_albums")]
+    added_favorite_albums: u32,
+    #[serde(default, alias = "added_favorite_tracks")]
+    added_favorite_tracks: u32,
+    #[serde(default, alias = "merged_playlists")]
+    merged_playlists: u32,
+    #[serde(default, alias = "merged_playlist_tracks")]
+    merged_playlist_tracks: u32,
+    #[serde(default, alias = "updated_album_play_stats")]
+    updated_album_play_stats: u32,
+    #[serde(default, alias = "updated_track_play_stats")]
+    updated_track_play_stats: u32,
+    #[serde(default, alias = "updated_lyric_offsets")]
+    updated_lyric_offsets: u32,
+}
+
+impl From<JournalMergeSummaryWire> for JournalMergeSummary {
+    fn from(w: JournalMergeSummaryWire) -> Self {
+        Self {
+            added_favorite_albums: w.added_favorite_albums,
+            added_favorite_tracks: w.added_favorite_tracks,
+            merged_playlists: w.merged_playlists,
+            merged_playlist_tracks: w.merged_playlist_tracks,
+            updated_album_play_stats: w.updated_album_play_stats,
+            updated_track_play_stats: w.updated_track_play_stats,
+            updated_lyric_offsets: w.updated_lyric_offsets,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LanJournalSyncEnvelopeWire {
+    #[serde(default)]
+    ok: Option<bool>,
+    #[serde(default, alias = "remoteSummary", alias = "remote_summary")]
+    summary: Option<JournalMergeSummaryWire>,
+    #[serde(default, alias = "bundle")]
+    journal: Option<CollectionJournalBundle>,
+    #[serde(default, alias = "message")]
+    error: Option<String>,
+}
+
+/// Bidirectional Collection Journal sync via
+/// `POST http://<host>:<port>/api/journal/sync?pin=<urlencoded>` with `X-HiRes-Pin`.
+/// Returns `(remote_journal, remote_summary, supported)` where `supported == false` indicates
+/// HTTP `404`/`405`/`501` on older players so callers can gracefully fall back to favorites sync.
+pub fn sync_lan_journal(
+    endpoint: &LanEndpoint,
+    pin: &str,
+    local_bundle: &CollectionJournalBundle,
+) -> AppResult<(Option<CollectionJournalBundle>, Option<JournalMergeSummary>, bool)> {
+    let ep = endpoint.clone();
+    let pin_owned = pin.to_string();
+    let bundle_owned = local_bundle.clone();
+    block_on_lan(async move { sync_lan_journal_async(&ep, &pin_owned, &bundle_owned).await })
+}
+
+pub async fn sync_lan_journal_async(
+    endpoint: &LanEndpoint,
+    pin: &str,
+    local_bundle: &CollectionJournalBundle,
+) -> AppResult<(Option<CollectionJournalBundle>, Option<JournalMergeSummary>, bool)> {
+    let effective_pin = if !pin.trim().is_empty() {
+        pin.trim()
+    } else {
+        endpoint.pin.trim()
+    };
+
+    let client = build_lan_http_client(Some(Duration::from_secs(LAN_JOURNAL_SYNC_TIMEOUT_SECS)))?;
+    let url = format!(
+        "{}/api/journal/sync?pin={}",
+        format_base_url(&endpoint.last_ip, endpoint.port),
+        urlencoding::encode(effective_pin),
+    );
+    let headers = build_pin_headers(effective_pin)?;
+
+    let resp = client
+        .post(&url)
+        .headers(headers)
+        .json(local_bundle)
+        .send()
+        .await
+        .map_err(|e| AppError::Network(format!("同步无线典藏日志失败: {e}")))?;
+
+    let status = resp.status();
+    check_lan_auth_status(status)?;
+    if status == StatusCode::NOT_FOUND
+        || status == StatusCode::METHOD_NOT_ALLOWED
+        || status == StatusCode::NOT_IMPLEMENTED
+    {
+        return Ok((None, None, false));
+    }
+    if !status.is_success() {
+        let err_detail = resp
+            .bytes()
+            .await
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| {
+                v.get("message")
+                    .or_else(|| v.get("error"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+        return match err_detail {
+            Some(detail) => Err(AppError::Network(format!(
+                "无线典藏日志同步失败 ({status}): {detail}"
+            ))),
+            None => Err(AppError::Network(format!(
+                "无线典藏日志同步接口返回异常 ({status})"
+            ))),
+        };
+    }
+
+    let raw_bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| AppError::Network(format!("读取无线典藏日志同步响应失败: {e}")))?;
+    if raw_bytes.is_empty() {
+        return Ok((None, None, true));
+    }
+    let parsed_val: serde_json::Value = serde_json::from_slice(&raw_bytes)
+        .map_err(|e| AppError::Parse(format!("解析无线典藏日志同步响应失败: {e}")))?;
+
+    let is_bare_bundle = parsed_val.is_object()
+        && parsed_val.get("journal").is_none()
+        && parsed_val.get("bundle").is_none()
+        && parsed_val.get("formatVersion").is_some();
+
+    if is_bare_bundle {
+        let bundle: CollectionJournalBundle = serde_json::from_value(parsed_val)
+            .map_err(|e| AppError::Parse(format!("解析远端典藏日志数据包失败: {e}")))?;
+        return Ok((Some(bundle), None, true));
+    }
+
+    let envelope: LanJournalSyncEnvelopeWire = serde_json::from_value(parsed_val)
+        .map_err(|e| AppError::Parse(format!("解析无线典藏日志同步结果失败: {e}")))?;
+    if envelope.ok == Some(false) && envelope.journal.is_none() && envelope.summary.is_none() {
+        if let Some(err_msg) = envelope.error.filter(|s| !s.trim().is_empty()) {
+            return Err(AppError::Network(format!(
+                "无线典藏日志同步失败: {}",
+                err_msg.trim()
+            )));
+        }
+    }
+
+    Ok((
+        envelope.journal,
+        envelope.summary.map(JournalMergeSummary::from),
+        true,
+    ))
 }
 
 /// Push current desktop playback state and queue to a paired LAN player
@@ -2546,7 +2961,7 @@ pub async fn push_lan_handoff_async(
 }
 
 /// Best-effort non-fatal pause notification to a paired LAN player
-/// (`POST http://<host>:<port>/api/playback/pause`, falling back to `/api/pause` on 404/405).
+/// (`POST http://<host>:<port>/api/pause`, falling back to `/api/playback/pause` on 404/405/501).
 /// Uses a strict 1.5s timeout and silently ignores 404/405/network errors.
 pub fn pause_lan_player_best_effort(endpoint: &LanEndpoint, pin: &str) {
     let ep = endpoint.clone();
@@ -2573,7 +2988,7 @@ async fn pause_lan_player_best_effort_async(endpoint: &LanEndpoint, pin: &str) {
 
     let base = format_base_url(&endpoint.last_ip, endpoint.port);
     let encoded_pin = urlencoding::encode(effective_pin);
-    let primary_url = format!("{base}/api/playback/pause?pin={encoded_pin}");
+    let primary_url = format!("{base}/api/pause?pin={encoded_pin}");
 
     match client
         .post(&primary_url)
@@ -2583,9 +2998,10 @@ async fn pause_lan_player_best_effort_async(endpoint: &LanEndpoint, pin: &str) {
     {
         Ok(resp)
             if resp.status() == StatusCode::NOT_FOUND
-                || resp.status() == StatusCode::METHOD_NOT_ALLOWED =>
+                || resp.status() == StatusCode::METHOD_NOT_ALLOWED
+                || resp.status() == StatusCode::NOT_IMPLEMENTED =>
         {
-            let fallback_url = format!("{base}/api/pause?pin={encoded_pin}");
+            let fallback_url = format!("{base}/api/playback/pause?pin={encoded_pin}");
             let _ = client.post(&fallback_url).headers(headers).send().await;
         }
         Ok(_) => {}
@@ -3135,7 +3551,11 @@ mod tests {
     use crate::audio::scanner::LibraryService;
     use crate::audio::AudioService;
     use crate::dap::DapService;
-    use crate::models::{DapSyncRequest, LanPairRequest, LocalAlbum, LocalTrack};
+    use crate::models::{
+        DapSyncRequest, JournalAlbumEntry, JournalAlbumPlayStat, JournalLyricOffsetEntry,
+        JournalPlaylistEntry, JournalTrackEntry, JournalTrackPlayStat, LanPairRequest, LocalAlbum,
+        LocalTrack,
+    };
 
     #[derive(Clone)]
     struct MockLanServerState {
@@ -3163,6 +3583,11 @@ mod tests {
         handoff_enabled: bool,
         now_playing_json: String,
         received_handoffs: Arc<Mutex<Vec<serde_json::Value>>>,
+        transport_enabled: bool,
+        received_transport_cmds: Arc<Mutex<Vec<serde_json::Value>>>,
+        journal_sync_enabled: bool,
+        journal_response_json: String,
+        received_journal_syncs: Arc<Mutex<Vec<serde_json::Value>>>,
         pause_calls: Arc<Mutex<Vec<String>>>,
         last_pin_header: Arc<Mutex<Option<String>>>,
     }
@@ -3229,6 +3654,11 @@ mod tests {
                 handoff_enabled: false,
                 now_playing_json: r#"{"ok":true,"isPlaying":false,"positionSecs":0.0,"loopMode":"list","deviceName":"FiiO M21 Wireless","currentTrack":null,"queue":[]}"#.to_string(),
                 received_handoffs: Arc::new(Mutex::new(Vec::new())),
+                transport_enabled: false,
+                received_transport_cmds: Arc::new(Mutex::new(Vec::new())),
+                journal_sync_enabled: false,
+                journal_response_json: r#"{"ok":true}"#.to_string(),
+                received_journal_syncs: Arc::new(Mutex::new(Vec::new())),
                 pause_calls: Arc::new(Mutex::new(Vec::new())),
                 last_pin_header: Arc::new(Mutex::new(None)),
             }
@@ -3309,20 +3739,35 @@ mod tests {
             }
         }
 
+        let content_length: usize = headers
+            .get("content-length")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+
         let header_pin = headers.get("x-hires-pin").cloned();
         *state.last_pin_header.lock().unwrap() = header_pin.clone();
         let provided_pin = header_pin
             .or_else(|| extract_mock_query_param(query, "pin"))
             .unwrap_or_default();
         if provided_pin != state.expected_pin {
+            // Drain bounded request body (up to 256 KiB) before replying 401 so Windows Winsock
+            // does not emit a TCP RST (WSAECONNRESET) on unread buffered POST/PUT bytes.
+            const MAX_UNAUTH_DRAIN_BYTES: usize = 256 * 1024;
+            let mut drained = header_buf.len().saturating_sub(header_end);
+            let drain_target = content_length.min(MAX_UNAUTH_DRAIN_BYTES);
+            if drained < drain_target {
+                let mut sink = [0u8; 8 * 1024];
+                while drained < drain_target {
+                    let to_read = (drain_target - drained).min(sink.len());
+                    match stream.read(&mut sink[..to_read]).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => drained += n,
+                    }
+                }
+            }
             write_http_response(stream, 401, r#"{"error":"invalid pin"}"#).await?;
             return Ok(());
         }
-
-        let content_length: usize = headers
-            .get("content-length")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
 
         let mut body = header_buf[header_end..].to_vec();
         if content_length > 0 {
@@ -3490,6 +3935,68 @@ mod tests {
                     write_http_response(stream, 200, r#"{"ok":true,"accepted":true}"#).await?;
                 }
             }
+            ("POST", "/api/transport") => {
+                if !state.transport_enabled {
+                    write_http_response(stream, 404, r#"{"error":"not supported"}"#).await?;
+                } else {
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                    state
+                        .received_transport_cmds
+                        .lock()
+                        .unwrap()
+                        .push(parsed.clone());
+
+                    let mut snap_val: serde_json::Value =
+                        serde_json::from_str(&state.now_playing_json)
+                            .unwrap_or_else(|_| serde_json::json!({ "ok": true }));
+                    let action = parsed.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                    match action {
+                        "pause" => {
+                            snap_val["isPlaying"] = serde_json::json!(false);
+                        }
+                        "play" => {
+                            snap_val["isPlaying"] = serde_json::json!(true);
+                        }
+                        "seek" => {
+                            if let Some(pos) = parsed.get("positionSecs").and_then(|v| v.as_f64()) {
+                                snap_val["positionSecs"] = serde_json::json!(pos);
+                            }
+                        }
+                        "playQueueIndex" => {
+                            if let Some(idx) = parsed.get("index").and_then(|v| v.as_u64()) {
+                                snap_val["queueIndex"] = serde_json::json!(idx);
+                                snap_val["isPlaying"] = serde_json::json!(true);
+                                if let Some(trk) = snap_val
+                                    .get("queue")
+                                    .and_then(|q| q.as_array())
+                                    .and_then(|arr| arr.get(idx as usize))
+                                    .cloned()
+                                {
+                                    snap_val["currentTrack"] = trk;
+                                }
+                            }
+                        }
+                        "setLoopMode" => {
+                            if let Some(mode) = parsed.get("loopMode").and_then(|v| v.as_str()) {
+                                snap_val["loopMode"] = serde_json::json!(mode);
+                            }
+                        }
+                        _ => {}
+                    }
+                    write_http_response(stream, 200, &snap_val.to_string()).await?;
+                }
+            }
+            ("POST", "/api/journal/sync") => {
+                if !state.journal_sync_enabled {
+                    write_http_response(stream, 404, r#"{"error":"not supported"}"#).await?;
+                } else {
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                    state.received_journal_syncs.lock().unwrap().push(parsed);
+                    write_http_response(stream, 200, &state.journal_response_json).await?;
+                }
+            }
             ("POST", "/api/playback/pause") | ("POST", "/api/pause") => {
                 if !state.handoff_enabled {
                     write_http_response(stream, 404, r#"{"error":"not supported"}"#).await?;
@@ -3533,7 +4040,9 @@ mod tests {
             body.len()
         );
         stream.write_all(resp.as_bytes()).await?;
-        stream.flush().await
+        stream.flush().await?;
+        let _ = stream.shutdown().await;
+        Ok(())
     }
 
     #[test]
@@ -3902,6 +4411,7 @@ mod tests {
             total_duration_secs: 562.0,
             is_favorite: false,
             added_at: 100,
+            ..Default::default()
         };
         db.upsert_local_album(&album).unwrap();
         db.replace_album_tracks(
@@ -3925,6 +4435,7 @@ mod tests {
                 bitrate_kbps: 2800,
                 is_favorite: false,
                 cover_path: None,
+                ..Default::default()
             }],
         )
         .unwrap();
@@ -4500,6 +5011,7 @@ mod tests {
             total_duration_secs: 1500.0,
             is_favorite: false,
             added_at: 100,
+            ..Default::default()
         };
         db.upsert_local_album(&album).unwrap();
         db.replace_album_tracks(
@@ -4524,6 +5036,7 @@ mod tests {
                     bitrate_kbps: 2800,
                     is_favorite: true, // Already favorited on PC
                     cover_path: None,
+                    ..Default::default()
                 },
                 LocalTrack {
                     id: "loc-t2".to_string(),
@@ -4544,6 +5057,7 @@ mod tests {
                     bitrate_kbps: 2800,
                     is_favorite: false, // Will be pulled by relative path
                     cover_path: None,
+                    ..Default::default()
                 },
                 LocalTrack {
                     id: "loc-t3".to_string(),
@@ -4564,6 +5078,7 @@ mod tests {
                     bitrate_kbps: 2800,
                     is_favorite: false, // Will be pulled by (title, artist, album) fallback
                     cover_path: None,
+                    ..Default::default()
                 },
             ],
         )
@@ -4842,11 +5357,11 @@ mod tests {
             );
         }
 
-        // Best-effort pause sends POST /api/playback/pause cleanly
+        // Best-effort pause sends POST /api/pause first cleanly
         pause_lan_player_best_effort(&ep, "6789");
         assert_eq!(
             state.pause_calls.lock().unwrap().as_slice(),
-            &["/api/playback/pause".to_string()]
+            &["/api/pause".to_string()]
         );
 
         // Verify DapService handoff facade methods over paired LAN endpoint
@@ -4955,6 +5470,7 @@ mod tests {
             total_duration_secs: 889.0,
             is_favorite: false,
             added_at: 100,
+            ..Default::default()
         };
         db.upsert_local_album(&album).unwrap();
         db.replace_album_tracks(
@@ -4979,6 +5495,7 @@ mod tests {
                     bitrate_kbps: 2800,
                     is_favorite: false,
                     cover_path: None,
+                    ..Default::default()
                 },
                 LocalTrack {
                     id: "loc-trk-deleted".to_string(),
@@ -4999,6 +5516,7 @@ mod tests {
                     bitrate_kbps: 2600,
                     is_favorite: false,
                     cover_path: None,
+                    ..Default::default()
                 },
             ],
         )
@@ -5147,5 +5665,585 @@ mod tests {
         let empty_req = LanHandoffRequest::default();
         let empty_err = crate::dap::resolve_handoff_queue_tracks(&db, &empty_req, None);
         assert!(matches!(empty_err, Err(AppError::InvalidInput(_))));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v11_send_lan_transport_command_and_authenticated_cover_url_resolution() {
+        let mut state = MockLanServerState::new("4829");
+        state.handoff_enabled = true;
+        state.transport_enabled = true;
+        state.now_playing_json = serde_json::json!({
+            "ok": true,
+            "isPlaying": true,
+            "positionSecs": 18.0,
+            "loopMode": "list",
+            "deviceName": "FiiO M21 Wireless",
+            "queueIndex": 0,
+            "durationSecs": 562.0,
+            "outputDevice": "USB-DAC · FiiO K9 Pro ESS",
+            "bitPerfect": true,
+            "signalSummary": "FLAC · 24-bit / 96 kHz · Bit-Perfect",
+            "coverUrl": "/api/cover?albumId=alb-kob-96",
+            "volumeScalar": 1.0,
+            "volumeLockedBitPerfect": true,
+            "currentTrack": {
+                "id": "rem-trk-1",
+                "title": "So What",
+                "artist": "Miles Davis",
+                "album": "Kind of Blue",
+                "trackNo": 1,
+                "discNo": 1,
+                "relativePath": "Miles Davis - Kind of Blue/01 - So What.flac",
+                "format": "FLAC",
+                "sampleRate": 96000,
+                "bitDepth": 24,
+                "channels": 2,
+                "bitrateKbps": 2800,
+                "durationSecs": 562.0,
+                "streamUrl": "/api/stream?trackId=rem-trk-1"
+            },
+            "queue": [
+                {
+                    "id": "rem-trk-1",
+                    "title": "So What",
+                    "artist": "Miles Davis",
+                    "album": "Kind of Blue",
+                    "trackNo": 1,
+                    "discNo": 1,
+                    "relativePath": "Miles Davis - Kind of Blue/01 - So What.flac",
+                    "format": "FLAC",
+                    "sampleRate": 96000,
+                    "bitDepth": 24,
+                    "channels": 2,
+                    "bitrateKbps": 2800,
+                    "durationSecs": 562.0,
+                    "streamUrl": "/api/stream?trackId=rem-trk-1"
+                },
+                {
+                    "id": "rem-trk-2",
+                    "title": "Freddie Freeloader",
+                    "artist": "Miles Davis",
+                    "album": "Kind of Blue",
+                    "trackNo": 2,
+                    "discNo": 1,
+                    "relativePath": "Miles Davis - Kind of Blue/02 - Freddie Freeloader.flac",
+                    "format": "FLAC",
+                    "sampleRate": 96000,
+                    "bitDepth": 24,
+                    "channels": 2,
+                    "bitrateKbps": 2750,
+                    "durationSecs": 586.0,
+                    "streamUrl": "/api/stream?trackId=rem-trk-2"
+                }
+            ]
+        })
+        .to_string();
+
+        let (port, handle) = spawn_mock_lan_server(state.clone()).await;
+        let ep = LanEndpoint {
+            device_id: "lan::fiio-m21-wifi".to_string(),
+            device_name: "FiiO M21 Wireless".to_string(),
+            last_ip: "127.0.0.1".to_string(),
+            port,
+            pin: "4829".to_string(),
+            paired_at: Utc::now().timestamp(),
+        };
+
+        let expected_cover_url = format!("http://127.0.0.1:{port}/api/cover?albumId=alb-kob-96&pin=4829");
+
+        // Verify direct cover_url normalization edge cases
+        assert_eq!(
+            normalize_lan_cover_url(Some("/api/cover?albumId=alb-kob-96"), &ep, "4829").as_deref(),
+            Some(expected_cover_url.as_str())
+        );
+        assert_eq!(
+            normalize_lan_cover_url(Some("/api/cover"), &ep, "4829").as_deref(),
+            Some(format!("http://127.0.0.1:{port}/api/cover?pin=4829").as_str())
+        );
+        assert_eq!(
+            normalize_lan_cover_url(
+                Some("http://192.168.1.99:28920/api/cover?albumId=a1"),
+                &ep,
+                "4829"
+            )
+            .as_deref(),
+            Some("http://192.168.1.99:28920/api/cover?albumId=a1&pin=4829")
+        );
+        assert_eq!(
+            normalize_lan_cover_url(
+                Some("http://192.168.1.99:28920/api/cover?albumId=a1&pin=9999"),
+                &ep,
+                "4829"
+            )
+            .as_deref(),
+            Some("http://192.168.1.99:28920/api/cover?albumId=a1&pin=9999")
+        );
+
+        // Verify snake_case aliases for all 8 new remote fields
+        let snake_payload = serde_json::json!({
+            "ok": true,
+            "is_playing": true,
+            "position_secs": 33.5,
+            "loop_mode": "single",
+            "device_name": "Snake DAP",
+            "queue_index": 2,
+            "duration_secs": 410.0,
+            "output_device": "BAL 4.4mm",
+            "bit_perfect": true,
+            "signal_summary": "DSD128 · Native",
+            "cover_url": "/api/cover?albumId=alb-dsd",
+            "volume_scalar": 0.72,
+            "volume_locked_bit_perfect": true
+        })
+        .to_string();
+        let snake_snap = parse_lan_now_playing_snapshot(snake_payload.as_bytes(), &ep, "4829")
+            .expect("snake_case remote snapshot should parse");
+        assert_eq!(snake_snap.queue_index, 2);
+        assert!((snake_snap.duration_secs - 410.0).abs() < 1e-6);
+        assert_eq!(snake_snap.output_device, "BAL 4.4mm");
+        assert!(snake_snap.bit_perfect);
+        assert_eq!(snake_snap.signal_summary, "DSD128 · Native");
+        assert_eq!(
+            snake_snap.cover_url.as_deref(),
+            Some(format!("http://127.0.0.1:{port}/api/cover?albumId=alb-dsd&pin=4829").as_str())
+        );
+        assert!((snake_snap.volume_scalar.unwrap_or(0.0) - 0.72).abs() < 1e-6);
+        assert!(snake_snap.volume_locked_bit_perfect);
+
+        // 1) fetch_lan_now_playing deserializes all 8 fields + resolves relative coverUrl
+        let fetched =
+            fetch_lan_now_playing(&ep, "4829").expect("GET /api/now-playing should succeed");
+        assert_eq!(fetched.queue_index, 0);
+        assert!((fetched.duration_secs - 562.0).abs() < 1e-6);
+        assert_eq!(fetched.output_device, "USB-DAC · FiiO K9 Pro ESS");
+        assert!(fetched.bit_perfect);
+        assert_eq!(
+            fetched.signal_summary,
+            "FLAC · 24-bit / 96 kHz · Bit-Perfect"
+        );
+        assert_eq!(
+            fetched.cover_url.as_deref(),
+            Some(expected_cover_url.as_str())
+        );
+        assert!((fetched.volume_scalar.unwrap_or(0.0) - 1.0).abs() < 1e-6);
+        assert!(fetched.volume_locked_bit_perfect);
+
+        // 2) Wrong PIN -> LanPinRequired
+        let play_idx_cmd = LanTransportCommand {
+            action: "playQueueIndex".to_string(),
+            index: Some(1),
+            ..Default::default()
+        };
+        let bad_transport = send_lan_transport_command(&ep, "0000", &play_idx_cmd);
+        assert!(
+            matches!(bad_transport, Err(AppError::LanPinRequired(_))),
+            "expected LanPinRequired on 401 transport, got: {bad_transport:?}"
+        );
+
+        // 3) POST /api/transport playQueueIndex -> updates queueIndex, currentTrack, coverUrl & volumeLockedBitPerfect
+        let idx_snap = send_lan_transport_command(&ep, "4829", &play_idx_cmd)
+            .expect("POST /api/transport playQueueIndex should succeed");
+        assert_eq!(state.last_pin_header.lock().unwrap().as_deref(), Some("4829"));
+        assert!(idx_snap.is_playing);
+        assert_eq!(idx_snap.queue_index, 1);
+        assert_eq!(
+            idx_snap.current_track.as_ref().map(|t| t.id.as_str()),
+            Some("rem-trk-2")
+        );
+        assert_eq!(
+            idx_snap.cover_url.as_deref(),
+            Some(expected_cover_url.as_str())
+        );
+        assert!(idx_snap.volume_locked_bit_perfect);
+
+        // 4) POST /api/transport seek -> updates positionSecs & preserves authenticated coverUrl
+        let seek_cmd = LanTransportCommand {
+            action: "seek".to_string(),
+            position_secs: Some(123.5),
+            ..Default::default()
+        };
+        let seek_snap = send_lan_transport_command(&ep, "4829", &seek_cmd)
+            .expect("POST /api/transport seek should succeed");
+        assert!((seek_snap.position_secs - 123.5).abs() < 1e-6);
+        assert_eq!(
+            seek_snap.cover_url.as_deref(),
+            Some(expected_cover_url.as_str())
+        );
+        assert!(seek_snap.volume_locked_bit_perfect);
+
+        {
+            let recorded = state.received_transport_cmds.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[0]["action"], serde_json::json!("playQueueIndex"));
+            assert_eq!(recorded[0]["index"], serde_json::json!(1));
+            assert_eq!(recorded[1]["action"], serde_json::json!("seek"));
+            assert_eq!(recorded[1]["positionSecs"], serde_json::json!(123.5));
+        }
+
+        // 5) DapService::send_remote_transport facade over paired endpoint
+        let tmp = TempDir::new().unwrap();
+        let db = Database::new_in_memory().unwrap();
+        let library = LibraryService::with_covers_dir(db.clone(), tmp.path().join("covers"));
+        let audio = Arc::new(AudioService::new(db.clone()));
+        let dap = DapService::with_cache_dir(db.clone(), library, audio, tmp.path().join("cache"));
+        dap.pair_lan_device(LanPairRequest {
+            ip: "127.0.0.1".to_string(),
+            port: Some(port),
+            pin: "4829".to_string(),
+            device_name: None,
+        })
+        .expect("pair LAN DAP for remote transport test");
+
+        let svc_snap = dap
+            .send_remote_transport(None, &seek_cmd)
+            .expect("DapService::send_remote_transport should succeed");
+        assert!((svc_snap.position_secs - 123.5).abs() < 1e-6);
+        assert_eq!(svc_snap.device_name, "FiiO M21 Wireless");
+        assert_eq!(
+            svc_snap.cover_url.as_deref(),
+            Some(expected_cover_url.as_str())
+        );
+        handle.abort();
+
+        // 6) Older v10 player returning 404 on /api/transport:
+        //    - action == "pause" falls back to POST /api/pause + GET /api/now-playing
+        //    - other actions return calm error "当前播放器版本暂不支持无线遥控指令"
+        let mut legacy_state = MockLanServerState::new("4829");
+        legacy_state.handoff_enabled = true;
+        legacy_state.transport_enabled = false;
+        legacy_state.now_playing_json = state.now_playing_json.clone();
+        let (legacy_port, legacy_handle) = spawn_mock_lan_server(legacy_state.clone()).await;
+        let legacy_ep = LanEndpoint {
+            port: legacy_port,
+            ..ep
+        };
+
+        let pause_cmd = LanTransportCommand {
+            action: "pause".to_string(),
+            ..Default::default()
+        };
+        let paused_snap = send_lan_transport_command(&legacy_ep, "4829", &pause_cmd)
+            .expect("404 /api/transport pause should fall back to POST /api/pause + now-playing");
+        assert_eq!(
+            legacy_state.pause_calls.lock().unwrap().as_slice(),
+            &["/api/pause".to_string()]
+        );
+        assert_eq!(
+            paused_snap.cover_url.as_deref(),
+            Some(
+                format!("http://127.0.0.1:{legacy_port}/api/cover?albumId=alb-kob-96&pin=4829")
+                    .as_str()
+            )
+        );
+
+        let next_cmd = LanTransportCommand {
+            action: "next".to_string(),
+            ..Default::default()
+        };
+        match send_lan_transport_command(&legacy_ep, "4829", &next_cmd) {
+            Err(AppError::Network(msg)) => {
+                assert!(
+                    msg.contains("当前播放器版本暂不支持无线遥控指令"),
+                    "unexpected 404 transport message: {msg}"
+                );
+            }
+            other => panic!("expected calm unsupported error, got: {other:?}"),
+        }
+        legacy_handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v11_sync_lan_journal_roundtrip_and_404_graceful_fallback() {
+        let local_bundle = CollectionJournalBundle {
+            format_version: 1,
+            exported_at: 1_735_000_000,
+            device_name: "HiResDesk PC".to_string(),
+            device_id: "pc-dev-v11".to_string(),
+            favorite_albums: vec![JournalAlbumEntry {
+                album_leaf: "Miles Davis - Kind of Blue".to_string(),
+                relative_hint: "Miles Davis - Kind of Blue".to_string(),
+                title: "Kind of Blue".to_string(),
+                artist: "Miles Davis".to_string(),
+            }],
+            favorite_tracks: vec![JournalTrackEntry {
+                album_leaf: "Miles Davis - Kind of Blue".to_string(),
+                file_name: "01 - So What.flac".to_string(),
+                relative_hint: "Miles Davis - Kind of Blue/01 - So What.flac".to_string(),
+                title: "So What".to_string(),
+                artist: "Miles Davis".to_string(),
+                album: "Kind of Blue".to_string(),
+                disc_no: 1,
+                track_no: 1,
+            }],
+            playlists: vec![JournalPlaylistEntry {
+                name: "Late Night Jazz".to_string(),
+                created_at: 1_734_999_000,
+                tracks: vec![JournalTrackEntry {
+                    album_leaf: "Miles Davis - Kind of Blue".to_string(),
+                    file_name: "01 - So What.flac".to_string(),
+                    relative_hint: "Miles Davis - Kind of Blue/01 - So What.flac".to_string(),
+                    title: "So What".to_string(),
+                    artist: "Miles Davis".to_string(),
+                    album: "Kind of Blue".to_string(),
+                    disc_no: 1,
+                    track_no: 1,
+                }],
+            }],
+            album_play_stats: vec![JournalAlbumPlayStat {
+                album: JournalAlbumEntry {
+                    album_leaf: "Miles Davis - Kind of Blue".to_string(),
+                    relative_hint: "Miles Davis - Kind of Blue".to_string(),
+                    title: "Kind of Blue".to_string(),
+                    artist: "Miles Davis".to_string(),
+                },
+                play_count: 7,
+                last_played_at: 1_735_000_000,
+            }],
+            track_play_stats: vec![JournalTrackPlayStat {
+                track: JournalTrackEntry {
+                    album_leaf: "Miles Davis - Kind of Blue".to_string(),
+                    file_name: "01 - So What.flac".to_string(),
+                    relative_hint: "Miles Davis - Kind of Blue/01 - So What.flac".to_string(),
+                    title: "So What".to_string(),
+                    artist: "Miles Davis".to_string(),
+                    album: "Kind of Blue".to_string(),
+                    disc_no: 1,
+                    track_no: 1,
+                },
+                play_count: 12,
+                last_played_at: 1_735_000_000,
+            }],
+            lyric_offsets: vec![JournalLyricOffsetEntry {
+                track: JournalTrackEntry {
+                    album_leaf: "Miles Davis - Kind of Blue".to_string(),
+                    file_name: "01 - So What.flac".to_string(),
+                    relative_hint: "Miles Davis - Kind of Blue/01 - So What.flac".to_string(),
+                    title: "So What".to_string(),
+                    artist: "Miles Davis".to_string(),
+                    album: "Kind of Blue".to_string(),
+                    disc_no: 1,
+                    track_no: 1,
+                },
+                offset_ms: -250,
+                updated_at: 1_735_000_000,
+            }],
+        };
+
+        let remote_bundle_reply = CollectionJournalBundle {
+            format_version: 1,
+            exported_at: 1_735_000_100,
+            device_name: "FiiO M21 Wireless".to_string(),
+            device_id: "fiio-m21-wifi".to_string(),
+            favorite_albums: vec![],
+            favorite_tracks: vec![JournalTrackEntry {
+                album_leaf: "Miles Davis - Kind of Blue".to_string(),
+                file_name: "02 - Freddie Freeloader.flac".to_string(),
+                relative_hint: "Miles Davis - Kind of Blue/02 - Freddie Freeloader.flac".to_string(),
+                title: "Freddie Freeloader".to_string(),
+                artist: "Miles Davis".to_string(),
+                album: "Kind of Blue".to_string(),
+                disc_no: 1,
+                track_no: 2,
+            }],
+            playlists: vec![],
+            album_play_stats: vec![],
+            track_play_stats: vec![JournalTrackPlayStat {
+                track: JournalTrackEntry {
+                    album_leaf: "Miles Davis - Kind of Blue".to_string(),
+                    file_name: "01 - So What.flac".to_string(),
+                    relative_hint: "Miles Davis - Kind of Blue/01 - So What.flac".to_string(),
+                    title: "So What".to_string(),
+                    artist: "Miles Davis".to_string(),
+                    album: "Kind of Blue".to_string(),
+                    disc_no: 1,
+                    track_no: 1,
+                },
+                play_count: 19,
+                last_played_at: 1_735_000_099,
+            }],
+            lyric_offsets: vec![],
+        };
+
+        let remote_summary_reply = JournalMergeSummary {
+            added_favorite_albums: 1,
+            added_favorite_tracks: 1,
+            merged_playlists: 1,
+            merged_playlist_tracks: 1,
+            updated_album_play_stats: 1,
+            updated_track_play_stats: 1,
+            updated_lyric_offsets: 1,
+        };
+
+        // 1) 200 OK envelope bidirectional exchange
+        let mut state = MockLanServerState::new("3579");
+        state.journal_sync_enabled = true;
+        state.journal_response_json = serde_json::json!({
+            "ok": true,
+            "summary": remote_summary_reply,
+            "journal": remote_bundle_reply,
+        })
+        .to_string();
+        let (port, handle) = spawn_mock_lan_server(state.clone()).await;
+        let ep = LanEndpoint {
+            device_id: "lan::fiio-m21-wifi".to_string(),
+            device_name: "FiiO M21 Wireless".to_string(),
+            last_ip: "127.0.0.1".to_string(),
+            port,
+            pin: "3579".to_string(),
+            paired_at: Utc::now().timestamp(),
+        };
+
+        // Wrong PIN -> LanPinRequired
+        let bad_sync = sync_lan_journal(&ep, "0000", &local_bundle);
+        assert!(
+            matches!(bad_sync, Err(AppError::LanPinRequired(_))),
+            "expected LanPinRequired on 401 journal sync, got: {bad_sync:?}"
+        );
+
+        let (remote_opt, summary_opt, supported) =
+            sync_lan_journal(&ep, "3579", &local_bundle).expect("POST /api/journal/sync 200 OK");
+        assert!(supported);
+        assert_eq!(state.last_pin_header.lock().unwrap().as_deref(), Some("3579"));
+        let received_journal = remote_opt.expect("remote journal bundle must be returned");
+        assert_eq!(received_journal.device_name, "FiiO M21 Wireless");
+        assert_eq!(received_journal.favorite_tracks.len(), 1);
+        assert_eq!(received_journal.favorite_tracks[0].title, "Freddie Freeloader");
+        assert_eq!(received_journal.track_play_stats.len(), 1);
+        assert_eq!(received_journal.track_play_stats[0].play_count, 19);
+
+        let received_summary = summary_opt.expect("remote merge summary must be returned");
+        assert_eq!(received_summary.added_favorite_albums, 1);
+        assert_eq!(received_summary.merged_playlists, 1);
+        assert_eq!(received_summary.updated_lyric_offsets, 1);
+
+        {
+            let recorded = state.received_journal_syncs.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0]["formatVersion"], serde_json::json!(1));
+            assert_eq!(recorded[0]["deviceName"], serde_json::json!("HiResDesk PC"));
+            assert_eq!(
+                recorded[0]["playlists"][0]["name"],
+                serde_json::json!("Late Night Jazz")
+            );
+            assert_eq!(
+                recorded[0]["lyricOffsets"][0]["offsetMs"],
+                serde_json::json!(-250)
+            );
+        }
+        handle.abort();
+
+        // 2) 200 OK bare CollectionJournalBundle payload (without outer envelope)
+        let mut bare_state = MockLanServerState::new("3579");
+        bare_state.journal_sync_enabled = true;
+        bare_state.journal_response_json = serde_json::to_string(&remote_bundle_reply).unwrap();
+        let (bare_port, bare_handle) = spawn_mock_lan_server(bare_state).await;
+        let bare_ep = LanEndpoint {
+            port: bare_port,
+            ..ep.clone()
+        };
+        let (bare_bundle, bare_summary, bare_supported) =
+            sync_lan_journal(&bare_ep, "3579", &local_bundle)
+                .expect("bare CollectionJournalBundle response should parse");
+        assert!(bare_supported);
+        assert!(bare_summary.is_none());
+        assert_eq!(
+            bare_bundle.expect("bare bundle present").device_id,
+            "fiio-m21-wifi"
+        );
+        bare_handle.abort();
+
+        // 3) 404 graceful fallback (supported == false) + DapService fallback to sync_favorites_with_player
+        let mut legacy_state = MockLanServerState::new("3579");
+        legacy_state.journal_sync_enabled = false;
+        legacy_state.favorites_sync_enabled = true;
+        legacy_state.favorites_response_json = serde_json::json!({
+            "ok": true,
+            "addedTracks": 0,
+            "addedAlbums": 0,
+            "tracks": [
+                {
+                    "relativePath": "Miles Davis - Kind of Blue/01 - So What.flac",
+                    "title": "So What",
+                    "artist": "Miles Davis",
+                    "album": "Kind of Blue"
+                }
+            ],
+            "albums": []
+        })
+        .to_string();
+        let (legacy_port, legacy_handle) = spawn_mock_lan_server(legacy_state.clone()).await;
+        let legacy_ep = LanEndpoint {
+            port: legacy_port,
+            ..ep
+        };
+
+        let (legacy_journal, legacy_summary, legacy_supported) =
+            sync_lan_journal(&legacy_ep, "3579", &local_bundle)
+                .expect("404 /api/journal/sync must degrade gracefully");
+        assert!(!legacy_supported);
+        assert!(legacy_journal.is_none());
+        assert!(legacy_summary.is_none());
+
+        // End-to-end DapService::sync_journal_with_player falls back to sync_favorites_with_player on 404
+        let tmp = TempDir::new().unwrap();
+        let db = Database::new_in_memory().unwrap();
+        let alb_dir = tmp.path().join("Miles Davis - Kind of Blue");
+        std::fs::create_dir_all(&alb_dir).unwrap();
+        let trk_path = alb_dir.join("01 - So What.flac");
+        db.upsert_local_album(&LocalAlbum {
+            id: "alb-legacy-fallback".to_string(),
+            title: "Kind of Blue".to_string(),
+            artist: "Miles Davis".to_string(),
+            folder_path: alb_dir.to_string_lossy().into_owned(),
+            track_count: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        db.replace_album_tracks(
+            "alb-legacy-fallback",
+            &[LocalTrack {
+                id: "trk-legacy-fallback".to_string(),
+                album_id: "alb-legacy-fallback".to_string(),
+                disc_no: 1,
+                track_no: 1,
+                title: "So What".to_string(),
+                artist: "Miles Davis".to_string(),
+                file_path: trk_path.to_string_lossy().into_owned(),
+                duration_secs: 562.0,
+                format: "FLAC".to_string(),
+                sample_rate: 96_000,
+                bit_depth: 24,
+                channels: 2,
+                bitrate_kbps: 2800,
+                is_favorite: false,
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+
+        let library = LibraryService::with_covers_dir(db.clone(), tmp.path().join("covers"));
+        let audio = Arc::new(AudioService::new(db.clone()));
+        let dap = DapService::with_cache_dir(db.clone(), library, audio, tmp.path().join("cache"));
+        let paired = dap
+            .pair_lan_device(LanPairRequest {
+                ip: "127.0.0.1".to_string(),
+                port: Some(legacy_port),
+                pin: "3579".to_string(),
+                device_name: None,
+            })
+            .expect("pair legacy LAN player");
+        let dev = paired.device.expect("paired LAN device");
+
+        let fallback_res = dap
+            .sync_journal_with_player(Some(&dev.device_id))
+            .expect("DapService::sync_journal_with_player 404 fallback must succeed");
+        assert_eq!(fallback_res.device_name, "FiiO M21 Wireless");
+        assert_eq!(fallback_res.summary.added_favorite_tracks, 1);
+        assert_eq!(
+            fallback_res.note,
+            "播放器为旧版本，已自动回退为双向收藏同步"
+        );
+        assert_eq!(legacy_state.received_favorites_sync.lock().unwrap().len(), 1);
+        legacy_handle.abort();
     }
 }

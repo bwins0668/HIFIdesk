@@ -37,6 +37,7 @@ import {
   Music2,
   Play,
   Plus,
+  Radio,
   RefreshCw,
   Search,
   Smartphone,
@@ -85,6 +86,7 @@ import { DapBatchCoverRematchModal } from '../components/dap/DapBatchCoverRematc
 import { DapDedupModal } from '../components/dap/DapDedupModal';
 import { DapDiffSyncModal } from '../components/dap/DapDiffSyncModal';
 import { DapMaintenancePopover } from '../components/dap/DapMaintenancePopover';
+import { WirelessRemoteDrawer } from '../components/dap/WirelessRemoteDrawer';
 import { VirtualGrid, VirtualTable } from '../components/VirtualList';
 import { useAppStore } from '../store/useAppStore';
 import {
@@ -508,6 +510,7 @@ export const DapPage: React.FC = () => {
   const pcLanBusy = useAppStore((s) => s.pcLanBusy);
   const dapFavSyncing = useAppStore((s) => s.dapFavSyncing);
   const handoffBusy = useAppStore((s) => s.handoffBusy);
+  const journalSyncing = useAppStore((s) => s.journalSyncing);
   const settings = useAppStore((s) => s.settings);
   const currentPlayingTrackId = useAppStore((s) =>
     s.playback.isAudition ? null : (s.playback.currentTrack?.id ?? null),
@@ -528,6 +531,7 @@ export const DapPage: React.FC = () => {
   const setPcLanShareEnabled = useAppStore((s) => s.setPcLanShareEnabled);
   const regeneratePcLanPin = useAppStore((s) => s.regeneratePcLanPin);
   const syncDapFavorites = useAppStore((s) => s.syncDapFavorites);
+  const syncDapJournal = useAppStore((s) => s.syncDapJournal);
   const pushHandoffToPlayer = useAppStore((s) => s.pushHandoffToPlayer);
   const pullHandoffFromPlayer = useAppStore((s) => s.pullHandoffFromPlayer);
   const loadDapLanAlbumTracks = useAppStore((s) => s.loadDapLanAlbumTracks);
@@ -617,6 +621,7 @@ export const DapPage: React.FC = () => {
   const [savingBatchArtist, setSavingBatchArtist] = useState(false);
   const [importMenuOpen, setImportMenuOpen] = useState(false);
   const [handoffMenuOpen, setHandoffMenuOpen] = useState(false);
+  const [remoteDrawerOpen, setRemoteDrawerOpen] = useState(false);
   const [maintenanceOpen, setMaintenanceOpen] = useState(false);
   const [diffSyncOpen, setDiffSyncOpen] = useState(false);
   const [dapDedupOpen, setDapDedupOpen] = useState(false);
@@ -723,6 +728,12 @@ export const DapPage: React.FC = () => {
     setAlbumMoreMenuOpen(false);
   }, [selectedAlbumId, device?.deviceId]);
 
+  useEffect(() => {
+    if (!isConnected || !isLanWifi) {
+      setRemoteDrawerOpen(false);
+    }
+  }, [isConnected, isLanWifi]);
+
   const openLanModal = useCallback(
     (prefill?: {
       ip?: string;
@@ -734,6 +745,7 @@ export const DapPage: React.FC = () => {
     }) => {
       setImportMenuOpen(false);
       setHandoffMenuOpen(false);
+      setRemoteDrawerOpen(false);
       setMaintenanceOpen(false);
       setAlbumMoreMenuOpen(false);
       setLanError(null);
@@ -1766,6 +1778,7 @@ export const DapPage: React.FC = () => {
           lanModalOpen ||
           albumMoreMenuOpen ||
           diffSyncOpen ||
+          remoteDrawerOpen ||
           coverTarget ||
           dapDedupOpen ||
           dapCoverRematchOpen ||
@@ -1819,6 +1832,7 @@ export const DapPage: React.FC = () => {
         !lanModalOpen &&
         !albumMoreMenuOpen &&
         !diffSyncOpen &&
+        !remoteDrawerOpen &&
         !coverTarget &&
         !dapDedupOpen &&
         !dapCoverRematchOpen
@@ -1841,6 +1855,7 @@ export const DapPage: React.FC = () => {
         !lanModalOpen &&
         !albumMoreMenuOpen &&
         !diffSyncOpen &&
+        !remoteDrawerOpen &&
         !coverTarget &&
         !dapDedupOpen &&
         !dapCoverRematchOpen
@@ -1865,6 +1880,7 @@ export const DapPage: React.FC = () => {
     lanModalOpen,
     albumMoreMenuOpen,
     diffSyncOpen,
+    remoteDrawerOpen,
     coverTarget,
     dapDedupOpen,
     dapCoverRematchOpen,
@@ -2237,6 +2253,15 @@ export const DapPage: React.FC = () => {
     if (!device || !isLanWifi || dapFavSyncing) return;
     try {
       await syncDapFavorites(device.deviceId);
+    } catch (err) {
+      handlePossibleLanPinError(err, device);
+    }
+  };
+
+  const handleSyncDapJournal = async () => {
+    if (!device || !isLanWifi || journalSyncing) return;
+    try {
+      await syncDapJournal(device.deviceId);
     } catch (err) {
       handlePossibleLanPinError(err, device);
     }
@@ -3588,6 +3613,27 @@ export const DapPage: React.FC = () => {
             )}
 
             {isConnected && device && isLanWifi && (
+              <button
+                type="button"
+                onClick={() => {
+                  setImportMenuOpen(false);
+                  setHandoffMenuOpen(false);
+                  setMaintenanceOpen(false);
+                  setRemoteDrawerOpen(true);
+                }}
+                title="无线遥控播放器进度、切歌与队列"
+                className={`px-3 py-1.5 rounded-lg border text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors ${
+                  remoteDrawerOpen
+                    ? 'bg-[#D4A853]/15 text-[#D4A853] border-[#D4A853]/35'
+                    : 'bg-white/[0.05] hover:bg-white/[0.09] text-zinc-200 border-white/[0.08]'
+                }`}
+              >
+                <Radio className="w-3.5 h-3.5 text-[#D4A853]" />
+                <span>无线遥控</span>
+              </button>
+            )}
+
+            {isConnected && device && isLanWifi && (
               <div className="relative">
                 <button
                   type="button"
@@ -3599,14 +3645,14 @@ export const DapPage: React.FC = () => {
                   disabled={handoffBusy}
                   aria-haspopup="menu"
                   aria-expanded={handoffMenuOpen}
-                  title="桌面端与无线播放器接力续播"
+                  title="桌面端与无线播放器接力续播及日志同步"
                   className={`px-3 py-1.5 rounded-lg border text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 ${
                     handoffMenuOpen
                       ? 'bg-[#D4A853]/15 text-[#D4A853] border-[#D4A853]/35'
                       : 'bg-white/[0.05] hover:bg-white/[0.09] text-zinc-200 border-white/[0.08]'
                   }`}
                 >
-                  {handoffBusy ? (
+                  {handoffBusy || journalSyncing ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D4A853]" />
                   ) : (
                     <ArrowLeftRight className="w-3.5 h-3.5 text-[#D4A853]" />
@@ -3659,6 +3705,33 @@ export const DapPage: React.FC = () => {
                           <p className="font-medium truncate">拉取播放器当前播放</p>
                           <p className="text-[11px] text-[#636978] truncate">
                             将播放器曲目接回桌面端续播
+                          </p>
+                        </div>
+                      </button>
+
+                      <div className="my-1 border-t border-white/[0.07]" />
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={journalSyncing || isTransferBusy}
+                        onClick={() => {
+                          setHandoffMenuOpen(false);
+                          void handleSyncDapJournal();
+                        }}
+                        className="w-full px-3.5 py-2 text-left text-[12px] text-[#ECEEF2] hover:bg-white/[0.06] flex items-center gap-2.5 transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+                      >
+                        {journalSyncing ? (
+                          <Loader2 className="w-4 h-4 animate-spin text-[#D4A853] shrink-0" />
+                        ) : (
+                          <RefreshCw className="w-4 h-4 text-[#D4A853] shrink-0" />
+                        )}
+                        <div className="min-w-0">
+                          <p className="font-medium truncate">
+                            {journalSyncing ? '同步典藏日志中...' : '双向同步典藏日志'}
+                          </p>
+                          <p className="text-[11px] text-[#636978] truncate">
+                            合并收藏、歌单、播放与歌词偏移
                           </p>
                         </div>
                       </button>
@@ -6297,6 +6370,14 @@ export const DapPage: React.FC = () => {
 
       {/* Diff Sync Modal */}
       <DapDiffSyncModal open={diffSyncOpen} onClose={() => setDiffSyncOpen(false)} />
+
+      {/* Wireless Remote Control Drawer */}
+      <WirelessRemoteDrawer
+        open={remoteDrawerOpen}
+        deviceId={device?.deviceId ?? null}
+        deviceName={device?.name ?? '无线播放器'}
+        onClose={() => setRemoteDrawerOpen(false)}
+      />
 
       {/* DAP Deduplication Modal */}
       <DapDedupModal

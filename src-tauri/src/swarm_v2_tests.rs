@@ -50,6 +50,7 @@ fn make_local_album(
         total_duration_secs: 2400.0,
         is_favorite: false,
         added_at: Utc::now().timestamp(),
+        ..Default::default()
     }
 }
 
@@ -81,6 +82,7 @@ fn make_local_track(
         bitrate_kbps: 3200,
         is_favorite: false,
         cover_path: None,
+        ..Default::default()
     }
 }
 

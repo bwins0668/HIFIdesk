@@ -418,6 +418,7 @@ mod tests {
             total_duration_secs: 900.0,
             is_favorite: false,
             added_at: now,
+            ..Default::default()
         };
         db.upsert_local_album(&album).unwrap();
 
@@ -441,6 +442,7 @@ mod tests {
                 bitrate_kbps: 4800,
                 is_favorite: false,
                 cover_path: None,
+                ..Default::default()
             },
             LocalTrack {
                 id: "tr-2".to_string(),
@@ -461,6 +463,7 @@ mod tests {
                 bitrate_kbps: 4600,
                 is_favorite: false,
                 cover_path: None,
+                ..Default::default()
             },
         ];
         db.replace_album_tracks("alb-1", &tracks).unwrap();

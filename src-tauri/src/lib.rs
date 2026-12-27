@@ -6,6 +6,7 @@ pub mod crypto;
 pub mod dap;
 pub mod db;
 pub mod error;
+pub mod journal_sync;
 pub mod models;
 pub mod optical;
 pub mod pipeline;
@@ -64,13 +65,15 @@ use crate::models::{
     DapDeviceInfo, DapFolderEntry, DapImportToLocalResult, DapJunkCleanupResult,
     DapLibrarySnapshot, DapModifyResult, DapSyncRequest, DapSyncResult, DapTrack,
     DapUpdateAlbumRequest, DapUpdateTrackRequest, DownloadTask, EnqueueTaskRequest,
-    HandoffTrackDescriptor, LanDiscoveredDap, LanFavoritesSyncResult, LanHandoffRequest,
-    LanHandoffResult, LanNowPlayingSnapshot, LanPairRequest, LibraryDeleteResult,
+    HandoffTrackDescriptor, JournalExportResult, JournalMergeSummary, JournalSyncResult,
+    LanDiscoveredDap, LanFavoritesSyncResult, LanHandoffRequest, LanHandoffResult,
+    LanNowPlayingSnapshot, LanPairRequest, LanTransportCommand, LibraryDeleteResult,
     LibraryFolderBrowseResult, LibraryPlayHistorySnapshot, LibraryScanSummary, LocalAlbum,
     LocalTrack, NewReleaseNotice, OnlineCoverCandidate, OpticalDiscSnapshot, OpticalRipRequest,
     OpticalRipResult, OpticalUpdateMetaRequest, PcLanServerStatus, PlaybackState, Playlist,
     RepackageExecuteRequest, RepackageExecuteResult, RepackagePreview, RipLogItem, SiteAuthStatus,
-    UpdateLocalAlbumMetaRequest,
+    TagFilenameApplyRequest, TagFilenameApplyResult, TagFilenamePreviewRequest,
+    TagFilenamePreviewResult, UpdateLocalAlbumMetaRequest,
 };
 use crate::optical::OpticalService;
 use crate::pipeline::batch_manage::PipelineBatchResult;
@@ -1477,6 +1480,56 @@ fn library_cancel_repackage(state: State<'_, AppState>) -> AppResult<bool> {
     Ok(true)
 }
 
+#[tauri::command]
+async fn library_preview_tag_filename(
+    state: State<'_, AppState>,
+    request: TagFilenamePreviewRequest,
+) -> AppResult<TagFilenamePreviewResult> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::audio::tag_normalizer::preview_tag_filename(&db, &request)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Preview tag/filename task failed: {e}")))?
+}
+
+#[tauri::command]
+async fn library_apply_tag_filename(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: TagFilenameApplyRequest,
+) -> AppResult<TagFilenameApplyResult> {
+    let _pause = state.watcher_ctl.pause();
+    let db = state.db.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _pause = _pause;
+        crate::audio::tag_normalizer::apply_tag_filename(&db, &request)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Apply tag/filename task failed: {e}")))??;
+
+    let _ = app.emit("library:auto-refreshed", ());
+    Ok(result)
+}
+
+#[tauri::command]
+async fn library_backfill_classical_meta(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<u32> {
+    let db = state.db.clone();
+    let updated = tokio::task::spawn_blocking(move || {
+        crate::audio::scanner::backfill_classical_metadata_from_disk(&db)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Backfill classical metadata task failed: {e}")))??;
+
+    if updated > 0 {
+        let _ = app.emit("library:auto-refreshed", ());
+    }
+    Ok(updated)
+}
+
 // ============================================================================
 // Audio Player (`libmpv`) Commands
 // ============================================================================
@@ -2797,6 +2850,37 @@ async fn dap_sync_favorites_with_player(
         })?
 }
 
+#[tauri::command]
+async fn dap_remote_send_transport(
+    state: State<'_, AppState>,
+    command: LanTransportCommand,
+    device_id: Option<String>,
+) -> AppResult<LanNowPlayingSnapshot> {
+    let dap = state.dap.clone();
+    tokio::task::spawn_blocking(move || {
+        dap.send_remote_transport(device_id.as_deref(), &command)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("DAP remote transport task failed: {e}")))?
+}
+
+#[tauri::command]
+async fn dap_sync_journal_with_player(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    device_id: Option<String>,
+) -> AppResult<JournalSyncResult> {
+    let dap = state.dap.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        dap.sync_journal_with_player(device_id.as_deref())
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("DAP sync_journal_with_player task failed: {e}")))??;
+
+    let _ = app.emit("library:auto-refreshed", ());
+    Ok(res)
+}
+
 // ============================================================================
 // PC LAN Media Server Commands
 // ============================================================================
@@ -2989,6 +3073,53 @@ impl crate::dap::pc_lan_server::PcLanBridge for DesktopPcLanBridge {
             .iter()
             .map(|t| local_track_to_handoff_descriptor(&self.db, t))
             .collect();
+        let duration_secs = if pb.duration_secs.is_finite() && pb.duration_secs > 0.0 {
+            pb.duration_secs
+        } else {
+            pb.current_track
+                .as_ref()
+                .map(|t| t.duration_secs)
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .unwrap_or(0.0)
+        };
+        let output_device = if !pb.active_device_name.trim().is_empty() {
+            pb.active_device_name.clone()
+        } else {
+            pb.signal_path.output_device_name.clone()
+        };
+        let sig_label = pb.signal_path.summary_label.trim();
+        let codec_badge = pb.codec_info.trim();
+        let signal_summary = match (sig_label.is_empty(), codec_badge.is_empty()) {
+            (false, false) => format!("{sig_label} · {codec_badge}"),
+            (false, true) => sig_label.to_string(),
+            (true, false) => codec_badge.to_string(),
+            (true, true) => String::new(),
+        };
+        let cover_url = pb.current_track.as_ref().and_then(|t| {
+            let is_local_album = !t.album_id.trim().is_empty()
+                && !t.album_id.starts_with("dap::")
+                && !t.album_id.starts_with("optical::")
+                && !t.album_id.starts_with("ext::");
+            if is_local_album {
+                Some(format!(
+                    "/api/cover?albumId={}",
+                    urlencoding::encode(&t.album_id)
+                ))
+            } else {
+                t.cover_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                    .map(ToString::to_string)
+            }
+        });
+        let volume_locked_bit_perfect = pb.wasapi_exclusive || pb.bit_perfect_mode;
+        let volume_scalar = Some(if pb.bit_perfect_mode {
+            1.0
+        } else {
+            f64::from(pb.volume.min(100)) / 100.0
+        });
+
         LanNowPlayingSnapshot {
             ok: true,
             is_playing: live_playing,
@@ -2997,6 +3128,14 @@ impl crate::dap::pc_lan_server::PcLanBridge for DesktopPcLanBridge {
             device_name: self.device_name.clone(),
             current_track,
             queue,
+            queue_index: pb.queue_index,
+            duration_secs,
+            output_device,
+            bit_perfect: pb.signal_path.bit_perfect_active,
+            signal_summary,
+            cover_url,
+            volume_scalar,
+            volume_locked_bit_perfect,
         }
     }
 
@@ -3013,6 +3152,89 @@ impl crate::dap::pc_lan_server::PcLanBridge for DesktopPcLanBridge {
             Some(peer_ip),
             "receiveFromPlayer",
         )
+    }
+
+    fn pause_playback(&self) -> AppResult<()> {
+        let state = self.audio.pause_if_playing()?;
+        let _ = self.app_handle.emit("player:state", &state);
+        Ok(())
+    }
+
+    fn execute_transport(&self, cmd: LanTransportCommand) -> AppResult<LanNowPlayingSnapshot> {
+        let action = cmd.action.trim();
+        match action {
+            "play" => {
+                let _ = self.audio.resume_if_paused()?;
+            }
+            "pause" => {
+                let _ = self.audio.pause_if_playing()?;
+            }
+            "toggle" => {
+                let _ = self.audio.toggle_play()?;
+            }
+            "prev" => {
+                let _ = self.audio.prev_track()?;
+            }
+            "next" => {
+                let _ = self.audio.next_track()?;
+            }
+            "seek" => {
+                let pos = cmd.position_secs.ok_or_else(|| {
+                    AppError::InvalidInput("seek 指令缺少 positionSecs 参数".to_string())
+                })?;
+                let _ = self.audio.seek(pos)?;
+            }
+            "playQueueIndex" | "play_queue_index" => {
+                let idx = cmd.index.ok_or_else(|| {
+                    AppError::InvalidInput("playQueueIndex 指令缺少 index 参数".to_string())
+                })?;
+                let _ = self.audio.play_queue_index(idx)?;
+            }
+            "setLoopMode" | "set_loop_mode" => {
+                let raw = cmd
+                    .loop_mode
+                    .as_deref()
+                    .unwrap_or("list")
+                    .trim()
+                    .to_ascii_lowercase();
+                let mapped = match raw.as_str() {
+                    "one" | "track" | "single" => "one",
+                    "shuffle" => "shuffle",
+                    "list" | "all" | "off" | "none" | "" => "list",
+                    other => other,
+                };
+                let _ = self.audio.set_loop_mode(mapped)?;
+            }
+            "playAlbum" | "play_album" => {
+                let album_id = cmd
+                    .album_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        AppError::InvalidInput("playAlbum 指令缺少 albumId 参数".to_string())
+                    })?;
+                let tracks = self.db.get_album_tracks(album_id)?;
+                if tracks.is_empty() {
+                    return Err(AppError::NotFound(format!(
+                        "未找到本地专辑曲目: {album_id}"
+                    )));
+                }
+                let start_idx = cmd
+                    .start_index
+                    .unwrap_or(0)
+                    .min(tracks.len().saturating_sub(1));
+                let _ = self.audio.play_direct_tracks(tracks, start_idx)?;
+            }
+            other => {
+                return Err(AppError::InvalidInput(format!(
+                    "不支持的无线遥控指令: {other}"
+                )));
+            }
+        }
+        let pb = self.audio.get_state();
+        let _ = self.app_handle.emit("player:state", &pb);
+        Ok(self.now_playing_snapshot())
     }
 
     fn notify_library_changed(&self) {
@@ -3229,6 +3451,36 @@ async fn backup_import_bundle(
         let _ = state.audio.apply_audio_settings(&restored);
     }
 
+    Ok(summary)
+}
+
+#[tauri::command]
+async fn journal_export_snapshot(
+    state: State<'_, AppState>,
+    dest_path: String,
+) -> AppResult<JournalExportResult> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::journal_sync::export_journal_snapshot_to_path(&db, Path::new(dest_path.trim()))
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Journal snapshot export task failed: {e}")))?
+}
+
+#[tauri::command]
+async fn journal_import_snapshot(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    src_path: String,
+) -> AppResult<JournalMergeSummary> {
+    let db = state.db.clone();
+    let summary = tokio::task::spawn_blocking(move || {
+        crate::journal_sync::import_journal_snapshot_from_path(&db, Path::new(src_path.trim()))
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Journal snapshot import task failed: {e}")))??;
+
+    let _ = app.emit("library:auto-refreshed", ());
     Ok(summary)
 }
 
@@ -3535,6 +3787,7 @@ fn play_external_paths(db: &Database, audio: &AudioService, paths: &[PathBuf]) -
                         bitrate_kbps: meta.bitrate_kbps,
                         is_favorite: false,
                         cover_path: None,
+                        ..Default::default()
                     });
                 }
             }
@@ -3585,6 +3838,7 @@ fn play_external_paths(db: &Database, audio: &AudioService, paths: &[PathBuf]) -
                         bitrate_kbps: 5_645,
                         is_favorite: false,
                         cover_path: None,
+                        ..Default::default()
                     });
                 }
             }
@@ -3634,6 +3888,7 @@ fn play_external_paths(db: &Database, audio: &AudioService, paths: &[PathBuf]) -
                 bitrate_kbps: meta.bitrate_kbps,
                 is_favorite: false,
                 cover_path: None,
+                ..Default::default()
             });
         }
     }
@@ -3966,6 +4221,29 @@ pub fn run() {
                 }
             });
 
+            // Non-blocking background classical/label/catalog/year metadata backfill for existing albums
+            let db_for_classical = db.clone();
+            let handle_for_classical = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                match tokio::task::spawn_blocking(move || {
+                    crate::audio::scanner::backfill_classical_metadata_from_disk(&db_for_classical)
+                })
+                .await
+                {
+                    Ok(Ok(updated)) if updated > 0 => {
+                        tracing::info!(
+                            "Backfilled classical/label metadata for {updated} albums on startup"
+                        );
+                        let _ = handle_for_classical.emit("library:auto-refreshed", ());
+                    }
+                    Ok(Err(err)) => {
+                        tracing::debug!("startup classical metadata backfill skipped: {err}");
+                    }
+                    _ => {}
+                }
+            });
+
             // Background cached-cover hygiene (>1h old orphans inside HiResDesk's own AppData cache dirs only)
             let db_for_prune = db.clone();
             tauri::async_runtime::spawn(async move {
@@ -4123,6 +4401,9 @@ pub fn run() {
             library_preview_repackage,
             library_execute_repackage,
             library_cancel_repackage,
+            library_preview_tag_filename,
+            library_apply_tag_filename,
+            library_backfill_classical_meta,
             // Audio Player (`libmpv`)
             player_get_state,
             player_play_album,
@@ -4192,6 +4473,8 @@ pub fn run() {
             settings_save,
             backup_export_bundle,
             backup_import_bundle,
+            journal_export_snapshot,
+            journal_import_snapshot,
             system_open_folder,
             system_open_file,
             system_set_media_keys,
@@ -4238,6 +4521,8 @@ pub fn run() {
             dap_sync_playlist_to_player,
             dap_load_lan_album_tracks,
             dap_sync_favorites_with_player,
+            dap_remote_send_transport,
+            dap_sync_journal_with_player,
             // PC LAN Media Server
             pc_lan_get_status,
             pc_lan_set_enabled,

@@ -598,6 +598,7 @@ mod tests {
             total_duration_secs: 2400.0,
             is_favorite: false,
             added_at: 0,
+            ..Default::default()
         }
     }
 

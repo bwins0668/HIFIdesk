@@ -1076,6 +1076,7 @@ fn test_dap_queue_routing_track_materializer_and_background_prefetch() {
         bitrate_kbps: 4608,
         is_favorite: false,
         cover_path: Some(r"C:\mock\dap_cover.jpg".to_string()),
+        ..Default::default()
     };
 
     let queue = vec![

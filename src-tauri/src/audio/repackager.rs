@@ -3464,6 +3464,7 @@ mod tests {
             total_duration_secs: tracks.iter().map(|t| t.duration_secs).sum(),
             is_favorite: false,
             added_at: 1_700_000_000,
+            ..Default::default()
         };
         db.upsert_local_album(&album).unwrap();
         db.replace_album_tracks(&album.id, &tracks).unwrap();
@@ -3519,6 +3520,7 @@ mod tests {
             bitrate_kbps: 5645,
             is_favorite: false,
             cover_path: Some(cover_path.to_string_lossy().into_owned()),
+            ..Default::default()
         };
         seed_album_and_tracks(
             &db,
@@ -3676,6 +3678,7 @@ mod tests {
                 bitrate_kbps: 1411,
                 is_favorite: false,
                 cover_path: Some(cover_path.to_string_lossy().into_owned()),
+                ..Default::default()
             },
             LocalTrack {
                 id: "trk-wav-24".to_string(),
@@ -3696,6 +3699,7 @@ mod tests {
                 bitrate_kbps: 4608,
                 is_favorite: false,
                 cover_path: Some(cover_path.to_string_lossy().into_owned()),
+                ..Default::default()
             },
             LocalTrack {
                 id: "trk-wav-float".to_string(),
@@ -3716,6 +3720,7 @@ mod tests {
                 bitrate_kbps: 3072,
                 is_favorite: false,
                 cover_path: None,
+                ..Default::default()
             },
         ];
         seed_album_and_tracks(
@@ -3873,6 +3878,7 @@ mod tests {
             bitrate_kbps: 2800,
             is_favorite: false,
             cover_path: None,
+            ..Default::default()
         };
         seed_album_and_tracks(
             &db,

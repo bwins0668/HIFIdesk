@@ -33,6 +33,7 @@ use crate::audio::sacd_iso::{self, SacdLoopbackServer};
 use crate::audio::session_store::{self, SavedPlaybackSession};
 use crate::audio::taskbar_thumb::TaskbarThumbController;
 use crate::audio::waveform::{build_dsd_audio_filter, normalize_dsd_output_mode};
+use crate::audio::wireless_lookahead::WirelessLookaheadCache;
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -1155,6 +1156,20 @@ fn is_optical_loopback_url(path: &str) -> bool {
         && trimmed.contains("/optical/")
 }
 
+fn is_local_loopback_url(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1:")
+        || lower.starts_with("http://127.0.0.1/")
+        || lower.starts_with("http://localhost:")
+        || lower.starts_with("http://localhost/")
+        || lower.starts_with("http://[::1]:")
+        || lower.starts_with("http://[::1]/")
+}
+
+fn is_wireless_remote_http_url(path: &str) -> bool {
+    is_http_media_url(path) && !is_local_loopback_url(path) && !is_optical_loopback_url(path)
+}
+
 fn format_sample_rate_khz(sr: u32) -> String {
     if sr % 1000 == 0 {
         format!("{}kHz", sr / 1000)
@@ -1468,6 +1483,67 @@ pub fn decide_error_recovery(
     (3, ErrorRecoveryStep::Fail { message })
 }
 
+pub const MAX_LAN_STREAM_RETRIES: u8 = 3;
+
+/// Deterministic wireless LAN transient disconnect reconnect plan preserving WASAPI Exclusive
+/// and exact playback timestamp across Wi-Fi roaming hiccups.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LanStreamReconnectPlan {
+    pub next_retry_count: u8,
+    pub backoff_ms: u64,
+    pub resume_secs: f64,
+    pub target_device: String,
+    pub target_exclusive: bool,
+}
+
+/// Decide whether a mid-playback `MPV_END_FILE_REASON_ERROR` should trigger a transparent wireless
+/// LAN HTTP reconnect (preserving WASAPI Exclusive + exact `position_secs`) instead of falling back
+/// to shared mode or blaming the USB DAC.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_lan_stream_reconnect(
+    active_device_unplugged: bool,
+    is_audition: bool,
+    raw_track_url: Option<&str>,
+    current_retry_count: u8,
+    live_time_pos: Option<f64>,
+    last_known_position_secs: f64,
+    active_audio_device: &str,
+    effective_wasapi_exclusive: bool,
+) -> Option<LanStreamReconnectPlan> {
+    if active_device_unplugged || is_audition {
+        return None;
+    }
+    let url = raw_track_url?;
+    if !is_wireless_remote_http_url(url) {
+        return None;
+    }
+    if current_retry_count >= MAX_LAN_STREAM_RETRIES {
+        return None;
+    }
+    let next_retry = current_retry_count.saturating_add(1);
+    let fallback_pos = if last_known_position_secs.is_finite() {
+        last_known_position_secs
+    } else {
+        0.0
+    };
+    let resume_secs = live_time_pos
+        .filter(|p| p.is_finite() && *p > 0.0)
+        .unwrap_or(fallback_pos)
+        .max(0.0);
+    let backoff_ms = match next_retry {
+        1 => 400,
+        2 => 900,
+        _ => 1600,
+    };
+    Some(LanStreamReconnectPlan {
+        next_retry_count: next_retry,
+        backoff_ms,
+        resume_secs,
+        target_device: active_audio_device.to_string(),
+        target_exclusive: effective_wasapi_exclusive,
+    })
+}
+
 #[derive(Debug, Clone)]
 struct OnlineQueueEntry {
     track: AuditionTrack,
@@ -1514,6 +1590,9 @@ struct AudioStateInner {
     prev_loaded_dop_active: bool,
     dop_fallback_forced_for_track: Option<String>,
     channel_guard_forced_for_track: Option<String>,
+    lan_stream_retry_count: u8,
+    last_lan_retry_track_id: Option<String>,
+    lan_stream_resume_anchor_secs: f64,
 }
 
 /// Shared playback runtime state.
@@ -1541,6 +1620,7 @@ struct AudioShared {
     dop_server: Option<DopStreamServer>,
     sacd_server: Mutex<Option<SacdLoopbackServer>>,
     ram_cache: Option<RamTrackCache>,
+    wireless_lookahead: Arc<WirelessLookaheadCache>,
     idle_release: Arc<IdleExclusiveReleaseController>,
     taskbar_thumb: Mutex<Option<Arc<TaskbarThumbController>>>,
     taskbar_meta: Mutex<(bool, String)>,
@@ -1904,11 +1984,15 @@ impl AudioService {
             prev_loaded_dop_active: false,
             dop_fallback_forced_for_track: None,
             channel_guard_forced_for_track: None,
+            lan_stream_retry_count: 0,
+            last_lan_retry_track_id: None,
+            lan_stream_resume_anchor_secs: 0.0,
         };
         refresh_signal_path(&mut inner);
 
         let dop_server = DopStreamServer::new().ok();
         let ram_cache = RamTrackCache::new(ram_preload_max_mb).ok();
+        let wireless_lookahead = Arc::new(WirelessLookaheadCache::new());
         let idle_release = Arc::new(IdleExclusiveReleaseController::new(
             release_exclusive_on_pause,
             DEFAULT_IDLE_EXCLUSIVE_RELEASE_SECS,
@@ -1929,6 +2013,7 @@ impl AudioService {
             dop_server,
             sacd_server: Mutex::new(None),
             ram_cache,
+            wireless_lookahead,
             idle_release: Arc::clone(&idle_release),
             taskbar_thumb: Mutex::new(None),
             taskbar_meta: Mutex::new((false, String::new())),
@@ -2674,6 +2759,25 @@ impl AudioService {
         load_queue_index(&self.shared, idx, false)
     }
 
+    /// Jump to and play a specific 0-based index in the existing playback queue.
+    pub fn play_queue_index(&self, index: usize) -> AppResult<PlaybackState> {
+        let len = self
+            .shared
+            .state
+            .lock()
+            .map_err(|_| AppError::Internal("Audio state lock poisoned".to_string()))?
+            .playback
+            .queue
+            .len();
+        if index >= len {
+            return Err(AppError::InvalidInput(format!(
+                "Queue index {} out of range (len={})",
+                index, len
+            )));
+        }
+        load_queue_index(&self.shared, index, false)
+    }
+
     /// Stream an online audition track (e.g. from `hr.cnhifi.net`) directly via `libmpv`.
     pub fn play_audition(&self, track: AuditionTrack) -> AppResult<PlaybackState> {
         let headers = vec![("Referer".to_string(), "https://hr.cnhifi.net/".to_string())];
@@ -3013,6 +3117,7 @@ impl AudioService {
 
     pub fn stop(&self) -> AppResult<PlaybackState> {
         self.shared.load_seq.fetch_add(1, Ordering::SeqCst);
+        self.shared.wireless_lookahead.clear();
         self.idle_release.notify_stopped_or_track_changed();
         let (has_loaded, should_anti_pop_drain) = self
             .shared
@@ -3057,6 +3162,9 @@ impl AudioService {
             st.prev_loaded_dop_active = false;
             st.dop_fallback_forced_for_track = None;
             st.channel_guard_forced_for_track = None;
+            st.lan_stream_retry_count = 0;
+            st.last_lan_retry_track_id = None;
+            st.lan_stream_resume_anchor_secs = 0.0;
             st.retry_stage = 0;
             st.dsd_filter_tier = 0;
             st.dsp_state.clear();
@@ -4045,6 +4153,7 @@ impl AudioService {
 
     pub fn clear_queue(&self) -> AppResult<PlaybackState> {
         self.shared.load_seq.fetch_add(1, Ordering::SeqCst);
+        self.shared.wireless_lookahead.clear();
         self.idle_release.notify_stopped_or_track_changed();
         self.shared.state_gen.fetch_add(1, Ordering::SeqCst);
         if self.is_engine_available() {
@@ -4076,6 +4185,9 @@ impl AudioService {
             st.prev_loaded_dop_active = false;
             st.dop_fallback_forced_for_track = None;
             st.channel_guard_forced_for_track = None;
+            st.lan_stream_retry_count = 0;
+            st.last_lan_retry_track_id = None;
+            st.lan_stream_resume_anchor_secs = 0.0;
             st.retry_stage = 0;
             st.dsd_filter_tier = 0;
             st.dsp_state.clear();
@@ -5052,6 +5164,7 @@ impl AudioService {
 impl Drop for AudioService {
     fn drop(&mut self) {
         self.shared.running.store(false, Ordering::SeqCst);
+        self.shared.wireless_lookahead.clear();
         wake_poller(&self.shared);
         if let Ok(mut guard) = self.poller.lock() {
             if let Some(handle) = guard.take() {
@@ -6087,6 +6200,9 @@ fn load_queue_index_internal(
             );
         }
 
+        if !is_wireless_remote_http_url(&track.file_path) {
+            shared.wireless_lookahead.clear();
+        }
         let (playback_target, ram_preload_active, ram_preload_bytes) =
             if let Some(ref url) = dop_or_sacd_url {
                 (url.clone(), false, 0u64)
@@ -6106,6 +6222,14 @@ fn load_queue_index_internal(
                     0
                 };
                 (track.file_path.clone(), true, est_bytes)
+            } else if is_wireless_remote_http_url(&track.file_path) {
+                let resolved = shared
+                    .wireless_lookahead
+                    .resolve_play_url(&track.id, &track.file_path);
+                if resolved == track.file_path {
+                    shared.wireless_lookahead.clear();
+                }
+                (resolved, false, 0u64)
             } else {
                 (track.file_path.clone(), false, 0u64)
             };
@@ -6202,6 +6326,9 @@ fn load_queue_index_internal(
         if st.channel_guard_forced_for_track.as_deref() != Some(track.id.as_str()) {
             st.channel_guard_forced_for_track = None;
         }
+        st.lan_stream_retry_count = 0;
+        st.last_lan_retry_track_id = None;
+        st.lan_stream_resume_anchor_secs = 0.0;
         st.effective_wasapi_exclusive = target_exclusive;
         st.retry_stage = 0;
         st.dsd_filter_tier = used_tier;
@@ -6328,6 +6455,7 @@ fn load_online_queue_index_with_offset(
     initial_start_secs: Option<f64>,
 ) -> AppResult<PlaybackState> {
     let my_load_seq = shared.load_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    shared.wireless_lookahead.clear();
 
     let entry = {
         let st = shared
@@ -6814,6 +6942,153 @@ fn retry_current_load_after_error(
         Err(err) => {
             let msg = format!("音频回退重试失败：{err}");
             record_and_emit_playback_error(shared, &msg);
+        }
+    }
+}
+
+/// Reload a wireless LAN HTTP stream directly from its raw remote URL at `resume_secs`
+/// after a transient Wi-Fi roaming hiccup while preserving WASAPI Exclusive & USB DAC binding.
+fn retry_lan_stream_after_disconnect(
+    shared: &Arc<AudioShared>,
+    expected_gen: u64,
+    target_device: &str,
+    target_exclusive: bool,
+    backoff_ms: u64,
+    resume_secs: f64,
+) {
+    shared.wireless_lookahead.clear();
+
+    // Gentle interruptible backoff so explicit Stop/Next/Pause aborts immediately.
+    let mut waited_ms = 0u64;
+    while waited_ms < backoff_ms {
+        if !shared.running.load(Ordering::Acquire)
+            || shared.state_gen.load(Ordering::SeqCst) != expected_gen
+        {
+            return;
+        }
+        let step = (backoff_ms - waited_ms).min(50);
+        thread::sleep(Duration::from_millis(step));
+        waited_ms += step;
+    }
+
+    let (
+        raw_url,
+        is_dsd,
+        source_channels,
+        bit_perfect_mode,
+        saved_volume,
+        channel_guard_enabled,
+        cg_forced,
+        dsd_target_sr,
+        dsd_tier,
+        friendly_hint,
+    ) = {
+        let Ok(st) = shared.state.lock() else {
+            return;
+        };
+        if shared.state_gen.load(Ordering::SeqCst) != expected_gen || st.playback.is_audition {
+            return;
+        }
+        let Some(ref track) = st.playback.current_track else {
+            return;
+        };
+        if !is_wireless_remote_http_url(&track.file_path) {
+            return;
+        }
+        let is_dsd = is_dsd_format_or_path(&track.format, &track.file_path);
+        let source_channels = if track.channels > 0 {
+            track.channels
+        } else {
+            st.playback.channels.max(1)
+        };
+        let cg_forced = st.channel_guard_forced_for_track.as_deref() == Some(track.id.as_str());
+        (
+            track.file_path.clone(),
+            is_dsd,
+            source_channels,
+            st.playback.bit_perfect_mode,
+            st.playback.volume,
+            st.playback.channel_guard_enabled,
+            cg_forced,
+            st.dsd_target_sample_rate,
+            st.dsd_filter_tier,
+            st.playback.active_device_name.clone(),
+        )
+    };
+
+    let start_secs = (resume_secs.is_finite() && resume_secs > 0.05).then_some(resume_secs);
+    let engine_vol = if bit_perfect_mode {
+        100.0
+    } else {
+        saved_volume as f64
+    };
+    let dac_max_ch = if target_exclusive && source_channels > 2 {
+        dac_caps::probe_dac_capabilities(target_device, &friendly_hint).max_channels
+    } else {
+        0
+    };
+    let effective_cg = channel_guard_enabled
+        || cg_forced
+        || (target_exclusive && dac_max_ch > 0 && dac_max_ch < source_channels);
+    let cg_decision = channel_guard::evaluate_channel_guard(
+        effective_cg,
+        target_exclusive,
+        source_channels,
+        dac_max_ch,
+    );
+
+    shared.state_gen.fetch_add(1, Ordering::SeqCst);
+    let reload_res = with_engine(shared, |eng| {
+        let _ = eng.clear_appended_playlist();
+        let _ = eng.set_property_string("audio-device", target_device);
+        let _ = eng.set_property_string(
+            "audio-exclusive",
+            if target_exclusive { "yes" } else { "no" },
+        );
+        let _ = eng.set_property_string("replaygain", "no");
+        let _ = eng.set_property_string("audio-normalize-downmix", "no");
+        let _ = eng.set_property_string("audio-pitch-correction", "no");
+        let _ = eng.set_property_string("audio-format", "no");
+        let _ = eng.set_property_string("audio-samplerate", "0");
+        let _ = eng.set_property_string("audio-channels", cg_decision.mpv_audio_channels_value());
+        let _ = eng.set_gapless_mode(target_exclusive || bit_perfect_mode);
+        let _ = eng.set_volume(engine_vol);
+        let dsp_res = eng.configure_audio_filters(is_dsd, "pcm", dsd_target_sr, dsd_tier);
+        let _ = eng.drain_events();
+        eng.load_target(&raw_url, start_secs)?;
+        Ok(dsp_res)
+    });
+
+    match reload_res {
+        Ok((dsp_label, used_tier)) => {
+            shared.idle_release.notify_playback_started();
+            let snapshot = {
+                let Ok(mut st) = shared.state.lock() else {
+                    return;
+                };
+                st.loaded_source = Some(raw_url);
+                st.loaded_disk_source = None;
+                st.file_loaded = false;
+                st.is_network_stream = true;
+                st.stream_started_at = Some(Instant::now());
+                st.pending_seek_on_load_secs = start_secs;
+                st.gapless_appended_index = None;
+                st.gapless_target_playlist_pos = None;
+                st.dsp_state = dsp_label;
+                st.dsd_filter_tier = used_tier;
+                st.playback.is_playing = true;
+                st.playback.position_secs = resume_secs.max(0.0);
+                st.playback.idle_exclusive_released = false;
+                st.playback.playback_error = None;
+                refresh_signal_path(&mut st);
+                shared.state_gen.fetch_add(1, Ordering::SeqCst);
+                st.playback.clone()
+            };
+            wake_poller(shared);
+            emit_state(shared, &snapshot);
+        }
+        Err(err) => {
+            warn!("Wireless LAN reconnect reload failed: {err}");
         }
     }
 }
@@ -7435,6 +7710,12 @@ enum PostPollAction {
         target_device: String,
         target_exclusive: bool,
     },
+    RetryLanStream {
+        target_device: String,
+        target_exclusive: bool,
+        backoff_ms: u64,
+        resume_secs: f64,
+    },
     EmitError(String),
     SeamlessCueAdvance {
         next_index: usize,
@@ -7528,7 +7809,14 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
     let mut action = PostPollAction::None;
     let pro_audio_active = shared.pro_audio_elevated.load(Ordering::Acquire);
 
-    let (full_snapshot, progress_event, periodic_session, deferred_prefetch, adaptive_sleep) = {
+    let (
+        full_snapshot,
+        progress_event,
+        periodic_session,
+        deferred_prefetch,
+        wireless_lookahead_target,
+        adaptive_sleep,
+    ) = {
         let mut st = match shared.state.lock() {
             Ok(g) => g,
             Err(_) => return default_sleep,
@@ -7762,6 +8050,49 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
                             };
                             structural_changed = true;
                             progress_changed = true;
+                        } else if let Some(plan) = decide_lan_stream_reconnect(
+                            active_device_unplugged,
+                            st.playback.is_audition,
+                            st.playback
+                                .current_track
+                                .as_ref()
+                                .map(|t| t.file_path.as_str()),
+                            {
+                                let cur_id =
+                                    st.playback.current_track.as_ref().map(|t| t.id.as_str());
+                                if st.last_lan_retry_track_id.as_deref() == cur_id {
+                                    st.lan_stream_retry_count
+                                } else {
+                                    0
+                                }
+                            },
+                            time_pos,
+                            st.playback.position_secs,
+                            &st.playback.active_audio_device,
+                            st.effective_wasapi_exclusive,
+                        ) {
+                            st.lan_stream_retry_count = plan.next_retry_count;
+                            st.last_lan_retry_track_id =
+                                st.playback.current_track.as_ref().map(|t| t.id.clone());
+                            st.lan_stream_resume_anchor_secs = plan.resume_secs;
+                            st.file_loaded = false;
+                            st.playback.position_secs = plan.resume_secs;
+                            st.pending_seek_on_load_secs =
+                                (plan.resume_secs > 0.05).then_some(plan.resume_secs);
+                            st.playback.buffering = true;
+                            st.playback.buffering_text = Some(format!(
+                                "无线连接波动，正在恢复播放（{}/{}）…",
+                                plan.next_retry_count, MAX_LAN_STREAM_RETRIES
+                            ));
+                            st.playback.playback_error = None;
+                            // Preserve active_audio_device & effective_wasapi_exclusive 100% untouched!
+                            action = PostPollAction::RetryLanStream {
+                                target_device: plan.target_device,
+                                target_exclusive: plan.target_exclusive,
+                                backoff_ms: plan.backoff_ms,
+                                resume_secs: plan.resume_secs,
+                            };
+                            structural_changed = true;
                         } else if st.playback.dop_active && !st.file_loaded {
                             // DAC rejected raw DoP carrier rate: record track ID and retry via SoX 28-bit PCM
                             // before falling back to auto device or shared mode.
@@ -8154,6 +8485,13 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
                 if pos > 0.5 && st.retry_stage > 0 {
                     st.retry_stage = 0;
                 }
+                if st.lan_stream_retry_count > 0
+                    && pos >= st.lan_stream_resume_anchor_secs + 1.5
+                {
+                    st.lan_stream_retry_count = 0;
+                    st.last_lan_retry_track_id = None;
+                    st.lan_stream_resume_anchor_secs = 0.0;
+                }
                 if st.playback.is_audition {
                     let clamped = if st.playback.duration_secs > 0.0 {
                         pos.max(0.0).min(st.playback.duration_secs)
@@ -8501,6 +8839,35 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
             None
         };
 
+        let wireless_lookahead_target = if !st.playback.is_audition
+            && st.playback.is_playing
+            && st.file_loaded
+            && st
+                .playback
+                .current_track
+                .as_ref()
+                .is_some_and(|cur| is_wireless_remote_http_url(&cur.file_path))
+            && WirelessLookaheadCache::should_trigger_lookahead(
+                st.playback.position_secs,
+                st.playback.duration_secs,
+            )
+        {
+            let len = st.playback.queue.len();
+            let cur_idx = st.playback.queue_index;
+            let next_idx = match st.playback.loop_mode.as_str() {
+                "one" if len > 0 => Some(cur_idx.min(len - 1)),
+                "shuffle" => None,
+                "list" if len > 0 => Some((cur_idx + 1) % len),
+                _ => (cur_idx + 1 < len).then_some(cur_idx + 1),
+            };
+            next_idx
+                .and_then(|idx| st.playback.queue.get(idx))
+                .filter(|next| is_wireless_remote_http_url(&next.file_path))
+                .map(|next| (next.id.clone(), next.file_path.clone()))
+        } else {
+            None
+        };
+
         let adaptive_sleep = gapless_cue::compute_adaptive_poll_sleep(
             st.playback.is_playing && st.file_loaded && !st.playback.is_audition,
             st.playback
@@ -8518,6 +8885,7 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
                 PostPollAction::PauseOnDeviceDisconnect { .. }
                     | PostPollAction::ReleaseIdleExclusive
                     | PostPollAction::SeekTo(_)
+                    | PostPollAction::RetryLanStream { .. }
                     | PostPollAction::EmitError(_)
                     | PostPollAction::GaplessAdvanced { .. }
             ) {
@@ -8530,6 +8898,7 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
             progress_ev,
             periodic_session,
             deferred_prefetch,
+            wireless_lookahead_target,
             adaptive_sleep,
         )
     };
@@ -8546,6 +8915,12 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
 
     if let Some((q_idx, pos, dur)) = deferred_prefetch {
         maybe_spawn_next_track_prefetch(shared, q_idx, pos, dur);
+    }
+
+    if let Some((next_id, next_url)) = wireless_lookahead_target {
+        shared
+            .wireless_lookahead
+            .maybe_warm_next(&next_id, &next_url);
     }
 
     match action {
@@ -8745,6 +9120,29 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
                 target_device, target_exclusive
             );
             retry_current_load_after_error(shared, &target_device, target_exclusive);
+            return default_sleep;
+        }
+        PostPollAction::RetryLanStream {
+            target_device,
+            target_exclusive,
+            backoff_ms,
+            resume_secs,
+        } => {
+            if let Some(ref snapshot) = full_snapshot {
+                emit_state(shared, snapshot);
+            }
+            debug!(
+                "Wireless LAN transient disconnect reconnect: device='{}', exclusive={}, backoff={}ms, resume={:.3}s",
+                target_device, target_exclusive, backoff_ms, resume_secs
+            );
+            retry_lan_stream_after_disconnect(
+                shared,
+                gen_before,
+                &target_device,
+                target_exclusive,
+                backoff_ms,
+                resume_secs,
+            );
             return default_sleep;
         }
         PostPollAction::EmitError(msg) => {
@@ -9184,6 +9582,7 @@ mod mpv_stream_tests {
             bitrate_kbps: 5200,
             is_favorite: false,
             cover_path: None,
+            ..Default::default()
         };
         {
             let mut st = svc.shared.state.lock().expect("state lock");
@@ -9255,6 +9654,7 @@ mod mpv_stream_tests {
             bitrate_kbps: 3100,
             is_favorite: false,
             cover_path: None,
+            ..Default::default()
         };
         assert!(is_http_media_url(&lan_track.file_path));
         assert!(is_wireless_dap_stream_track(&lan_track));
@@ -9309,6 +9709,9 @@ mod mpv_stream_tests {
             prev_loaded_dop_active: false,
             dop_fallback_forced_for_track: None,
             channel_guard_forced_for_track: None,
+            lan_stream_retry_count: 0,
+            last_lan_retry_track_id: None,
+            lan_stream_resume_anchor_secs: 0.0,
             dsp_state: "0.0 dB 源码直通".to_string(),
             decoder_name: "flac".to_string(),
             out_sample_rate: 96_000,
@@ -9328,5 +9731,124 @@ mod mpv_stream_tests {
         assert_eq!(sp.decoder_name, "无线直拉 · FLAC");
         assert_eq!(sp.output_sample_rate, 96_000);
         inner.playback.current_track = None;
+    }
+
+    #[test]
+    fn test_wireless_lan_transient_disconnect_preserves_wasapi_exclusive_and_resume_pos_up_to_3_attempts()
+    {
+        let lan_url = "http://192.168.1.50:28920/api/stream?trackId=42&pin=1234";
+        let dac_id = "wasapi/{fiio-k9-pro-ess}";
+
+        // Attempts 1, 2, 3 preserve WASAPI Exclusive + USB DAC + exact resume_secs.
+        let p1 = decide_lan_stream_reconnect(
+            false,
+            false,
+            Some(lan_url),
+            0,
+            Some(83.425),
+            80.0,
+            dac_id,
+            true,
+        )
+        .expect("attempt 1 should reconnect");
+        assert_eq!(p1.next_retry_count, 1);
+        assert_eq!(p1.target_device, dac_id);
+        assert!(p1.target_exclusive);
+        assert!((p1.resume_secs - 83.425).abs() < 1e-9);
+        assert!(p1.backoff_ms > 0);
+
+        let p2 = decide_lan_stream_reconnect(
+            false,
+            false,
+            Some(lan_url),
+            1,
+            None, // Falls back to last known position_secs when live time-pos unavailable
+            83.425,
+            dac_id,
+            true,
+        )
+        .expect("attempt 2 should reconnect");
+        assert_eq!(p2.next_retry_count, 2);
+        assert_eq!(p2.target_device, dac_id);
+        assert!(p2.target_exclusive);
+        assert!((p2.resume_secs - 83.425).abs() < 1e-9);
+        assert!(p2.backoff_ms > p1.backoff_ms);
+
+        let p3 = decide_lan_stream_reconnect(
+            false,
+            false,
+            Some(lan_url),
+            2,
+            Some(83.5),
+            83.425,
+            dac_id,
+            true,
+        )
+        .expect("attempt 3 should reconnect");
+        assert_eq!(p3.next_retry_count, 3);
+        assert_eq!(p3.target_device, dac_id);
+        assert!(p3.target_exclusive);
+        assert!((p3.resume_secs - 83.5).abs() < 1e-9);
+
+        // Attempt 4 exceeds max 3 attempts -> returns None so normal error recovery takes over.
+        assert!(decide_lan_stream_reconnect(
+            false,
+            false,
+            Some(lan_url),
+            3,
+            Some(83.5),
+            83.425,
+            dac_id,
+            true,
+        )
+        .is_none());
+
+        // USB DAC physically unplugged MUST NOT reconnect LAN stream (must pause immediately!).
+        assert!(decide_lan_stream_reconnect(
+            true,
+            false,
+            Some(lan_url),
+            0,
+            Some(83.5),
+            83.425,
+            dac_id,
+            true,
+        )
+        .is_none());
+
+        // Local file, optical loopback, and lookahead loopback URLs MUST NOT trigger LAN reconnect.
+        assert!(decide_lan_stream_reconnect(
+            false,
+            false,
+            Some(r"E:\Music\01.flac"),
+            0,
+            Some(10.0),
+            10.0,
+            dac_id,
+            true,
+        )
+        .is_none());
+        assert!(decide_lan_stream_reconnect(
+            false,
+            false,
+            Some("http://127.0.0.1:41234/optical/1"),
+            0,
+            Some(10.0),
+            10.0,
+            dac_id,
+            true,
+        )
+        .is_none());
+        assert!(decide_lan_stream_reconnect(
+            false,
+            false,
+            Some("http://127.0.0.1:41234/lookahead/abc123"),
+            0,
+            Some(10.0),
+            10.0,
+            dac_id,
+            true,
+        )
+        .is_none());
     }
 }

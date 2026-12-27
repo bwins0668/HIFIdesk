@@ -267,6 +267,10 @@ export interface LocalAlbum {
   totalDurationSecs: number;
   isFavorite: boolean;
   addedAt: number;
+  composer?: string;
+  label?: string;
+  catalogNo?: string;
+  releaseYear?: number;
 }
 
 export interface LocalTrack {
@@ -288,6 +292,7 @@ export interface LocalTrack {
   bitrateKbps: number;
   isFavorite: boolean;
   coverPath?: string | null;
+  composer?: string;
 }
 
 export interface LibraryFolderNode {
@@ -827,6 +832,10 @@ export interface UpdateLocalAlbumMetaRequest {
   renameFolder: boolean;
   newFolderName?: string | null;
   updateEmbeddedTags: boolean;
+  composer?: string | null;
+  label?: string | null;
+  catalogNo?: string | null;
+  releaseYear?: number | null;
 }
 
 export interface DapCacheStats {
@@ -1672,6 +1681,14 @@ export interface LanNowPlayingSnapshot {
   deviceName: string;
   currentTrack: HandoffTrackDescriptor | null;
   queue: HandoffTrackDescriptor[];
+  queueIndex?: number;
+  durationSecs?: number;
+  outputDevice?: string;
+  bitPerfect?: boolean;
+  signalSummary?: string;
+  coverUrl?: string | null;
+  volumeScalar?: number | null;
+  volumeLockedBitPerfect?: boolean;
 }
 
 export interface LanHandoffRequest {
@@ -1792,6 +1809,154 @@ export interface RepackageExecuteResult {
   bytesBefore: number;
   bytesAfter: number;
   outcomes: RepackageTrackOutcome[];
+}
+
+// ============================================================================
+// v11.0 Shared DTOs (LAN Remote Transport, Tag/Filename Sync & Collection Journal)
+// ============================================================================
+
+export interface LanTransportCommand {
+  action: string;
+  positionSecs?: number | null;
+  index?: number | null;
+  loopMode?: string | null;
+  albumId?: string | null;
+  startIndex?: number | null;
+}
+
+export interface TagFilenamePreviewRequest {
+  albumId: string;
+  direction: string;
+  template: string;
+  onlyFillEmpty?: boolean;
+}
+
+export interface TagFilenameDiffItem {
+  trackId: string;
+  filePath: string;
+  oldFileName: string;
+  newFileName: string;
+  oldDiscNo: number;
+  newDiscNo: number;
+  oldTrackNo: number;
+  newTrackNo: number;
+  oldTitle: string;
+  newTitle: string;
+  oldArtist: string;
+  newArtist: string;
+  changed: boolean;
+  skipped: boolean;
+  skipReason: string | null;
+  conflictError: string | null;
+}
+
+export interface TagFilenamePreviewResult {
+  albumId: string;
+  albumTitle: string;
+  direction: string;
+  template: string;
+  changeableCount: number;
+  skippedCount: number;
+  conflictCount: number;
+  items: TagFilenameDiffItem[];
+}
+
+export interface TagFilenameApplyRequest {
+  albumId: string;
+  direction: string;
+  template: string;
+  onlyFillEmpty?: boolean;
+  trackIds?: string[] | null;
+}
+
+export interface TagFilenameApplyResult {
+  albumId: string;
+  direction: string;
+  updatedCount: number;
+  skippedCount: number;
+  preservedTrackIds: number;
+}
+
+export interface JournalAlbumEntry {
+  albumLeaf: string;
+  relativeHint: string;
+  title: string;
+  artist: string;
+}
+
+export interface JournalTrackEntry {
+  albumLeaf: string;
+  fileName: string;
+  relativeHint: string;
+  title: string;
+  artist: string;
+  album: string;
+  discNo: number;
+  trackNo: number;
+}
+
+export interface JournalPlaylistEntry {
+  name: string;
+  createdAt: number;
+  tracks: JournalTrackEntry[];
+}
+
+export interface JournalAlbumPlayStat {
+  album: JournalAlbumEntry;
+  playCount: number;
+  lastPlayedAt: number;
+}
+
+export interface JournalTrackPlayStat {
+  track: JournalTrackEntry;
+  playCount: number;
+  lastPlayedAt: number;
+}
+
+export interface JournalLyricOffsetEntry {
+  track: JournalTrackEntry;
+  offsetMs: number;
+  updatedAt: number;
+}
+
+export interface CollectionJournalBundle {
+  formatVersion: number;
+  exportedAt: number;
+  deviceName: string;
+  deviceId: string;
+  favoriteAlbums: JournalAlbumEntry[];
+  favoriteTracks: JournalTrackEntry[];
+  playlists: JournalPlaylistEntry[];
+  albumPlayStats: JournalAlbumPlayStat[];
+  trackPlayStats: JournalTrackPlayStat[];
+  lyricOffsets: JournalLyricOffsetEntry[];
+}
+
+export interface JournalMergeSummary {
+  addedFavoriteAlbums: number;
+  addedFavoriteTracks: number;
+  mergedPlaylists: number;
+  mergedPlaylistTracks: number;
+  updatedAlbumPlayStats: number;
+  updatedTrackPlayStats: number;
+  updatedLyricOffsets: number;
+}
+
+export interface JournalSyncResult {
+  deviceName: string;
+  summary: JournalMergeSummary;
+  remoteSummary: JournalMergeSummary | null;
+  note: string;
+}
+
+export interface JournalExportResult {
+  path: string;
+  bytesWritten: number;
+  favoriteAlbums: number;
+  favoriteTracks: number;
+  playlists: number;
+  playStatEntries: number;
+  lyricOffsets: number;
 }
 
 // Tauri Event Names & Payloads

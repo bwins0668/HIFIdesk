@@ -543,6 +543,7 @@ pub fn execute_batch_album_rename(
             rename_folder: do_rename,
             new_folder_name,
             update_embedded_tags: req.update_embedded_tags,
+            ..Default::default()
         };
 
         match library.update_album_meta(meta_req) {
@@ -1135,6 +1136,7 @@ mod tests {
             total_duration_secs: 10.0,
             is_favorite: false,
             added_at,
+            ..Default::default()
         };
 
         db.upsert_local_album(&mk_album(

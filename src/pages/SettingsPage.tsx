@@ -115,6 +115,7 @@ export const SettingsPage: React.FC = () => {
   const dapCacheStats = useAppStore((s) => s.dapCacheStats);
   const pcLanStatus = useAppStore((s) => s.pcLanStatus);
   const pcLanBusy = useAppStore((s) => s.pcLanBusy);
+  const journalSyncing = useAppStore((s) => s.journalSyncing);
   const opticalDriveCount = useAppStore((s) => s.opticalSnapshot?.drives?.length ?? 0);
   const opticalDriveLabel = useAppStore((s) => {
     const snap = s.opticalSnapshot;
@@ -144,6 +145,9 @@ export const SettingsPage: React.FC = () => {
   const setMediaKeysEnabled = useAppStore((s) => s.setMediaKeysEnabled);
   const exportBackupBundle = useAppStore((s) => s.exportBackupBundle);
   const importBackupBundle = useAppStore((s) => s.importBackupBundle);
+  const exportJournalSnapshot = useAppStore((s) => s.exportJournalSnapshot);
+  const importJournalSnapshot = useAppStore((s) => s.importJournalSnapshot);
+  const syncDapJournal = useAppStore((s) => s.syncDapJournal);
   const autoFetchMissingCovers = useAppStore((s) => s.autoFetchMissingCovers);
   const loadDapCacheStats = useAppStore((s) => s.loadDapCacheStats);
   const clearDapCache = useAppStore((s) => s.clearDapCache);
@@ -176,6 +180,8 @@ export const SettingsPage: React.FC = () => {
   const [clearingCache, setClearingCache] = useState(false);
   const [exportingBackup, setExportingBackup] = useState(false);
   const [importingBackup, setImportingBackup] = useState(false);
+  const [exportingJournal, setExportingJournal] = useState(false);
+  const [importingJournal, setImportingJournal] = useState(false);
   const [copiedPcLanAddr, setCopiedPcLanAddr] = useState(false);
 
   // Storage roots live health telemetry
@@ -703,6 +709,32 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
+  const handleExportJournalSnapshot = async () => {
+    if (exportingJournal || importingJournal) return;
+    setExportingJournal(true);
+    try {
+      await exportJournalSnapshot();
+    } finally {
+      setExportingJournal(false);
+    }
+  };
+
+  const handleImportJournalSnapshot = async () => {
+    if (exportingJournal || importingJournal) return;
+    setImportingJournal(true);
+    try {
+      await importJournalSnapshot();
+    } finally {
+      setImportingJournal(false);
+    }
+  };
+
+  const handleSyncDapJournal = async () => {
+    const dev = dapSnapshot.device;
+    if (!dev || !dev.connected || dev.transport !== 'lanWifi' || journalSyncing) return;
+    await syncDapJournal(dev.deviceId);
+  };
+
   const handleExportRules = async () => {
     setRulesBusy(true);
     try {
@@ -832,6 +864,8 @@ export const SettingsPage: React.FC = () => {
   const pcLanRunning = Boolean(pcLanStatus?.running);
   const pcLanPort = pcLanStatus?.httpPort || 28930;
   const pcLanAddress = pcLanStatus?.localIp ? `${pcLanStatus.localIp}:${pcLanPort}` : '';
+  const dapDevice = dapSnapshot.device;
+  const isLanDapConnected = Boolean(dapDevice?.connected && dapDevice.transport === 'lanWifi');
 
   return (
     <div className="min-h-full flex flex-col">
@@ -2122,6 +2156,74 @@ export const SettingsPage: React.FC = () => {
                   开启后，局域网内便携播放器可直接浏览并直拉本机曲库
                 </p>
               )}
+            </section>
+
+            {/* Cross-Platform Collection Journal & Portable Snapshot */}
+            <section className="rounded-xl bg-[#121419] border border-white/[0.07] px-5 py-4 space-y-3.5">
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <h3 className="text-[15px] font-semibold text-[#ECEEF2]">
+                    跨平台典藏日志与便携快照
+                  </h3>
+                  {isLanDapConnected && dapDevice && (
+                    <span
+                      title={dapDevice.name}
+                      className="text-[12px] text-emerald-300/90 truncate max-w-[260px]"
+                    >
+                      已连接 · {dapDevice.name}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[12px] text-[#9BA1AE]">
+                  合并收藏、歌单、播放次数与歌词时间轴偏移，不包含账号凭据或配对码
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => void handleExportJournalSnapshot()}
+                  disabled={exportingJournal || importingJournal}
+                  className="px-3.5 py-2 rounded-lg bg-[#D4A853] hover:bg-[#DFB968] text-[#111215] font-medium text-[12px] inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                >
+                  {exportingJournal ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  <span>{exportingJournal ? '正在导出...' : '导出 .hiressnap.json'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleImportJournalSnapshot()}
+                  disabled={exportingJournal || importingJournal}
+                  className="px-3.5 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] text-[#ECEEF2] border border-white/[0.07] font-medium text-[12px] inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                >
+                  {importingJournal ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D4A853]" />
+                  ) : (
+                    <Upload className="w-3.5 h-3.5 text-[#D4A853]" />
+                  )}
+                  <span>{importingJournal ? '正在导入...' : '导入 .hiressnap.json'}</span>
+                </button>
+
+                {isLanDapConnected && dapDevice && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSyncDapJournal()}
+                    disabled={journalSyncing}
+                    className="px-3.5 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] text-[#ECEEF2] border border-white/[0.07] font-medium text-[12px] inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                  >
+                    {journalSyncing ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D4A853]" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5 text-[#D4A853]" />
+                    )}
+                    <span>{journalSyncing ? '同步中...' : '与无线播放器同步日志'}</span>
+                  </button>
+                )}
+              </div>
             </section>
 
             {/* External Optical Drive & Lossless Ripping Preferences */}

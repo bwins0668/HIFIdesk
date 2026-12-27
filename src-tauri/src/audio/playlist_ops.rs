@@ -466,6 +466,7 @@ mod tests {
             total_duration_secs: 1200.0,
             is_favorite: false,
             added_at: 1_735_000_000,
+            ..Default::default()
         };
         db.upsert_local_album(&album).expect("upsert album");
 
@@ -489,6 +490,7 @@ mod tests {
                 bitrate_kbps: 2800,
                 is_favorite: false,
                 cover_path: None,
+                ..Default::default()
             },
             LocalTrack {
                 id: "t2".to_string(),
@@ -509,6 +511,7 @@ mod tests {
                 bitrate_kbps: 2800,
                 is_favorite: false,
                 cover_path: None,
+                ..Default::default()
             },
             LocalTrack {
                 id: "t3".to_string(),
@@ -529,6 +532,7 @@ mod tests {
                 bitrate_kbps: 5645,
                 is_favorite: false,
                 cover_path: None,
+                ..Default::default()
             },
             LocalTrack {
                 id: "t4-virtual-uri".to_string(),
@@ -549,6 +553,7 @@ mod tests {
                 bitrate_kbps: 5645,
                 is_favorite: false,
                 cover_path: None,
+                ..Default::default()
             },
         ];
         db.replace_album_tracks("alb-1", &tracks)

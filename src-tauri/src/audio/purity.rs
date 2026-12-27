@@ -4192,6 +4192,7 @@ mod tests {
             total_duration_secs: 2.0,
             is_favorite: false,
             added_at: 1_700_000_000,
+            ..Default::default()
         };
         db.upsert_local_album(&album).unwrap();
         let tracks = vec![
@@ -4214,6 +4215,7 @@ mod tests {
                 bitrate_kbps: 4608,
                 is_favorite: false,
                 cover_path: None,
+                ..Default::default()
             },
             LocalTrack {
                 id: "trk-dr-1".to_string(),
@@ -4234,6 +4236,7 @@ mod tests {
                 bitrate_kbps: 4608,
                 is_favorite: false,
                 cover_path: None,
+                ..Default::default()
             },
         ];
         db.replace_album_tracks(&album.id, &tracks).unwrap();
@@ -4316,6 +4319,7 @@ mod tests {
             total_duration_secs: 2.0,
             is_favorite: false,
             added_at: 1_700_000_001,
+            ..Default::default()
         };
         db.upsert_local_album(&album).unwrap();
         let tracks = vec![
@@ -4338,6 +4342,7 @@ mod tests {
                 bitrate_kbps: 1411,
                 is_favorite: false,
                 cover_path: None,
+                ..Default::default()
             },
             LocalTrack {
                 id: "cue-trk-2".to_string(),
@@ -4358,6 +4363,7 @@ mod tests {
                 bitrate_kbps: 1411,
                 is_favorite: false,
                 cover_path: None,
+                ..Default::default()
             },
         ];
         db.replace_album_tracks(&album.id, &tracks).unwrap();

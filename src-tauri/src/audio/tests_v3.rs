@@ -186,6 +186,7 @@ fn make_ab_track(
         bitrate_kbps: 0,
         is_favorite: false,
         cover_path: None,
+        ..Default::default()
     }
 }
 
@@ -211,6 +212,7 @@ fn make_local_album(
         total_duration_secs: 2400.0,
         is_favorite: false,
         added_at: 0,
+        ..Default::default()
     }
 }
 
@@ -893,8 +895,8 @@ fn test_v3_catalog_batch_upgrade_matcher_taskbar_and_updater_version() {
     assert_eq!(compute_taskbar_progress_permille(10.0, 0.0), (0, 1000));
     assert_eq!(compute_taskbar_progress_permille(f64::NAN, 120.0), (0, 1000));
 
-    // 3. Updater version bump verification for v10.0 release.
-    assert_eq!(CURRENT_APP_VERSION, "10.0.0");
-    assert_eq!(format_display_version(CURRENT_APP_VERSION), "10.0");
-    assert_eq!(parse_semver_tuple(CURRENT_APP_VERSION), (10, 0, 0));
+    // 3. Updater version bump verification for v11.0 release.
+    assert_eq!(CURRENT_APP_VERSION, "11.0.0");
+    assert_eq!(format_display_version(CURRENT_APP_VERSION), "11.0");
+    assert_eq!(parse_semver_tuple(CURRENT_APP_VERSION), (11, 0, 0));
 }

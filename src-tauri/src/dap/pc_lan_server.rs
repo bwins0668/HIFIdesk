@@ -36,11 +36,12 @@ use crate::audio::cue_splitter::{
     align_cue_frame_index, probe_lossless_pcm_spec, stream_lossless_pcm_le_range, LosslessPcmSpec,
 };
 use crate::audio::sacd_iso::{parse_sacd_track_uri, SacdVirtualDsfReader};
+use crate::dap::tags::{detect_valid_image_magic, extract_audio_cover};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    LanHandoffRequest, LanHandoffResult, LanNowPlayingSnapshot, LocalAlbum, LocalTrack,
-    PcLanServerStatus,
+    CollectionJournalBundle, JournalMergeSummary, LanHandoffRequest, LanHandoffResult,
+    LanNowPlayingSnapshot, LanTransportCommand, LocalAlbum, LocalTrack, PcLanServerStatus,
 };
 
 pub const PC_LAN_HTTP_PORT: u16 = 28930;
@@ -48,7 +49,7 @@ pub const PC_LAN_UDP_PORT: u16 = 28931;
 
 const PC_LAN_DISCOVER_PROBE_MAGIC: &str = "HIRESDESK_PC_DISCOVER_V1";
 const PC_LAN_DISCOVER_REPLY_MAGIC: &str = "HIRESDESK_PC_V1";
-const PC_LAN_PROTOCOL_VERSION: u32 = 1;
+const PC_LAN_PROTOCOL_VERSION: u32 = 2;
 const PC_LAN_PIN_HEADER: &str = "X-HiRes-Pin";
 const PC_LAN_PIN_SECRET_KEY: &str = "pc_lan_server_pin_v1";
 const PC_LAN_DEVICE_ID_SECRET_KEY: &str = "pc_lan_device_id_v1";
@@ -60,6 +61,8 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_FAVORITES_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PLAYLISTS_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HANDOFF_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TRANSPORT_BODY_BYTES: usize = 64 * 1024;
+const MAX_JOURNAL_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONCURRENT_HTTP_CONNECTIONS: usize = 32;
 const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_TASK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -67,9 +70,26 @@ const WAV_HEADER_44_BYTES: u64 = 44;
 const RF64_HEADER_80_BYTES: u64 = 80;
 const MAX_RIFF_WAV_DATA_BYTES: u64 = (u32::MAX - 36) as u64;
 const MAX_VIRTUAL_FILENAME_CHARS: usize = 120;
+const MIN_FALLBACK_COVER_IMAGE_BYTES: u64 = 5 * 1024;
+const MAX_COVER_FILE_BYTES: u64 = 15 * 1024 * 1024;
+const MAX_TIER3_TRACK_PROBES: usize = 3;
+const MAX_COVER_CACHE_ENTRIES: usize = 20_000;
+const STANDARD_COVER_FILENAMES: &[&str] = &[
+    "cover.jpg",
+    "folder.jpg",
+    "front.jpg",
+    "album.jpg",
+    "cover.jpeg",
+    "folder.jpeg",
+    "cover.png",
+    "folder.png",
+    "cover.webp",
+    "folder.webp",
+];
+const COVER_SUBDIR_NAMES: &[&str] = &["artwork", "covers", "cover", "scans", "booklet"];
 
 /// Host bridge connecting the LAN HTTP server to desktop playback state, incoming handoff
-/// execution, and frontend library refresh notifications.
+/// execution, remote transport control, and frontend library refresh notifications.
 pub trait PcLanBridge: Send + Sync + 'static {
     fn now_playing_snapshot(&self) -> LanNowPlayingSnapshot;
     fn apply_incoming_handoff(
@@ -77,8 +97,15 @@ pub trait PcLanBridge: Send + Sync + 'static {
         req: LanHandoffRequest,
         peer_ip: &str,
     ) -> AppResult<LanHandoffResult>;
+    fn pause_playback(&self) -> AppResult<()>;
+    fn execute_transport(
+        &self,
+        cmd: LanTransportCommand,
+    ) -> AppResult<LanNowPlayingSnapshot>;
     fn notify_library_changed(&self);
 }
+
+type CoverExistenceCache = Arc<RwLock<HashMap<String, (i64, u32, bool)>>>;
 
 struct ServerRuntimeState {
     enabled: bool,
@@ -97,6 +124,7 @@ struct ConnectionContext {
     db: Database,
     pin: Arc<RwLock<String>>,
     bridge: Arc<RwLock<Option<Arc<dyn PcLanBridge>>>>,
+    cover_exists_cache: CoverExistenceCache,
     device_name: String,
     device_id: String,
     http_port: u16,
@@ -289,6 +317,7 @@ impl PcLanServer {
             db: self.db.clone(),
             pin: Arc::clone(&self.pin),
             bridge: Arc::clone(&self.bridge),
+            cover_exists_cache: Arc::new(RwLock::new(HashMap::new())),
             device_name: self.device_name.clone(),
             device_id: self.device_id.clone(),
             http_port: actual_http_port,
@@ -1010,11 +1039,20 @@ async fn handle_http_connection(
         ("GET" | "HEAD", "/api/now-playing") => {
             handle_api_now_playing(reader.get_mut(), &ctx, head_only).await
         }
+        ("POST", "/api/pause") | ("POST", "/api/playback/pause") => {
+            handle_api_pause(&mut reader, &head, &ctx).await
+        }
+        ("POST", "/api/transport") => {
+            handle_api_transport(&mut reader, &head, &ctx).await
+        }
         ("POST", "/api/favorites/sync") => {
             handle_api_favorites_sync(&mut reader, &head, &ctx).await
         }
         ("POST", "/api/playlists/sync") => {
             handle_api_playlists_sync(&mut reader, &head, &ctx).await
+        }
+        ("POST", "/api/journal/sync") => {
+            handle_api_journal_sync(&mut reader, &head, &ctx).await
         }
         ("POST", "/api/handoff") => {
             handle_api_handoff(&mut reader, &head, &ctx, &peer_ip).await
@@ -1028,8 +1066,12 @@ async fn handle_http_connection(
             | "/api/stream"
             | "/api/playlists"
             | "/api/now-playing"
+            | "/api/pause"
+            | "/api/playback/pause"
+            | "/api/transport"
             | "/api/favorites/sync"
             | "/api/playlists/sync"
+            | "/api/journal/sync"
             | "/api/handoff",
         ) => {
             write_error_json(
@@ -1077,6 +1119,10 @@ struct ApiAlbumSummary {
     has_cover: bool,
     is_favorite: bool,
     total_bytes: u64,
+    composer: String,
+    label: String,
+    catalog_no: String,
+    release_year: u32,
 }
 
 #[derive(Serialize)]
@@ -1108,6 +1154,7 @@ struct ApiTrackSummary {
     bitrate_kbps: u32,
     is_favorite: bool,
     size_bytes: u64,
+    composer: String,
 }
 
 #[derive(Serialize)]
@@ -1213,13 +1260,315 @@ enum ApiPlaylistSyncPayload {
     Single(ApiPlaylistItemPayload),
 }
 
-fn album_has_existing_cover(album: &LocalAlbum) -> bool {
-    album
+enum ResolvedAlbumCover {
+    File { path: PathBuf, mime: &'static str },
+    Embedded { bytes: Vec<u8>, mime: &'static str },
+}
+
+fn mime_from_image_ext(ext: &str) -> &'static str {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "webp" => "image/webp",
+        _ => "image/jpeg",
+    }
+}
+
+fn is_supported_image_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .is_some_and(|ext| matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp"))
+}
+
+fn read_file_magic_prefix(path: &Path, buf: &mut [u8; 16]) -> Option<usize> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut total = 0usize;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(total)
+}
+
+/// Tier 1: Validate an explicit `album.cover_path` file (existing, non-empty, valid JPEG/PNG/WebP
+/// by magic bytes or extension).
+fn validate_tier1_cover_file(path: &Path) -> Option<&'static str> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let mut prefix = [0u8; 16];
+    let n = read_file_magic_prefix(path, &mut prefix)?;
+    detect_image_mime(path, &prefix[..n])
+}
+
+/// Validate a candidate cover file via strict magic bytes (`detect_valid_image_magic`),
+/// requiring `min_bytes <= file_len <= MAX_COVER_FILE_BYTES`.
+fn validate_magic_image_file(path: &Path, min_bytes: u64) -> Option<&'static str> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    if len < min_bytes.max(16) || len > MAX_COVER_FILE_BYTES {
+        return None;
+    }
+    let mut prefix = [0u8; 16];
+    let n = read_file_magic_prefix(path, &mut prefix)?;
+    let ext = detect_valid_image_magic(&prefix[..n])?;
+    Some(mime_from_image_ext(ext))
+}
+
+struct ScannedCoverDir {
+    files: Vec<(String, PathBuf)>,
+}
+
+fn scan_cover_dir_files(dir: &Path) -> ScannedCoverDir {
+    let mut files = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return ScannedCoverDir { files };
+    };
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let name_os = entry.file_name();
+        let Some(name_str) = name_os.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        files.push((name_str.to_ascii_lowercase(), entry.path()));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    ScannedCoverDir { files }
+}
+
+fn find_standard_cover_in_scanned(dir: &ScannedCoverDir) -> Option<(PathBuf, &'static str)> {
+    for &std_name in STANDARD_COVER_FILENAMES {
+        if let Some((_, path)) = dir.files.iter().find(|(lower, _)| lower == std_name) {
+            if let Some(mime) = validate_magic_image_file(path, 16) {
+                return Some((path.clone(), mime));
+            }
+        }
+    }
+    None
+}
+
+fn find_fallback_image_in_scanned(dir: &ScannedCoverDir) -> Option<(PathBuf, &'static str)> {
+    for (_, path) in &dir.files {
+        if !is_supported_image_extension(path) {
+            continue;
+        }
+        if let Some(mime) = validate_magic_image_file(path, MIN_FALLBACK_COVER_IMAGE_BYTES) {
+            return Some((path.clone(), mime));
+        }
+    }
+    None
+}
+
+/// Tier 2: Inspect `album.folder_path` (and direct `artwork`/`covers`/`cover`/`scans`/`booklet`
+/// subdirectories) for standard cover files or the first valid image file `>= 5 KiB`.
+fn resolve_tier2_folder_cover(folder_path: &Path) -> Option<(PathBuf, &'static str)> {
+    if folder_path.as_os_str().is_empty() || !folder_path.is_dir() {
+        return None;
+    }
+
+    let mut root_files: Vec<(String, PathBuf)> = Vec::new();
+    let mut matched_subdirs: Vec<(usize, PathBuf)> = Vec::new();
+
+    if let Ok(rd) = std::fs::read_dir(folder_path) {
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let name_os = entry.file_name();
+            let Some(name_str) = name_os.to_str() else {
+                continue;
+            };
+            if name_str.starts_with('.') {
+                continue;
+            }
+            let lower = name_str.to_ascii_lowercase();
+            if ft.is_file() {
+                root_files.push((lower, entry.path()));
+            } else if ft.is_dir() {
+                if let Some(prio) = COVER_SUBDIR_NAMES.iter().position(|&d| d == lower) {
+                    matched_subdirs.push((prio, entry.path()));
+                }
+            }
+        }
+    }
+
+    root_files.sort_by(|a, b| a.0.cmp(&b.0));
+    let root_scanned = ScannedCoverDir { files: root_files };
+
+    if let Some(found) = find_standard_cover_in_scanned(&root_scanned) {
+        return Some(found);
+    }
+
+    matched_subdirs.sort_by_key(|(prio, _)| *prio);
+    let mut scanned_subdirs: Vec<ScannedCoverDir> = Vec::with_capacity(matched_subdirs.len());
+    for (_, subdir_path) in matched_subdirs {
+        let scanned = scan_cover_dir_files(&subdir_path);
+        if let Some(found) = find_standard_cover_in_scanned(&scanned) {
+            return Some(found);
+        }
+        scanned_subdirs.push(scanned);
+    }
+
+    if let Some(found) = find_fallback_image_in_scanned(&root_scanned) {
+        return Some(found);
+    }
+
+    for scanned in &scanned_subdirs {
+        if let Some(found) = find_fallback_image_in_scanned(scanned) {
+            return Some(found);
+        }
+    }
+
+    None
+}
+
+fn is_tier3_cover_probeable_track(track: &LocalTrack) -> bool {
+    if parse_sacd_track_uri(track.cue_path.as_deref()).is_some() {
+        return false;
+    }
+    let trimmed = track.file_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let path = Path::new(trimmed);
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("iso"))
+    {
+        return false;
+    }
+    path.is_file()
+}
+
+/// Tier 3: Probe the first physical audio track(s) of `album.id` for embedded cover art
+/// (FLAC PICTURE, ID3v2 APIC, MP4 covr, Sony DSF trailing ID3v2 APIC).
+fn resolve_tier3_embedded_cover(
+    db: &Database,
+    album: &LocalAlbum,
+    preloaded_tracks: Option<&[LocalTrack]>,
+) -> Option<(Vec<u8>, &'static str)> {
+    let owned_tracks: Vec<LocalTrack>;
+    let tracks: &[LocalTrack] = match preloaded_tracks {
+        Some(slice) => slice,
+        None => {
+            owned_tracks = db.get_album_tracks(&album.id).ok()?;
+            &owned_tracks
+        }
+    };
+
+    let mut probed_paths: HashSet<String> = HashSet::new();
+    let mut probed_count = 0usize;
+
+    for track in tracks {
+        if probed_count >= MAX_TIER3_TRACK_PROBES {
+            break;
+        }
+        if !is_tier3_cover_probeable_track(track) {
+            continue;
+        }
+        let norm_key = normalize_rel_lookup_key(&track.file_path);
+        if !probed_paths.insert(norm_key) {
+            continue;
+        }
+        probed_count += 1;
+
+        if let Ok(Some((bytes, _))) = extract_audio_cover(Path::new(&track.file_path)) {
+            if let Some(valid_ext) = detect_valid_image_magic(&bytes) {
+                return Some((bytes, mime_from_image_ext(valid_ext)));
+            }
+        }
+    }
+
+    None
+}
+
+fn resolve_album_cover_three_tier(
+    db: &Database,
+    album: &LocalAlbum,
+    preloaded_tracks: Option<&[LocalTrack]>,
+) -> Option<ResolvedAlbumCover> {
+    if let Some(raw_cover) = album
         .cover_path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .is_some_and(|p| Path::new(p).is_file())
+    {
+        let cover_path = PathBuf::from(raw_cover);
+        if let Some(mime) = validate_tier1_cover_file(&cover_path) {
+            return Some(ResolvedAlbumCover::File {
+                path: cover_path,
+                mime,
+            });
+        }
+    }
+
+    if let Some((path, mime)) = resolve_tier2_folder_cover(Path::new(&album.folder_path)) {
+        return Some(ResolvedAlbumCover::File { path, mime });
+    }
+
+    if let Some((bytes, mime)) = resolve_tier3_embedded_cover(db, album, preloaded_tracks) {
+        return Some(ResolvedAlbumCover::Embedded { bytes, mime });
+    }
+
+    None
+}
+
+fn update_cover_existence_cache(
+    cache: &CoverExistenceCache,
+    album: &LocalAlbum,
+    has_cover: bool,
+) {
+    let mut guard = cache
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.len() >= MAX_COVER_CACHE_ENTRIES && !guard.contains_key(&album.id) {
+        guard.clear();
+    }
+    guard.insert(
+        album.id.clone(),
+        (album.cover_updated_at, album.track_count, has_cover),
+    );
+}
+
+fn album_has_cover_cached(
+    db: &Database,
+    album: &LocalAlbum,
+    preloaded_tracks: Option<&[LocalTrack]>,
+    cache: &CoverExistenceCache,
+) -> bool {
+    {
+        let guard = cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(&(cached_updated_at, cached_track_count, has_cover)) = guard.get(&album.id) {
+            if cached_updated_at == album.cover_updated_at
+                && cached_track_count == album.track_count
+            {
+                return has_cover;
+            }
+        }
+    }
+
+    let has_cover = resolve_album_cover_three_tier(db, album, preloaded_tracks).is_some();
+    update_cover_existence_cache(cache, album, has_cover);
+    has_cover
 }
 
 fn normalize_slashes(raw: &str) -> String {
@@ -1368,8 +1717,8 @@ fn to_api_album_summary(
     album: LocalAlbum,
     library_roots: &[String],
     total_bytes: u64,
+    has_cover: bool,
 ) -> ApiAlbumSummary {
-    let has_cover = album_has_existing_cover(&album);
     let format_spec = build_album_format_spec(&album);
     let relative_path = compute_album_relative_path(&album, library_roots);
     let folder_name = extract_folder_leaf_name(&album.folder_path, &album.title);
@@ -1389,6 +1738,10 @@ fn to_api_album_summary(
         has_cover,
         is_favorite: album.is_favorite,
         total_bytes,
+        composer: album.composer,
+        label: album.label,
+        catalog_no: album.catalog_no,
+        release_year: album.release_year,
     }
 }
 
@@ -1527,6 +1880,7 @@ fn to_api_track_summary(
         bitrate_kbps: tr.bitrate_kbps,
         is_favorite: tr.is_favorite,
         size_bytes,
+        composer: tr.composer,
     }
 }
 
@@ -1558,6 +1912,7 @@ async fn handle_api_library(
     head_only: bool,
 ) -> AppResult<()> {
     let db = ctx.db.clone();
+    let cover_cache = Arc::clone(&ctx.cover_exists_cache);
     let (albums, total_tracks) =
         tokio::task::spawn_blocking(move || -> AppResult<(Vec<ApiAlbumSummary>, u32)> {
             let raw_albums = db.list_local_albums(None, None, false)?;
@@ -1577,8 +1932,8 @@ async fn handle_api_library(
             let mut api_albums = Vec::with_capacity(raw_albums.len());
             for alb in raw_albums {
                 let alb_rel = compute_album_relative_path(&alb, &library_roots);
-                let total_bytes: u64 = tracks_by_album
-                    .get(&alb.id)
+                let alb_tracks = tracks_by_album.get(&alb.id).map(Vec::as_slice);
+                let total_bytes: u64 = alb_tracks
                     .map(|list| {
                         list.iter()
                             .map(|tr| {
@@ -1594,7 +1949,13 @@ async fn handle_api_library(
                             .fold(0u64, u64::saturating_add)
                     })
                     .unwrap_or(0);
-                api_albums.push(to_api_album_summary(alb, &library_roots, total_bytes));
+                let has_cover = album_has_cover_cached(&db, &alb, alb_tracks, &cover_cache);
+                api_albums.push(to_api_album_summary(
+                    alb,
+                    &library_roots,
+                    total_bytes,
+                    has_cover,
+                ));
             }
 
             let track_count = db
@@ -1631,11 +1992,13 @@ async fn handle_api_album(
     };
 
     let db = ctx.db.clone();
+    let cover_cache = Arc::clone(&ctx.cover_exists_cache);
     let detail_opt = tokio::task::spawn_blocking(move || -> AppResult<Option<ApiAlbumDetailPayload>> {
         let Some(album) = db.get_local_album(&album_id)? else {
             return Ok(None);
         };
         let tracks = db.get_album_tracks(&album.id)?;
+        let has_cover = album_has_cover_cached(&db, &album, Some(&tracks), &cover_cache);
         let probe_cache = db.load_local_probe_cache_map().unwrap_or_default();
         let library_roots = collect_library_roots(&db);
         let album_rel = compute_album_relative_path(&album, &library_roots);
@@ -1660,7 +2023,7 @@ async fn handle_api_album(
             .fold(0u64, u64::saturating_add);
 
         Ok(Some(ApiAlbumDetailPayload {
-            album: to_api_album_summary(album, &library_roots, total_bytes),
+            album: to_api_album_summary(album, &library_roots, total_bytes, has_cover),
             tracks: api_tracks,
         }))
     })
@@ -2484,8 +2847,339 @@ async fn handle_api_playlists_sync(
 }
 
 // ============================================================================
-// Now Playing & Playback Handoff (`GET /api/now-playing`, `POST /api/handoff`)
+// Bidirectional Collection Journal Sync (`POST /api/journal/sync`)
 // ============================================================================
+
+fn journal_summary_has_changes(summary: &JournalMergeSummary) -> bool {
+    summary.added_favorite_albums > 0
+        || summary.added_favorite_tracks > 0
+        || summary.merged_playlists > 0
+        || summary.merged_playlist_tracks > 0
+        || summary.updated_album_play_stats > 0
+        || summary.updated_track_play_stats > 0
+        || summary.updated_lyric_offsets > 0
+}
+
+async fn handle_api_journal_sync(
+    reader: &mut BufReader<TcpStream>,
+    head: &ParsedRequestHead,
+    ctx: &ConnectionContext,
+) -> AppResult<()> {
+    let body_bytes = match read_bounded_body(reader, head, MAX_JOURNAL_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(AppError::SecurityViolation(_)) => {
+            return write_error_json(
+                reader.get_mut(),
+                "413 Payload Too Large",
+                "payload_too_large",
+                false,
+            )
+            .await;
+        }
+        Err(err) => return Err(err),
+    };
+
+    let incoming: CollectionJournalBundle = match serde_json::from_slice(&body_bytes) {
+        Ok(bundle) => bundle,
+        Err(_) => {
+            return write_error_json(
+                reader.get_mut(),
+                "400 Bad Request",
+                "invalid_journal_payload",
+                false,
+            )
+            .await;
+        }
+    };
+
+    let db = ctx.db.clone();
+    let device_name = ctx.device_name.clone();
+    let device_id = ctx.device_id.clone();
+    let sync_res = tokio::task::spawn_blocking(
+        move || -> AppResult<(JournalMergeSummary, CollectionJournalBundle)> {
+            let summary = crate::journal_sync::merge_journal_bundle(&db, &incoming)?;
+            let merged_bundle =
+                crate::journal_sync::export_journal_bundle(&db, &device_name, &device_id)?;
+            Ok((summary, merged_bundle))
+        },
+    )
+    .await
+    .map_err(|e| AppError::Internal(format!("执行典藏日志同步任务失败: {e}")))?;
+
+    let (summary, merged_bundle) = match sync_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            let status_line = match err {
+                AppError::InvalidInput(_) | AppError::Parse(_) => "400 Bad Request",
+                _ => "500 Internal Server Error",
+            };
+            return write_json_response(
+                reader.get_mut(),
+                status_line,
+                &serde_json::json!({
+                    "ok": false,
+                    "error": err.code(),
+                    "message": err.to_string(),
+                }),
+                false,
+            )
+            .await;
+        }
+    };
+
+    if journal_summary_has_changes(&summary) {
+        if let Some(bridge) = read_bridge(&ctx.bridge) {
+            bridge.notify_library_changed();
+        }
+    }
+
+    write_json_response(
+        reader.get_mut(),
+        "200 OK",
+        &serde_json::json!({
+            "ok": true,
+            "summary": summary,
+            "journal": merged_bundle,
+        }),
+        false,
+    )
+    .await
+}
+
+// ============================================================================
+// Now Playing, Remote Pause, Remote Transport & Playback Handoff
+// (`GET /api/now-playing`, `POST /api/pause`, `POST /api/playback/pause`,
+//  `POST /api/transport`, `POST /api/handoff`)
+// ============================================================================
+
+fn is_supported_transport_action(action: &str) -> bool {
+    matches!(
+        action,
+        "play"
+            | "pause"
+            | "toggle"
+            | "prev"
+            | "next"
+            | "seek"
+            | "playQueueIndex"
+            | "setLoopMode"
+            | "playAlbum"
+    )
+}
+
+async fn handle_api_pause(
+    reader: &mut BufReader<TcpStream>,
+    head: &ParsedRequestHead,
+    ctx: &ConnectionContext,
+) -> AppResult<()> {
+    let Some(bridge) = read_bridge(&ctx.bridge) else {
+        return write_error_json(
+            reader.get_mut(),
+            "503 Service Unavailable",
+            "bridge_unavailable",
+            false,
+        )
+        .await;
+    };
+
+    if let Err(err) = read_bounded_body(reader, head, MAX_TRANSPORT_BODY_BYTES).await {
+        if matches!(err, AppError::SecurityViolation(_)) {
+            return write_error_json(
+                reader.get_mut(),
+                "413 Payload Too Large",
+                "payload_too_large",
+                false,
+            )
+            .await;
+        }
+        return Err(err);
+    }
+
+    let pause_res = tokio::task::spawn_blocking(move || bridge.pause_playback())
+        .await
+        .map_err(|e| AppError::Internal(format!("执行远程暂停任务失败: {e}")))?;
+
+    match pause_res {
+        Ok(()) => {
+            write_json_response(
+                reader.get_mut(),
+                "200 OK",
+                &serde_json::json!({
+                    "ok": true,
+                    "isPlaying": false,
+                }),
+                false,
+            )
+            .await
+        }
+        Err(err) => {
+            let status_line = match err {
+                AppError::AudioEngineUnavailable(_) => "503 Service Unavailable",
+                _ => "500 Internal Server Error",
+            };
+            write_json_response(
+                reader.get_mut(),
+                status_line,
+                &serde_json::json!({
+                    "ok": false,
+                    "error": err.code(),
+                    "message": err.to_string(),
+                }),
+                false,
+            )
+            .await
+        }
+    }
+}
+
+async fn handle_api_transport(
+    reader: &mut BufReader<TcpStream>,
+    head: &ParsedRequestHead,
+    ctx: &ConnectionContext,
+) -> AppResult<()> {
+    let Some(bridge) = read_bridge(&ctx.bridge) else {
+        return write_error_json(
+            reader.get_mut(),
+            "503 Service Unavailable",
+            "bridge_unavailable",
+            false,
+        )
+        .await;
+    };
+
+    let body_bytes = match read_bounded_body(reader, head, MAX_TRANSPORT_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(AppError::SecurityViolation(_)) => {
+            return write_error_json(
+                reader.get_mut(),
+                "413 Payload Too Large",
+                "payload_too_large",
+                false,
+            )
+            .await;
+        }
+        Err(err) => return Err(err),
+    };
+
+    let mut cmd: LanTransportCommand = match serde_json::from_slice(&body_bytes) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return write_error_json(
+                reader.get_mut(),
+                "400 Bad Request",
+                "invalid_transport_payload",
+                false,
+            )
+            .await;
+        }
+    };
+
+    cmd.action = cmd.action.trim().to_string();
+    if cmd.action.is_empty() || !is_supported_transport_action(&cmd.action) {
+        return write_error_json(
+            reader.get_mut(),
+            "400 Bad Request",
+            "invalid_transport_action",
+            false,
+        )
+        .await;
+    }
+
+    match cmd.action.as_str() {
+        "seek" => {
+            let Some(pos) = cmd.position_secs.filter(|p| p.is_finite()) else {
+                return write_error_json(
+                    reader.get_mut(),
+                    "400 Bad Request",
+                    "missing_position_secs",
+                    false,
+                )
+                .await;
+            };
+            cmd.position_secs = Some(pos.max(0.0));
+        }
+        "playQueueIndex" => {
+            if cmd.index.is_none() {
+                return write_error_json(
+                    reader.get_mut(),
+                    "400 Bad Request",
+                    "missing_queue_index",
+                    false,
+                )
+                .await;
+            }
+        }
+        "setLoopMode" => {
+            let cleaned = cmd
+                .loop_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let Some(mode) = cleaned else {
+                return write_error_json(
+                    reader.get_mut(),
+                    "400 Bad Request",
+                    "missing_loop_mode",
+                    false,
+                )
+                .await;
+            };
+            cmd.loop_mode = Some(mode);
+        }
+        "playAlbum" => {
+            let cleaned = cmd
+                .album_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let Some(album_id) = cleaned else {
+                return write_error_json(
+                    reader.get_mut(),
+                    "400 Bad Request",
+                    "missing_album_id",
+                    false,
+                )
+                .await;
+            };
+            cmd.album_id = Some(album_id);
+        }
+        _ => {}
+    }
+
+    let fallback_device_name = ctx.device_name.clone();
+    let exec_res = tokio::task::spawn_blocking(move || bridge.execute_transport(cmd))
+        .await
+        .map_err(|e| AppError::Internal(format!("执行远程播放控制任务失败: {e}")))?;
+
+    match exec_res {
+        Ok(mut snapshot) => {
+            if snapshot.device_name.trim().is_empty() {
+                snapshot.device_name = fallback_device_name;
+            }
+            write_json_response(reader.get_mut(), "200 OK", &snapshot, false).await
+        }
+        Err(err) => {
+            let status_line = match err {
+                AppError::AudioEngineUnavailable(_) => "503 Service Unavailable",
+                AppError::NotFound(_) => "404 Not Found",
+                _ => "400 Bad Request",
+            };
+            write_json_response(
+                reader.get_mut(),
+                status_line,
+                &serde_json::json!({
+                    "ok": false,
+                    "error": err.code(),
+                    "message": err.to_string(),
+                }),
+                false,
+            )
+            .await
+        }
+    }
+}
 
 async fn handle_api_now_playing(
     stream: &mut TcpStream,
@@ -2630,80 +3324,86 @@ async fn handle_api_cover(
         return write_error_json(stream, "400 Bad Request", "missing_album_id", head_only).await;
     };
 
-    // Resolve cover path strictly from the database album record (never from client path input).
+    // Resolve album artwork strictly from the database album record via 3-tier fallback
+    // (never from client path input).
     let db = ctx.db.clone();
-    let cover_path_opt = tokio::task::spawn_blocking(move || -> AppResult<Option<PathBuf>> {
+    let cover_cache = Arc::clone(&ctx.cover_exists_cache);
+    let resolved_opt = tokio::task::spawn_blocking(move || -> AppResult<Option<ResolvedAlbumCover>> {
         let Some(album) = db.get_local_album(&album_id)? else {
             return Ok(None);
         };
-        let Some(raw_cover) = album
-            .cover_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return Ok(None);
-        };
-        Ok(Some(PathBuf::from(raw_cover)))
+        let resolved = resolve_album_cover_three_tier(&db, &album, None);
+        update_cover_existence_cache(&cover_cache, &album, resolved.is_some());
+        Ok(resolved)
     })
     .await
     .map_err(|e| AppError::Internal(format!("查询专辑封面失败: {e}")))??;
 
-    let Some(cover_path) = cover_path_opt else {
+    let Some(resolved) = resolved_opt else {
         return write_error_json(stream, "404 Not Found", "cover_not_found", head_only).await;
     };
 
-    let Ok(meta) = fs::metadata(&cover_path).await else {
-        return write_error_json(stream, "404 Not Found", "cover_not_found", head_only).await;
-    };
-    if !meta.is_file() {
-        return write_error_json(stream, "404 Not Found", "cover_not_found", head_only).await;
-    }
-    let total_len = meta.len();
-
-    let Ok(mut file) = File::open(&cover_path).await else {
-        return write_error_json(stream, "404 Not Found", "cover_not_found", head_only).await;
-    };
-
-    let mut magic_buf = [0u8; 12];
-    let mut magic_len = 0usize;
-    while magic_len < magic_buf.len() {
-        let n = file.read(&mut magic_buf[magic_len..]).await?;
-        if n == 0 {
-            break;
-        }
-        magic_len += n;
-    }
-
-    let Some(mime) = detect_image_mime(&cover_path, &magic_buf[..magic_len]) else {
-        return write_error_json(stream, "404 Not Found", "cover_not_found", head_only).await;
-    };
-
-    let header = format!(
-        "HTTP/1.1 200 OK\r\n\
-         Content-Type: {mime}\r\n\
-         Content-Length: {total_len}\r\n\
-         Cache-Control: private, max-age=3600\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Connection: close\r\n\r\n"
-    );
-    write_all_with_timeout(stream, header.as_bytes()).await?;
-
-    if !head_only {
-        if magic_len > 0 {
-            write_all_with_timeout(stream, &magic_buf[..magic_len]).await?;
-        }
-        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-        loop {
-            let n = file.read(&mut buf).await?;
-            if n == 0 {
-                break;
+    match resolved {
+        ResolvedAlbumCover::File { path, mime } => {
+            let Ok(meta) = fs::metadata(&path).await else {
+                return write_error_json(stream, "404 Not Found", "cover_not_found", head_only)
+                    .await;
+            };
+            if !meta.is_file() || meta.len() == 0 {
+                return write_error_json(stream, "404 Not Found", "cover_not_found", head_only)
+                    .await;
             }
-            write_all_with_timeout(stream, &buf[..n]).await?;
+            let total_len = meta.len();
+
+            let Ok(mut file) = File::open(&path).await else {
+                return write_error_json(stream, "404 Not Found", "cover_not_found", head_only)
+                    .await;
+            };
+
+            let header = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: {mime}\r\n\
+                 Content-Length: {total_len}\r\n\
+                 Cache-Control: private, max-age=3600\r\n\
+                 Access-Control-Allow-Origin: *\r\n\
+                 Connection: close\r\n\r\n"
+            );
+            write_all_with_timeout(stream, header.as_bytes()).await?;
+
+            if !head_only {
+                let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+                loop {
+                    let n = file.read(&mut buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    write_all_with_timeout(stream, &buf[..n]).await?;
+                }
+            }
+
+            finish_response(stream).await
+        }
+        ResolvedAlbumCover::Embedded { bytes, mime } => {
+            let header = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: {mime}\r\n\
+                 Content-Length: {}\r\n\
+                 Cache-Control: private, max-age=3600\r\n\
+                 Access-Control-Allow-Origin: *\r\n\
+                 Connection: close\r\n\r\n",
+                bytes.len()
+            );
+            write_all_with_timeout(stream, header.as_bytes()).await?;
+
+            if !head_only {
+                for chunk in bytes.chunks(STREAM_CHUNK_BYTES) {
+                    write_all_with_timeout(stream, chunk).await?;
+                }
+            }
+
+            finish_response(stream).await
         }
     }
-
-    finish_response(stream).await
 }
 
 // ============================================================================
@@ -3464,6 +4164,7 @@ mod tests {
             total_duration_secs: 245.5,
             is_favorite: true,
             added_at: now,
+            ..Default::default()
         };
         let album2 = LocalAlbum {
             id: "alb-2".to_string(),
@@ -3479,6 +4180,7 @@ mod tests {
             total_duration_secs: 2.0,
             is_favorite: false,
             added_at: now - 10,
+            ..Default::default()
         };
         db.upsert_local_album(&album1).expect("upsert album1");
         db.upsert_local_album(&album2).expect("upsert album2");
@@ -3504,6 +4206,7 @@ mod tests {
                 bitrate_kbps: 3150,
                 is_favorite: true,
                 cover_path: None,
+                ..Default::default()
             }],
         )
         .expect("insert album1 tracks");
@@ -3530,6 +4233,7 @@ mod tests {
                     bitrate_kbps: 32,
                     is_favorite: false,
                     cover_path: None,
+                    ..Default::default()
                 },
                 LocalTrack {
                     id: "trk-cue-flac".to_string(),
@@ -3550,6 +4254,7 @@ mod tests {
                     bitrate_kbps: 3150,
                     is_favorite: false,
                     cover_path: None,
+                    ..Default::default()
                 },
             ],
         )
@@ -3694,7 +4399,7 @@ mod tests {
         assert_eq!(json["deviceName"], status.device_name);
         assert_eq!(json["deviceId"], status.device_id);
         assert_eq!(json["httpPort"], status.http_port);
-        assert_eq!(json["protocolVersion"], 1);
+        assert_eq!(json["protocolVersion"], 2);
 
         // Security iron rule: UDP discovery beacon MUST NEVER contain the PIN
         assert!(json.get("pin").is_none());
@@ -3816,7 +4521,7 @@ mod tests {
         assert_eq!(st_json["albumCount"], 2);
         assert_eq!(st_json["trackCount"], 3);
         assert_eq!(st_json["httpPort"], status.http_port);
-        assert_eq!(st_json["protocolVersion"], 1);
+        assert_eq!(st_json["protocolVersion"], 2);
 
         // /api/library
         let lib_resp = client
@@ -4244,6 +4949,8 @@ mod tests {
         snapshot: StdMutex<LanNowPlayingSnapshot>,
         handoff_result: StdMutex<Option<AppResult<LanHandoffResult>>>,
         received_handoffs: StdMutex<Vec<(LanHandoffRequest, String)>>,
+        received_transports: StdMutex<Vec<LanTransportCommand>>,
+        pause_calls: std::sync::atomic::AtomicUsize,
         library_changed_calls: std::sync::atomic::AtomicUsize,
     }
 
@@ -4253,6 +4960,8 @@ mod tests {
                 snapshot: StdMutex::new(snapshot),
                 handoff_result: StdMutex::new(None),
                 received_handoffs: StdMutex::new(Vec::new()),
+                received_transports: StdMutex::new(Vec::new()),
+                pause_calls: std::sync::atomic::AtomicUsize::new(0),
                 library_changed_calls: std::sync::atomic::AtomicUsize::new(0),
             }
         }
@@ -4262,6 +4971,10 @@ mod tests {
                 .handoff_result
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = Some(res);
+        }
+
+        fn pause_call_count(&self) -> usize {
+            self.pause_calls.load(std::sync::atomic::Ordering::SeqCst)
         }
 
         fn library_changed_count(&self) -> usize {
@@ -4314,6 +5027,89 @@ mod tests {
                 queue_count,
                 device_name: "MockDesktop".to_string(),
             })
+        }
+
+        fn pause_playback(&self) -> AppResult<()> {
+            self.pause_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut snap = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+            snap.is_playing = false;
+            Ok(())
+        }
+
+        fn execute_transport(
+            &self,
+            cmd: LanTransportCommand,
+        ) -> AppResult<LanNowPlayingSnapshot> {
+            self.received_transports
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(cmd.clone());
+            let mut snap = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+            match cmd.action.as_str() {
+                "play" => {
+                    snap.is_playing = true;
+                }
+                "pause" => {
+                    snap.is_playing = false;
+                }
+                "toggle" => {
+                    snap.is_playing = !snap.is_playing;
+                }
+                "prev" => {
+                    if snap.queue_index > 0 {
+                        snap.queue_index -= 1;
+                    }
+                    if let Some(tr) = snap.queue.get(snap.queue_index).cloned() {
+                        snap.current_track = Some(tr);
+                    }
+                }
+                "next" => {
+                    if snap.queue_index + 1 < snap.queue.len() {
+                        snap.queue_index += 1;
+                    }
+                    if let Some(tr) = snap.queue.get(snap.queue_index).cloned() {
+                        snap.current_track = Some(tr);
+                    }
+                }
+                "seek" => {
+                    if let Some(pos) = cmd.position_secs {
+                        snap.position_secs = pos;
+                    }
+                }
+                "playQueueIndex" => {
+                    let idx = cmd
+                        .index
+                        .ok_or_else(|| AppError::InvalidInput("缺少队列索引".to_string()))?;
+                    if idx >= snap.queue.len() {
+                        return Err(AppError::InvalidInput("队列索引越界".to_string()));
+                    }
+                    snap.queue_index = idx;
+                    snap.current_track = snap.queue.get(idx).cloned();
+                    snap.is_playing = true;
+                }
+                "setLoopMode" => {
+                    if let Some(mode) = cmd.loop_mode {
+                        snap.loop_mode = mode;
+                    }
+                }
+                "playAlbum" => {
+                    let album_id = cmd
+                        .album_id
+                        .ok_or_else(|| AppError::InvalidInput("缺少专辑 ID".to_string()))?;
+                    let start_idx = cmd.start_index.unwrap_or(0);
+                    snap.queue_index = start_idx;
+                    if let Some(tr) = snap.queue.get(start_idx).cloned() {
+                        snap.current_track = Some(tr);
+                    }
+                    snap.is_playing = true;
+                    snap.signal_summary = format!("Album:{album_id}");
+                }
+                other => {
+                    return Err(AppError::InvalidInput(format!("不支持的控制指令: {other}")));
+                }
+            }
+            Ok(snap.clone())
         }
 
         fn notify_library_changed(&self) {
@@ -4794,6 +5590,7 @@ mod tests {
             total_duration_secs: 3.0,
             is_favorite: false,
             added_at: now,
+            ..Default::default()
         })
         .expect("upsert sacd album");
 
@@ -4818,6 +5615,7 @@ mod tests {
                 bitrate_kbps: 5644,
                 is_favorite: false,
                 cover_path: None,
+                ..Default::default()
             }],
         )
         .expect("insert sacd track");
@@ -4968,6 +5766,7 @@ mod tests {
             total_duration_secs: 1.0 / 75.0,
             is_favorite: false,
             added_at: now,
+            ..Default::default()
         })
         .expect("upsert flac cue album");
 
@@ -4992,6 +5791,7 @@ mod tests {
                 bitrate_kbps: 900,
                 is_favorite: false,
                 cover_path: None,
+                ..Default::default()
             }],
         )
         .expect("insert flac cue track");
@@ -5175,6 +5975,7 @@ mod tests {
             device_name: "Studio PC".to_string(),
             current_track: Some(current_desc.clone()),
             queue: vec![current_desc.clone()],
+            ..Default::default()
         };
         let bridge = Arc::new(MockPcLanBridge::new(initial_snap));
         server.set_bridge(Arc::clone(&bridge) as Arc<dyn PcLanBridge>);
@@ -5283,6 +6084,1080 @@ mod tests {
             .await
             .expect("handoff 503 engine");
         assert_eq!(err_503.status().as_u16(), 503);
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn api_pause_and_playback_pause_routes_return_200_idempotently() {
+        let db = Database::new_in_memory().expect("in-memory db");
+        let server = PcLanServer::new(db);
+        let status = server.start_on_ports(0, 0).await.expect("start server");
+        let base = format!("http://127.0.0.1:{}", status.http_port);
+        let client = test_http_client();
+
+        // 1. Both routes reject missing PIN with 401
+        let unauth1 = client
+            .post(format!("{base}/api/pause"))
+            .send()
+            .await
+            .expect("unauth /api/pause");
+        assert_eq!(unauth1.status().as_u16(), 401);
+        let unauth2 = client
+            .post(format!("{base}/api/playback/pause"))
+            .send()
+            .await
+            .expect("unauth /api/playback/pause");
+        assert_eq!(unauth2.status().as_u16(), 401);
+
+        // 2. Without bridge attached -> 503 Service Unavailable
+        let no_bridge1 = client
+            .post(format!("{base}/api/pause"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("503 /api/pause");
+        assert_eq!(no_bridge1.status().as_u16(), 503);
+
+        let no_bridge2 = client
+            .post(format!("{base}/api/playback/pause"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("503 /api/playback/pause");
+        assert_eq!(no_bridge2.status().as_u16(), 503);
+
+        // 3. Attach playing bridge -> POST /api/pause transitions to paused
+        let initial_snap = LanNowPlayingSnapshot {
+            ok: true,
+            is_playing: true,
+            position_secs: 30.0,
+            loop_mode: "list".to_string(),
+            device_name: "Studio PC".to_string(),
+            ..Default::default()
+        };
+        let bridge = Arc::new(MockPcLanBridge::new(initial_snap));
+        server.set_bridge(Arc::clone(&bridge) as Arc<dyn PcLanBridge>);
+
+        let p1 = client
+            .post(format!("{base}/api/pause"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("post /api/pause");
+        assert_eq!(p1.status().as_u16(), 200);
+        let j1: Value = p1.json().await.expect("pause json 1");
+        assert_eq!(j1["ok"], true);
+        assert_eq!(j1["isPlaying"], false);
+        assert_eq!(bridge.pause_call_count(), 1);
+        assert!(!bridge.now_playing_snapshot().is_playing);
+
+        // 4. POST /api/playback/pause while already paused remains idempotent 200 OK
+        let p2 = client
+            .post(format!("{base}/api/playback/pause?pin={}", status.pin))
+            .send()
+            .await
+            .expect("post /api/playback/pause");
+        assert_eq!(p2.status().as_u16(), 200);
+        let j2: Value = p2.json().await.expect("pause json 2");
+        assert_eq!(j2["ok"], true);
+        assert_eq!(j2["isPlaying"], false);
+        assert_eq!(bridge.pause_call_count(), 2);
+
+        // 5. Unsupported HTTP method returns 405
+        let wrong_method = client
+            .get(format!("{base}/api/pause"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get /api/pause");
+        assert_eq!(wrong_method.status().as_u16(), 405);
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn api_cover_and_has_cover_support_three_tier_fallback_including_embedded_flac_picture() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Database::new_in_memory().expect("in-memory db");
+        let now = Utc::now().timestamp();
+
+        // Tier 1 album: explicit cover_path pointing to valid JPEG
+        let tier1_dir = tmp.path().join("Tier1_Explicit");
+        std::fs::create_dir_all(&tier1_dir).expect("create tier1_dir");
+        let tier1_cover = tier1_dir.join("explicit_cover.jpg");
+        let mut tier1_jpg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+        tier1_jpg.resize(512, 0x33);
+        std::fs::write(&tier1_cover, &tier1_jpg).expect("write tier1 cover");
+        let tier1_track = tier1_dir.join("01_mahler.flac");
+        let (bare_flac, _) = build_synthetic_44100_stereo_16bit_flac(1);
+        std::fs::write(&tier1_track, &bare_flac).expect("write tier1 track");
+
+        // Tier 2 album: cover_path == None, folder contains `folder.jpg`
+        let tier2_dir = tmp.path().join("Tier2_Folder");
+        std::fs::create_dir_all(&tier2_dir).expect("create tier2_dir");
+        let tier2_cover = tier2_dir.join("folder.jpg");
+        let mut tier2_jpg = vec![0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x10, b'E', b'x', b'i', b'f'];
+        tier2_jpg.resize(640, 0x55);
+        std::fs::write(&tier2_cover, &tier2_jpg).expect("write tier2 folder.jpg");
+        let tier2_track = tier2_dir.join("01_folder.flac");
+        std::fs::write(&tier2_track, &bare_flac).expect("write tier2 track");
+
+        // Tier 2b album: cover_path == None, tiny <5 KiB root image ignored, >=5 KiB WebP in `artwork/`
+        let tier2b_dir = tmp.path().join("Tier2b_SubdirWebp");
+        let tier2b_art_dir = tier2b_dir.join("artwork");
+        std::fs::create_dir_all(&tier2b_art_dir).expect("create tier2b artwork dir");
+        let mut tiny_png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        tiny_png.resize(256, 0x11);
+        std::fs::write(tier2b_dir.join("tiny_thumb.png"), &tiny_png).expect("write tiny png");
+        let mut tier2b_webp = Vec::with_capacity(6144);
+        tier2b_webp.extend_from_slice(b"RIFF");
+        tier2b_webp.extend_from_slice(&(6136u32).to_le_bytes());
+        tier2b_webp.extend_from_slice(b"WEBP");
+        tier2b_webp.resize(6144, 0x42);
+        std::fs::write(tier2b_art_dir.join("front_scan.webp"), &tier2b_webp)
+            .expect("write tier2b webp");
+        let tier2b_track = tier2b_dir.join("01_scan.flac");
+        std::fs::write(&tier2b_track, &bare_flac).expect("write tier2b track");
+
+        // Tier 3 album: cover_path == None, ZERO images in folder, real embedded PNG in FLAC PICTURE
+        let tier3_dir = tmp.path().join("Tier3_EmbeddedFlac");
+        std::fs::create_dir_all(&tier3_dir).expect("create tier3_dir");
+        let tier3_track = tier3_dir.join("01_embedded_art.flac");
+        std::fs::write(&tier3_track, &bare_flac).expect("write tier3 base flac");
+        let mut tier3_png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        tier3_png.resize(1536, 0x7A);
+        assert!(
+            crate::dap::tags::write_audio_cover(&tier3_track, &tier3_png, "image/png")
+                .expect("embed png in flac"),
+            "write_audio_cover must embed PNG into synthetic FLAC"
+        );
+
+        // No-cover album: cover_path == None, no images, no embedded picture
+        let none_dir = tmp.path().join("Tier0_NoCover");
+        std::fs::create_dir_all(&none_dir).expect("create none_dir");
+        let none_track = none_dir.join("01_bare.flac");
+        std::fs::write(&none_track, &bare_flac).expect("write bare flac");
+
+        db.upsert_local_album(&LocalAlbum {
+            id: "alb-t1".to_string(),
+            title: "Symphony No. 5".to_string(),
+            artist: "Vienna Philharmonic".to_string(),
+            format_badge: "FLAC 24bit/96kHz".to_string(),
+            sample_rate: 96_000,
+            bit_depth: 24,
+            cover_path: Some(tier1_cover.to_string_lossy().into_owned()),
+            cover_updated_at: now,
+            folder_path: tier1_dir.to_string_lossy().into_owned(),
+            track_count: 1,
+            total_duration_secs: 600.0,
+            is_favorite: false,
+            added_at: now,
+            composer: "Gustav Mahler".to_string(),
+            label: "Deutsche Grammophon".to_string(),
+            catalog_no: "479 1234".to_string(),
+            release_year: 1995,
+        })
+        .expect("upsert tier1 album");
+        db.replace_album_tracks(
+            "alb-t1",
+            &[LocalTrack {
+                id: "trk-t1".to_string(),
+                album_id: "alb-t1".to_string(),
+                disc_no: 1,
+                track_no: 1,
+                title: "Trauermarsch".to_string(),
+                artist: "Vienna Philharmonic".to_string(),
+                file_path: tier1_track.to_string_lossy().into_owned(),
+                format: "FLAC".to_string(),
+                sample_rate: 44_100,
+                bit_depth: 16,
+                channels: 2,
+                composer: "Gustav Mahler".to_string(),
+                ..Default::default()
+            }],
+        )
+        .expect("insert tier1 track");
+
+        db.upsert_local_album(&LocalAlbum {
+            id: "alb-t2".to_string(),
+            title: "Folder Art Album".to_string(),
+            artist: "Chamber Players".to_string(),
+            format_badge: "FLAC 16bit/44.1kHz".to_string(),
+            sample_rate: 44_100,
+            bit_depth: 16,
+            cover_path: None,
+            cover_updated_at: 0,
+            folder_path: tier2_dir.to_string_lossy().into_owned(),
+            track_count: 1,
+            total_duration_secs: 180.0,
+            is_favorite: false,
+            added_at: now - 1,
+            ..Default::default()
+        })
+        .expect("upsert tier2 album");
+        db.replace_album_tracks(
+            "alb-t2",
+            &[LocalTrack {
+                id: "trk-t2".to_string(),
+                album_id: "alb-t2".to_string(),
+                disc_no: 1,
+                track_no: 1,
+                title: "Folder Piece".to_string(),
+                artist: "Chamber Players".to_string(),
+                file_path: tier2_track.to_string_lossy().into_owned(),
+                format: "FLAC".to_string(),
+                sample_rate: 44_100,
+                bit_depth: 16,
+                channels: 2,
+                ..Default::default()
+            }],
+        )
+        .expect("insert tier2 track");
+
+        db.upsert_local_album(&LocalAlbum {
+            id: "alb-t2b".to_string(),
+            title: "Artwork Subdir Album".to_string(),
+            artist: "Archival Quartet".to_string(),
+            format_badge: "FLAC 16bit/44.1kHz".to_string(),
+            sample_rate: 44_100,
+            bit_depth: 16,
+            cover_path: None,
+            cover_updated_at: 0,
+            folder_path: tier2b_dir.to_string_lossy().into_owned(),
+            track_count: 1,
+            total_duration_secs: 200.0,
+            is_favorite: false,
+            added_at: now - 1,
+            ..Default::default()
+        })
+        .expect("upsert tier2b album");
+        db.replace_album_tracks(
+            "alb-t2b",
+            &[LocalTrack {
+                id: "trk-t2b".to_string(),
+                album_id: "alb-t2b".to_string(),
+                disc_no: 1,
+                track_no: 1,
+                title: "Subdir Scan Track".to_string(),
+                artist: "Archival Quartet".to_string(),
+                file_path: tier2b_track.to_string_lossy().into_owned(),
+                format: "FLAC".to_string(),
+                sample_rate: 44_100,
+                bit_depth: 16,
+                channels: 2,
+                ..Default::default()
+            }],
+        )
+        .expect("insert tier2b track");
+
+        db.upsert_local_album(&LocalAlbum {
+            id: "alb-t3".to_string(),
+            title: "Embedded Picture Album".to_string(),
+            artist: "Solo Pianist".to_string(),
+            format_badge: "FLAC 16bit/44.1kHz".to_string(),
+            sample_rate: 44_100,
+            bit_depth: 16,
+            cover_path: None,
+            cover_updated_at: 0,
+            folder_path: tier3_dir.to_string_lossy().into_owned(),
+            track_count: 1,
+            total_duration_secs: 240.0,
+            is_favorite: false,
+            added_at: now - 2,
+            ..Default::default()
+        })
+        .expect("upsert tier3 album");
+        db.replace_album_tracks(
+            "alb-t3",
+            &[LocalTrack {
+                id: "trk-t3".to_string(),
+                album_id: "alb-t3".to_string(),
+                disc_no: 1,
+                track_no: 1,
+                title: "Embedded Prelude".to_string(),
+                artist: "Solo Pianist".to_string(),
+                file_path: tier3_track.to_string_lossy().into_owned(),
+                format: "FLAC".to_string(),
+                sample_rate: 44_100,
+                bit_depth: 16,
+                channels: 2,
+                ..Default::default()
+            }],
+        )
+        .expect("insert tier3 track");
+
+        db.upsert_local_album(&LocalAlbum {
+            id: "alb-none".to_string(),
+            title: "No Art Album".to_string(),
+            artist: "Plain Quartet".to_string(),
+            format_badge: "FLAC 16bit/44.1kHz".to_string(),
+            sample_rate: 44_100,
+            bit_depth: 16,
+            cover_path: None,
+            cover_updated_at: 0,
+            folder_path: none_dir.to_string_lossy().into_owned(),
+            track_count: 1,
+            total_duration_secs: 120.0,
+            is_favorite: false,
+            added_at: now - 3,
+            ..Default::default()
+        })
+        .expect("upsert none album");
+        db.replace_album_tracks(
+            "alb-none",
+            &[LocalTrack {
+                id: "trk-none".to_string(),
+                album_id: "alb-none".to_string(),
+                disc_no: 1,
+                track_no: 1,
+                title: "Bare Track".to_string(),
+                artist: "Plain Quartet".to_string(),
+                file_path: none_track.to_string_lossy().into_owned(),
+                format: "FLAC".to_string(),
+                sample_rate: 44_100,
+                bit_depth: 16,
+                channels: 2,
+                ..Default::default()
+            }],
+        )
+        .expect("insert none track");
+
+        let server = PcLanServer::new(db);
+        let status = server.start_on_ports(0, 0).await.expect("start server");
+        let base = format!("http://127.0.0.1:{}", status.http_port);
+        let client = test_http_client();
+
+        // 1. `/api/library` computes accurate 3-tier hasCover (and classical metadata)
+        let lib_json: Value = client
+            .get(format!("{base}/api/library"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get library")
+            .json()
+            .await
+            .expect("library json");
+        let albums = lib_json["albums"].as_array().expect("albums array");
+        let find_alb = |id: &str| -> &Value {
+            albums
+                .iter()
+                .find(|a| a["id"] == id)
+                .expect("album present in library")
+        };
+
+        let a1 = find_alb("alb-t1");
+        assert_eq!(a1["hasCover"], true);
+        assert_eq!(a1["composer"], "Gustav Mahler");
+        assert_eq!(a1["label"], "Deutsche Grammophon");
+        assert_eq!(a1["catalogNo"], "479 1234");
+        assert_eq!(a1["releaseYear"], 1995);
+
+        assert_eq!(find_alb("alb-t2")["hasCover"], true);
+        assert_eq!(find_alb("alb-t2b")["hasCover"], true);
+        assert_eq!(find_alb("alb-t3")["hasCover"], true);
+        assert_eq!(find_alb("alb-none")["hasCover"], false);
+
+        // 2. `/api/album` reports 3-tier hasCover + track composer
+        let t1_detail: Value = client
+            .get(format!("{base}/api/album?id=alb-t1"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get alb-t1")
+            .json()
+            .await
+            .expect("alb-t1 json");
+        assert_eq!(t1_detail["album"]["hasCover"], true);
+        assert_eq!(t1_detail["tracks"][0]["composer"], "Gustav Mahler");
+
+        let t3_detail: Value = client
+            .get(format!("{base}/api/album?id=alb-t3"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get alb-t3")
+            .json()
+            .await
+            .expect("alb-t3 json");
+        assert_eq!(t3_detail["album"]["hasCover"], true);
+
+        // 3. GET /api/cover Tier 1 (explicit cover_path)
+        let r1 = client
+            .get(format!("{base}/api/cover?albumId=alb-t1"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get tier1 cover");
+        assert_eq!(r1.status().as_u16(), 200);
+        assert_eq!(
+            r1.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("image/jpeg")
+        );
+        assert_eq!(r1.bytes().await.expect("tier1 bytes").as_ref(), tier1_jpg.as_slice());
+
+        // 4. GET /api/cover Tier 2 (folder.jpg) & Tier 2b (`artwork/front_scan.webp` >= 5 KiB)
+        let r2 = client
+            .get(format!("{base}/api/cover?albumId=alb-t2"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get tier2 cover");
+        assert_eq!(r2.status().as_u16(), 200);
+        assert_eq!(
+            r2.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("image/jpeg")
+        );
+        assert_eq!(r2.bytes().await.expect("tier2 bytes").as_ref(), tier2_jpg.as_slice());
+
+        let r2b = client
+            .get(format!("{base}/api/cover?albumId=alb-t2b"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get tier2b cover");
+        assert_eq!(r2b.status().as_u16(), 200);
+        assert_eq!(
+            r2b.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("image/webp")
+        );
+        assert_eq!(
+            r2b.bytes().await.expect("tier2b bytes").as_ref(),
+            tier2b_webp.as_slice()
+        );
+
+        // 5. GET /api/cover Tier 3 (embedded FLAC PICTURE -> exact PNG bytes + image/png)
+        let r3 = client
+            .get(format!("{base}/api/cover?albumId=alb-t3"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get tier3 cover");
+        assert_eq!(r3.status().as_u16(), 200);
+        assert_eq!(
+            r3.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        assert_eq!(
+            r3.headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
+            Some(tier3_png.len().to_string().as_str())
+        );
+        assert_eq!(r3.bytes().await.expect("tier3 bytes").as_ref(), tier3_png.as_slice());
+
+        // 6. HEAD /api/cover Tier 3 returns accurate Content-Type & Content-Length with empty body
+        let r3_head = client
+            .head(format!("{base}/api/cover?albumId=alb-t3"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("head tier3 cover");
+        assert_eq!(r3_head.status().as_u16(), 200);
+        assert_eq!(
+            r3_head
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        assert_eq!(
+            r3_head
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
+            Some(tier3_png.len().to_string().as_str())
+        );
+        assert!(r3_head.bytes().await.expect("head body").is_empty());
+
+        // 7. GET /api/cover when all 3 tiers miss -> 404
+        let r_none = client
+            .get(format!("{base}/api/cover?albumId=alb-none"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get missing cover");
+        assert_eq!(r_none.status().as_u16(), 404);
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn api_transport_executes_all_remote_actions_and_reports_bit_perfect_lock() {
+        let db = Database::new_in_memory().expect("in-memory db");
+        let server = PcLanServer::new(db);
+        let status = server.start_on_ports(0, 0).await.expect("start server");
+        let base = format!("http://127.0.0.1:{}", status.http_port);
+        let client = test_http_client();
+
+        // 1. Missing PIN -> 401; missing bridge -> 503
+        let r_unauth = client
+            .post(format!("{base}/api/transport"))
+            .json(&LanTransportCommand {
+                action: "play".to_string(),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .expect("unauth transport");
+        assert_eq!(r_unauth.status().as_u16(), 401);
+
+        let r_503 = client
+            .post(format!("{base}/api/transport"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .json(&LanTransportCommand {
+                action: "play".to_string(),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .expect("503 transport");
+        assert_eq!(r_503.status().as_u16(), 503);
+
+        // 2. Attach bit-perfect locked desktop bridge
+        let trk1 = crate::models::HandoffTrackDescriptor {
+            id: "trk-1".to_string(),
+            title: "So What".to_string(),
+            artist: "Miles Davis".to_string(),
+            album: "Kind of Blue".to_string(),
+            track_no: 1,
+            disc_no: 1,
+            format: "FLAC".to_string(),
+            sample_rate: 192_000,
+            bit_depth: 24,
+            channels: 2,
+            duration_secs: 562.0,
+            ..Default::default()
+        };
+        let trk2 = crate::models::HandoffTrackDescriptor {
+            id: "trk-2".to_string(),
+            title: "Freddie Freeloader".to_string(),
+            artist: "Miles Davis".to_string(),
+            album: "Kind of Blue".to_string(),
+            track_no: 2,
+            disc_no: 1,
+            format: "FLAC".to_string(),
+            sample_rate: 192_000,
+            bit_depth: 24,
+            channels: 2,
+            duration_secs: 586.0,
+            ..Default::default()
+        };
+        let bridge = Arc::new(MockPcLanBridge::new(LanNowPlayingSnapshot {
+            ok: true,
+            is_playing: true,
+            position_secs: 10.0,
+            loop_mode: "list".to_string(),
+            device_name: "Studio WASAPI PC".to_string(),
+            current_track: Some(trk1.clone()),
+            queue: vec![trk1, trk2],
+            queue_index: 0,
+            duration_secs: 562.0,
+            output_device: "USB DAC (WASAPI Exclusive)".to_string(),
+            bit_perfect: true,
+            signal_summary: "WASAPI 独占 · 24-bit/192 kHz".to_string(),
+            cover_url: Some("/api/cover?albumId=alb-kob".to_string()),
+            volume_scalar: Some(1.0),
+            volume_locked_bit_perfect: true,
+        }));
+        server.set_bridge(Arc::clone(&bridge) as Arc<dyn PcLanBridge>);
+
+        // 3. Invalid JSON and unknown action -> 400 Bad Request
+        let bad_json = client
+            .post(format!("{base}/api/transport"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .body("{broken")
+            .send()
+            .await
+            .expect("bad json transport");
+        assert_eq!(bad_json.status().as_u16(), 400);
+
+        let unknown_action = client
+            .post(format!("{base}/api/transport"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .json(&LanTransportCommand {
+                action: "fastForward".to_string(),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .expect("unknown action transport");
+        assert_eq!(unknown_action.status().as_u16(), 400);
+
+        // 4. Execute pause, play, seek, playQueueIndex, setLoopMode, playAlbum (+ toggle/next/prev)
+        let pause_snap: LanNowPlayingSnapshot = client
+            .post(format!("{base}/api/transport"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .json(&LanTransportCommand {
+                action: "pause".to_string(),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .expect("transport pause")
+            .json()
+            .await
+            .expect("parse pause snap");
+        assert!(!pause_snap.is_playing);
+        assert!(pause_snap.volume_locked_bit_perfect);
+        assert!(pause_snap.bit_perfect);
+
+        let play_snap: LanNowPlayingSnapshot = client
+            .post(format!("{base}/api/transport"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .json(&LanTransportCommand {
+                action: "play".to_string(),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .expect("transport play")
+            .json()
+            .await
+            .expect("parse play snap");
+        assert!(play_snap.is_playing);
+        assert!(play_snap.volume_locked_bit_perfect);
+
+        let seek_snap: LanNowPlayingSnapshot = client
+            .post(format!("{base}/api/transport"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .json(&LanTransportCommand {
+                action: "seek".to_string(),
+                position_secs: Some(128.75),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .expect("transport seek")
+            .json()
+            .await
+            .expect("parse seek snap");
+        assert!((seek_snap.position_secs - 128.75).abs() < 1e-6);
+        assert!(seek_snap.volume_locked_bit_perfect);
+
+        let idx_snap: LanNowPlayingSnapshot = client
+            .post(format!("{base}/api/transport"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .json(&LanTransportCommand {
+                action: "playQueueIndex".to_string(),
+                index: Some(1),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .expect("transport playQueueIndex")
+            .json()
+            .await
+            .expect("parse idx snap");
+        assert_eq!(idx_snap.queue_index, 1);
+        assert_eq!(
+            idx_snap.current_track.as_ref().map(|t| t.id.as_str()),
+            Some("trk-2")
+        );
+        assert!(idx_snap.volume_locked_bit_perfect);
+
+        let loop_snap: LanNowPlayingSnapshot = client
+            .post(format!("{base}/api/transport"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .json(&LanTransportCommand {
+                action: "setLoopMode".to_string(),
+                loop_mode: Some("shuffle".to_string()),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .expect("transport setLoopMode")
+            .json()
+            .await
+            .expect("parse loop snap");
+        assert_eq!(loop_snap.loop_mode, "shuffle");
+        assert!(loop_snap.volume_locked_bit_perfect);
+
+        let alb_snap: LanNowPlayingSnapshot = client
+            .post(format!("{base}/api/transport"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .json(&LanTransportCommand {
+                action: "playAlbum".to_string(),
+                album_id: Some("alb-kob".to_string()),
+                start_index: Some(0),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .expect("transport playAlbum")
+            .json()
+            .await
+            .expect("parse album snap");
+        assert!(alb_snap.is_playing);
+        assert_eq!(alb_snap.queue_index, 0);
+        assert_eq!(alb_snap.signal_summary, "Album:alb-kob");
+        assert!(alb_snap.volume_locked_bit_perfect);
+
+        {
+            let actions: Vec<String> = bridge
+                .received_transports
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .map(|c| c.action.clone())
+                .collect();
+            assert_eq!(
+                actions,
+                vec![
+                    "pause",
+                    "play",
+                    "seek",
+                    "playQueueIndex",
+                    "setLoopMode",
+                    "playAlbum"
+                ]
+            );
+        }
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn api_journal_sync_merges_and_returns_bidirectional_bundle() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Database::new_in_memory().expect("in-memory db");
+        let now = Utc::now().timestamp();
+
+        let alb1_dir = tmp.path().join("Kind_Of_Blue");
+        let alb2_dir = tmp.path().join("Time_Out");
+        std::fs::create_dir_all(&alb1_dir).expect("create alb1_dir");
+        std::fs::create_dir_all(&alb2_dir).expect("create alb2_dir");
+
+        let trk1_path = alb1_dir.join("01_so_what.flac");
+        let trk2_path = alb2_dir.join("02_take_five.flac");
+        std::fs::write(&trk1_path, b"fLaC0001").expect("write trk1");
+        std::fs::write(&trk2_path, b"fLaC0002").expect("write trk2");
+
+        db.upsert_local_album(&LocalAlbum {
+            id: "alb-j1".to_string(),
+            title: "Kind of Blue".to_string(),
+            artist: "Miles Davis".to_string(),
+            format_badge: "FLAC 24bit/192kHz".to_string(),
+            sample_rate: 192_000,
+            bit_depth: 24,
+            folder_path: alb1_dir.to_string_lossy().into_owned(),
+            track_count: 1,
+            total_duration_secs: 562.0,
+            is_favorite: true,
+            added_at: now,
+            ..Default::default()
+        })
+        .expect("upsert alb-j1");
+        db.upsert_local_album(&LocalAlbum {
+            id: "alb-j2".to_string(),
+            title: "Time Out".to_string(),
+            artist: "Dave Brubeck Quartet".to_string(),
+            format_badge: "FLAC 24bit/96kHz".to_string(),
+            sample_rate: 96_000,
+            bit_depth: 24,
+            folder_path: alb2_dir.to_string_lossy().into_owned(),
+            track_count: 1,
+            total_duration_secs: 324.0,
+            is_favorite: false,
+            added_at: now - 5,
+            ..Default::default()
+        })
+        .expect("upsert alb-j2");
+
+        db.replace_album_tracks(
+            "alb-j1",
+            &[LocalTrack {
+                id: "trk-j1".to_string(),
+                album_id: "alb-j1".to_string(),
+                disc_no: 1,
+                track_no: 1,
+                title: "So What".to_string(),
+                artist: "Miles Davis".to_string(),
+                file_path: trk1_path.to_string_lossy().into_owned(),
+                duration_secs: 562.0,
+                format: "FLAC".to_string(),
+                sample_rate: 192_000,
+                bit_depth: 24,
+                channels: 2,
+                is_favorite: true,
+                ..Default::default()
+            }],
+        )
+        .expect("insert trk-j1");
+        db.replace_album_tracks(
+            "alb-j2",
+            &[LocalTrack {
+                id: "trk-j2".to_string(),
+                album_id: "alb-j2".to_string(),
+                disc_no: 1,
+                track_no: 2,
+                title: "Take Five".to_string(),
+                artist: "Dave Brubeck Quartet".to_string(),
+                file_path: trk2_path.to_string_lossy().into_owned(),
+                duration_secs: 324.0,
+                format: "FLAC".to_string(),
+                sample_rate: 96_000,
+                bit_depth: 24,
+                channels: 2,
+                is_favorite: false,
+                ..Default::default()
+            }],
+        )
+        .expect("insert trk-j2");
+
+        // Seed desktop-side play history, playlist, lyric offset, and an unrelated secret
+        db.record_album_play("alb-j1").expect("play alb-j1 #1");
+        db.record_album_play("alb-j1").expect("play alb-j1 #2");
+        db.record_track_play("trk-j1", "alb-j1")
+            .expect("play trk-j1 #1");
+        db.record_album_play("alb-j2").expect("play alb-j2 #1");
+        db.record_track_play("trk-j2", "alb-j2")
+            .expect("play trk-j2 #1");
+        db.set_lyric_offset("trk-j1", 250)
+            .expect("set desktop lyric offset");
+        let desktop_pl = db
+            .create_playlist("Desktop Jazz")
+            .expect("create desktop playlist");
+        db.add_to_playlist(&desktop_pl.id, "trk-j1")
+            .expect("add trk-j1 to desktop playlist");
+        db.set_secret("baidu_test_cookie", "SECRET_BDUSS_NEVER_EXPORT")
+            .expect("seed secret");
+
+        let bridge = Arc::new(MockPcLanBridge::new(LanNowPlayingSnapshot::default()));
+        let server = PcLanServer::new(db.clone());
+        server.set_bridge(Arc::clone(&bridge) as Arc<dyn PcLanBridge>);
+        let status = server.start_on_ports(0, 0).await.expect("start server");
+        let base = format!("http://127.0.0.1:{}", status.http_port);
+        let client = test_http_client();
+
+        // 1. Missing PIN -> 401; invalid JSON -> 400
+        let unauth = client
+            .post(format!("{base}/api/journal/sync"))
+            .json(&CollectionJournalBundle {
+                format_version: 1,
+                exported_at: now,
+                ..Default::default()
+            })
+            .send()
+            .await
+            .expect("unauth journal sync");
+        assert_eq!(unauth.status().as_u16(), 401);
+
+        let bad_json = client
+            .post(format!("{base}/api/journal/sync"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .body("{invalid")
+            .send()
+            .await
+            .expect("invalid json journal sync");
+        assert_eq!(bad_json.status().as_u16(), 400);
+
+        // 2. Send incoming portable DAP journal bundle over HTTP
+        let j_alb1 = crate::models::JournalAlbumEntry {
+            album_leaf: "Kind_Of_Blue".to_string(),
+            relative_hint: "Kind_Of_Blue".to_string(),
+            title: "Kind of Blue".to_string(),
+            artist: "Miles Davis".to_string(),
+        };
+        let j_alb2 = crate::models::JournalAlbumEntry {
+            album_leaf: "Time_Out".to_string(),
+            relative_hint: "Time_Out".to_string(),
+            title: "Time Out".to_string(),
+            artist: "Dave Brubeck Quartet".to_string(),
+        };
+        let j_trk1 = crate::models::JournalTrackEntry {
+            album_leaf: "Kind_Of_Blue".to_string(),
+            file_name: "01_so_what.flac".to_string(),
+            relative_hint: "Kind_Of_Blue/01_so_what.flac".to_string(),
+            title: "So What".to_string(),
+            artist: "Miles Davis".to_string(),
+            album: "Kind of Blue".to_string(),
+            disc_no: 1,
+            track_no: 1,
+        };
+        let j_trk2 = crate::models::JournalTrackEntry {
+            album_leaf: "Time_Out".to_string(),
+            file_name: "02_take_five.flac".to_string(),
+            relative_hint: "Time_Out/02_take_five.flac".to_string(),
+            title: "Take Five".to_string(),
+            artist: "Dave Brubeck Quartet".to_string(),
+            album: "Time Out".to_string(),
+            disc_no: 1,
+            track_no: 2,
+        };
+
+        let incoming = CollectionJournalBundle {
+            format_version: 1,
+            exported_at: now + 10,
+            device_name: "FiiO M23".to_string(),
+            device_id: "android-dap-01".to_string(),
+            favorite_albums: vec![j_alb2.clone()],
+            favorite_tracks: vec![j_trk2.clone()],
+            playlists: vec![crate::models::JournalPlaylistEntry {
+                name: "Portable Late Night".to_string(),
+                created_at: now,
+                tracks: vec![j_trk1.clone(), j_trk2.clone()],
+            }],
+            album_play_stats: vec![
+                crate::models::JournalAlbumPlayStat {
+                    album: j_alb1,
+                    play_count: 1, // lower than desktop's 2 -> MAX must stay 2
+                    last_played_at: now - 10,
+                },
+                crate::models::JournalAlbumPlayStat {
+                    album: j_alb2,
+                    play_count: 7, // higher than desktop's 1 -> MAX becomes 7
+                    last_played_at: now + 5,
+                },
+            ],
+            track_play_stats: vec![
+                crate::models::JournalTrackPlayStat {
+                    track: j_trk1,
+                    play_count: 5, // higher than desktop's 1 -> MAX becomes 5
+                    last_played_at: now + 5,
+                },
+                crate::models::JournalTrackPlayStat {
+                    track: j_trk2.clone(),
+                    play_count: 9, // higher than desktop's 1 -> MAX becomes 9
+                    last_played_at: now + 5,
+                },
+            ],
+            lyric_offsets: vec![crate::models::JournalLyricOffsetEntry {
+                track: j_trk2,
+                offset_ms: -450,
+                updated_at: now + 20,
+            }],
+        };
+
+        let resp = client
+            .post(format!("{base}/api/journal/sync"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .json(&incoming)
+            .send()
+            .await
+            .expect("post /api/journal/sync");
+        assert_eq!(resp.status().as_u16(), 200);
+
+        let body_text = resp.text().await.expect("journal response text");
+        assert!(
+            !body_text.contains("SECRET_BDUSS_NEVER_EXPORT"),
+            "journal response must never expose kv_secrets"
+        );
+        let body: Value = serde_json::from_str(&body_text).expect("parse journal response json");
+        assert_eq!(body["ok"], true);
+
+        let summary: JournalMergeSummary =
+            serde_json::from_value(body["summary"].clone()).expect("parse summary");
+        assert_eq!(summary.added_favorite_albums, 1);
+        assert_eq!(summary.added_favorite_tracks, 1);
+        assert!(summary.merged_playlists >= 1);
+        assert_eq!(summary.merged_playlist_tracks, 2);
+        assert!(summary.updated_album_play_stats >= 1);
+        assert!(summary.updated_track_play_stats >= 2);
+        assert_eq!(summary.updated_lyric_offsets, 1);
+        assert_eq!(bridge.library_changed_count(), 1);
+
+        // 3. Verify Desktop SQLite persisted merged favorites, playlists, MAX(play_count), and lyric offsets
+        assert!(db
+            .get_local_album("alb-j2")
+            .expect("get alb-j2")
+            .expect("alb-j2 exists")
+            .is_favorite);
+        assert!(db
+            .get_local_track("trk-j2")
+            .expect("get trk-j2")
+            .expect("trk-j2 exists")
+            .is_favorite);
+        assert_eq!(
+            db.get_lyric_offset("trk-j1").expect("trk-j1 lyric offset"),
+            250
+        );
+        assert_eq!(
+            db.get_lyric_offset("trk-j2").expect("trk-j2 lyric offset"),
+            -450
+        );
+
+        let history = db.get_play_history().expect("get play history");
+        assert_eq!(
+            history
+                .album_stats
+                .iter()
+                .find(|s| s.album_id == "alb-j1")
+                .map(|s| s.play_count),
+            Some(2)
+        );
+        assert_eq!(
+            history
+                .album_stats
+                .iter()
+                .find(|s| s.album_id == "alb-j2")
+                .map(|s| s.play_count),
+            Some(7)
+        );
+        assert_eq!(
+            history
+                .track_stats
+                .iter()
+                .find(|s| s.track_id == "trk-j1")
+                .map(|s| s.play_count),
+            Some(5)
+        );
+        assert_eq!(
+            history
+                .track_stats
+                .iter()
+                .find(|s| s.track_id == "trk-j2")
+                .map(|s| s.play_count),
+            Some(9)
+        );
+
+        // 4. Verify returned bidirectional bundle includes merged state from both devices
+        let returned: CollectionJournalBundle =
+            serde_json::from_value(body["journal"].clone()).expect("parse returned journal");
+        assert_eq!(returned.format_version, 1);
+        assert_eq!(returned.device_id, status.device_id);
+        assert_eq!(returned.favorite_albums.len(), 2);
+        assert_eq!(returned.favorite_tracks.len(), 2);
+        assert!(returned
+            .playlists
+            .iter()
+            .any(|p| p.name == "Desktop Jazz"));
+        assert!(returned
+            .playlists
+            .iter()
+            .any(|p| p.name == "Portable Late Night" && p.tracks.len() == 2));
+        assert!(returned
+            .album_play_stats
+            .iter()
+            .any(|s| s.album.title == "Kind of Blue" && s.play_count == 2));
+        assert!(returned
+            .album_play_stats
+            .iter()
+            .any(|s| s.album.title == "Time Out" && s.play_count == 7));
+        assert!(returned
+            .track_play_stats
+            .iter()
+            .any(|s| s.track.title == "So What" && s.play_count == 5));
+        assert!(returned
+            .track_play_stats
+            .iter()
+            .any(|s| s.track.title == "Take Five" && s.play_count == 9));
+        assert!(returned
+            .lyric_offsets
+            .iter()
+            .any(|o| o.track.title == "So What" && o.offset_ms == 250));
+        assert!(returned
+            .lyric_offsets
+            .iter()
+            .any(|o| o.track.title == "Take Five" && o.offset_ms == -450));
 
         server.stop().await;
     }

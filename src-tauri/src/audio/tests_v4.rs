@@ -132,6 +132,7 @@ fn make_queue_track(id: &str, title: &str) -> LocalTrack {
         bitrate_kbps: 3100,
         is_favorite: false,
         cover_path: None,
+        ..Default::default()
     }
 }
 
@@ -189,6 +190,7 @@ fn test_v4_playlist_single_tx_1500_tracks_reorder_dedup_rename_and_m3u8_batch_ex
         total_duration_secs: 1500.0 * 180.0,
         is_favorite: false,
         added_at: 1_735_000_000,
+        ..Default::default()
     };
     db.upsert_local_album(&album).expect("upsert 1500-track album");
 
@@ -212,6 +214,7 @@ fn test_v4_playlist_single_tx_1500_tracks_reorder_dedup_rename_and_m3u8_batch_ex
             bitrate_kbps: 3200,
             is_favorite: false,
             cover_path: None,
+            ..Default::default()
         })
         .collect();
     db.replace_album_tracks(&album.id, &tracks)
@@ -616,6 +619,7 @@ fn test_v4_batch_purity_audit_anomalies_cancel_and_utf8_bom_csv_export() {
         total_duration_secs: 60.0,
         is_favorite: false,
         added_at: 200,
+        ..Default::default()
     };
     let alb_fake = LocalAlbum {
         id: "alb-purity-fake".to_string(),
@@ -631,6 +635,7 @@ fn test_v4_batch_purity_audit_anomalies_cancel_and_utf8_bom_csv_export() {
         total_duration_secs: 60.0,
         is_favorite: false,
         added_at: 100,
+        ..Default::default()
     };
     db.upsert_local_album(&alb_clean).expect("upsert clean album");
     db.upsert_local_album(&alb_fake).expect("upsert fake album");
@@ -656,6 +661,7 @@ fn test_v4_batch_purity_audit_anomalies_cancel_and_utf8_bom_csv_export() {
             bitrate_kbps: 4608,
             is_favorite: false,
             cover_path: None,
+            ..Default::default()
         }],
     )
     .expect("insert clean track");
@@ -681,6 +687,7 @@ fn test_v4_batch_purity_audit_anomalies_cancel_and_utf8_bom_csv_export() {
             bitrate_kbps: 4608,
             is_favorite: false,
             cover_path: None,
+            ..Default::default()
         }],
     )
     .expect("insert fake upsampled track");
@@ -1073,10 +1080,10 @@ async fn test_v4_pipeline_live_concurrency_clear_empty_and_batch_shared_password
 
 #[test]
 fn test_v4_dap_batch_cancel_token_and_app_version_4_0() {
-    // Verify v10.0 release version constants & display formatter.
-    assert_eq!(CURRENT_APP_VERSION, "10.0.0");
-    assert_eq!(format_display_version(CURRENT_APP_VERSION), "10.0");
-    assert_eq!(parse_semver_tuple(CURRENT_APP_VERSION), (10, 0, 0));
+    // Verify v11.0 release version constants & display formatter.
+    assert_eq!(CURRENT_APP_VERSION, "11.0.0");
+    assert_eq!(format_display_version(CURRENT_APP_VERSION), "11.0");
+    assert_eq!(parse_semver_tuple(CURRENT_APP_VERSION), (11, 0, 0));
 
     // Verify DapBatchCancelToken shared atomic state & pre-cancelled batch safety (Bug #6 / Redline #1).
     let token = DapBatchCancelToken::new();

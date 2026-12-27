@@ -2269,6 +2269,7 @@ mod tests {
             total_duration_secs: 200.0,
             is_favorite: false,
             added_at: now,
+            ..Default::default()
         };
         db.upsert_local_album(&album).unwrap();
 
@@ -2291,6 +2292,7 @@ mod tests {
             channels: 2,
             bitrate_kbps: 3000,
             is_favorite: false,
+            ..Default::default()
         };
         db.replace_album_tracks("alb_wendy", &[track]).unwrap();
 

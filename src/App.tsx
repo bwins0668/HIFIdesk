@@ -23,6 +23,7 @@ import { PasswordPromptModal } from './components/PasswordPromptModal';
 import { PlayerBar } from './components/PlayerBar';
 import { RepackageModal } from './components/RepackageModal';
 import { Sidebar } from './components/Sidebar';
+import { TagFilenameModal } from './components/TagFilenameModal';
 import { CatalogPage } from './pages/CatalogPage';
 import { DapPage } from './pages/DapPage';
 import { DownloadsPage } from './pages/DownloadsPage';
@@ -371,6 +372,11 @@ export const App: React.FC = () => {
           }
           return;
         }
+        if (s.tagFilenameModalOpen) {
+          e.preventDefault();
+          s.closeTagFilenameModal();
+          return;
+        }
         if (s.batchPurityModalOpen) {
           e.preventDefault();
           if (!s.batchPurityProgress?.running) {
@@ -442,6 +448,7 @@ export const App: React.FC = () => {
           s.cueSplitModalOpen ||
           s.purityModalOpen ||
           s.repackageModalOpen ||
+          s.tagFilenameModalOpen ||
           s.batchPurityModalOpen ||
           s.duplicateEditionsModalOpen ||
           s.coverRematchModalOpen ||
@@ -569,6 +576,7 @@ export const App: React.FC = () => {
       <CommandPaletteModal />
       <MasterPurityModal />
       <RepackageModal />
+      <TagFilenameModal />
       <CueSplitModal />
       {activeWorkspace !== 'optical' && <OpticalRipModal />}
       {baiduWizardModalOpen && (
