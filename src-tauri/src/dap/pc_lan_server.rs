@@ -61,6 +61,7 @@ const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const STREAM_CHANNEL_CAPACITY: usize = 4;
 const MAX_REQUEST_LINE_BYTES: usize = 16 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 1024;
 const MAX_FAVORITES_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PLAYLISTS_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HANDOFF_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -69,6 +70,7 @@ const MAX_JOURNAL_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DIFF_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_EARLY_ERROR_DRAIN_BYTES: usize = 256 * 1024;
 const MAX_CONCURRENT_REVERSE_UPLOADS: usize = 2;
+const MAX_REVERSE_UPLOAD_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const DEFAULT_REVERSE_SCAN_DEBOUNCE_MS: u64 = 1200;
 const MIN_REVERSE_UPLOAD_FREE_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
 const REVERSE_UPLOAD_SPACE_RECHECK_INTERVAL_BYTES: u64 = 4 * 1024 * 1024;
@@ -150,6 +152,7 @@ struct ConnectionContext {
     cover_exists_cache: CoverExistenceCache,
     server_library_gen: Arc<AtomicU64>,
     library_snapshot_cache: LibrarySnapshotCache,
+    playlists_snapshot_cache: LibrarySnapshotCache,
     upload_sem: Arc<Semaphore>,
     scan_debounce: Arc<AsyncMutex<HashMap<PathBuf, u64>>>,
     scan_debounce_ms: Arc<AtomicU64>,
@@ -167,6 +170,7 @@ pub struct PcLanServer {
     bridge: Arc<RwLock<Option<Arc<dyn PcLanBridge>>>>,
     server_library_gen: Arc<AtomicU64>,
     library_snapshot_cache: LibrarySnapshotCache,
+    playlists_snapshot_cache: LibrarySnapshotCache,
     upload_sem: Arc<Semaphore>,
     scan_debounce: Arc<AsyncMutex<HashMap<PathBuf, u64>>>,
     scan_debounce_ms: Arc<AtomicU64>,
@@ -211,6 +215,7 @@ impl PcLanServer {
             bridge: Arc::new(RwLock::new(None)),
             server_library_gen: Arc::new(AtomicU64::new(1)),
             library_snapshot_cache: Arc::new(RwLock::new(None)),
+            playlists_snapshot_cache: Arc::new(RwLock::new(None)),
             upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_REVERSE_UPLOADS)),
             scan_debounce: Arc::new(AsyncMutex::new(HashMap::new())),
             scan_debounce_ms: Arc::new(AtomicU64::new(DEFAULT_REVERSE_SCAN_DEBOUNCE_MS)),
@@ -232,10 +237,14 @@ impl PcLanServer {
         }
     }
 
-    /// Invalidate the pre-serialized `/api/library` snapshot cache so the next request rebuilds
-    /// fresh JSON from SQLite and cover caches.
+    /// Invalidate the pre-serialized `/api/library` and `/api/playlists` snapshot caches so the
+    /// next request rebuilds fresh JSON from SQLite and cover caches.
     pub fn invalidate_library_cache(&self) {
-        invalidate_library_cache_parts(&self.server_library_gen, &self.library_snapshot_cache);
+        invalidate_library_cache_parts(
+            &self.server_library_gen,
+            &self.library_snapshot_cache,
+            &self.playlists_snapshot_cache,
+        );
     }
 
     #[cfg(test)]
@@ -385,6 +394,7 @@ impl PcLanServer {
             cover_exists_cache: Arc::new(RwLock::new(HashMap::new())),
             server_library_gen: Arc::clone(&self.server_library_gen),
             library_snapshot_cache: Arc::clone(&self.library_snapshot_cache),
+            playlists_snapshot_cache: Arc::clone(&self.playlists_snapshot_cache),
             upload_sem: Arc::clone(&self.upload_sem),
             scan_debounce: Arc::clone(&self.scan_debounce),
             scan_debounce_ms: Arc::clone(&self.scan_debounce_ms),
@@ -559,16 +569,29 @@ fn read_bridge(lock: &RwLock<Option<Arc<dyn PcLanBridge>>>) -> Option<Arc<dyn Pc
 fn invalidate_library_cache_parts(
     server_library_gen: &AtomicU64,
     library_snapshot_cache: &LibrarySnapshotCache,
+    playlists_snapshot_cache: &LibrarySnapshotCache,
 ) {
     server_library_gen.fetch_add(1, Ordering::AcqRel);
-    let mut guard = library_snapshot_cache
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *guard = None;
+    {
+        let mut guard = library_snapshot_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+    {
+        let mut guard = playlists_snapshot_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
 }
 
 fn invalidate_ctx_library_cache(ctx: &ConnectionContext) {
-    invalidate_library_cache_parts(&ctx.server_library_gen, &ctx.library_snapshot_cache);
+    invalidate_library_cache_parts(
+        &ctx.server_library_gen,
+        &ctx.library_snapshot_cache,
+        &ctx.playlists_snapshot_cache,
+    );
 }
 
 fn lookup_cached_library_snapshot(
@@ -822,14 +845,61 @@ struct ParsedRequestHead {
     expect_continue: bool,
 }
 
-async fn read_line_with_timeout(
+async fn read_bounded_line_with_timeout(
     reader: &mut BufReader<TcpStream>,
     buf: &mut String,
+    timeout_dur: Duration,
+    max_bytes: usize,
 ) -> AppResult<usize> {
-    tokio::time::timeout(IDLE_CONNECTION_TIMEOUT, reader.read_line(buf))
-        .await
-        .map_err(|_| AppError::Network("局域网 HTTP 连接读取超时".to_string()))?
-        .map_err(AppError::from)
+    let raw = tokio::time::timeout(timeout_dur, async {
+        let mut acc: Vec<u8> = Vec::with_capacity(max_bytes.min(256));
+        loop {
+            let (take, found_newline) = {
+                let available = reader.fill_buf().await.map_err(AppError::from)?;
+                if available.is_empty() {
+                    break;
+                }
+                if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+                    let take = nl_pos + 1;
+                    if acc.len().saturating_add(take) > max_bytes {
+                        return Err(AppError::SecurityViolation(
+                            "HTTP 单行超过安全上限".to_string(),
+                        ));
+                    }
+                    acc.extend_from_slice(&available[..take]);
+                    (take, true)
+                } else {
+                    let avail_len = available.len();
+                    if acc.len().saturating_add(avail_len) > max_bytes {
+                        return Err(AppError::SecurityViolation(
+                            "HTTP 单行超过安全上限".to_string(),
+                        ));
+                    }
+                    acc.extend_from_slice(available);
+                    (avail_len, false)
+                }
+            };
+            reader.consume(take);
+            if found_newline {
+                break;
+            }
+        }
+        Ok::<Vec<u8>, AppError>(acc)
+    })
+    .await
+    .map_err(|_| AppError::Network("局域网 HTTP 连接读取超时".to_string()))??;
+
+    let bytes_read = raw.len();
+    if bytes_read > 0 {
+        match String::from_utf8(raw) {
+            Ok(s) => buf.push_str(&s),
+            Err(err) => {
+                let lossy = String::from_utf8_lossy(err.as_bytes());
+                buf.push_str(&lossy);
+            }
+        }
+    }
+    Ok(bytes_read)
 }
 
 async fn read_exact_with_timeout(
@@ -864,7 +934,13 @@ async fn read_request_head(
     reader: &mut BufReader<TcpStream>,
 ) -> AppResult<Option<ParsedRequestHead>> {
     let mut request_line = String::with_capacity(256);
-    let n = read_line_with_timeout(reader, &mut request_line).await?;
+    let n = read_bounded_line_with_timeout(
+        reader,
+        &mut request_line,
+        IDLE_CONNECTION_TIMEOUT,
+        MAX_REQUEST_LINE_BYTES,
+    )
+    .await?;
     if n == 0 {
         return Ok(None);
     }
@@ -895,12 +971,19 @@ async fn read_request_head(
     let mut expect_continue = false;
 
     loop {
+        let remaining_hdr_bytes = MAX_HEADER_BYTES.saturating_sub(total_hdr_bytes);
         let mut line = String::new();
-        let got = read_line_with_timeout(reader, &mut line).await?;
+        let got = read_bounded_line_with_timeout(
+            reader,
+            &mut line,
+            IDLE_CONNECTION_TIMEOUT,
+            remaining_hdr_bytes,
+        )
+        .await?;
         if got == 0 {
             break;
         }
-        total_hdr_bytes += got;
+        total_hdr_bytes = total_hdr_bytes.saturating_add(got);
         if total_hdr_bytes > MAX_HEADER_BYTES {
             return Err(AppError::SecurityViolation("HTTP 请求头过大".to_string()));
         }
@@ -973,7 +1056,13 @@ async fn read_bounded_body(
         let mut out = Vec::new();
         loop {
             let mut size_line = String::new();
-            let got = read_line_with_timeout(reader, &mut size_line).await?;
+            let got = read_bounded_line_with_timeout(
+                reader,
+                &mut size_line,
+                IDLE_CONNECTION_TIMEOUT,
+                MAX_CHUNK_LINE_BYTES,
+            )
+            .await?;
             if got == 0 {
                 break;
             }
@@ -981,11 +1070,24 @@ async fn read_bounded_body(
             let chunk_len = usize::from_str_radix(hex_part, 16)
                 .map_err(|_| AppError::Parse("无效的 chunked 长度".to_string()))?;
             if chunk_len == 0 {
+                let mut trailer_bytes: usize = 0;
                 loop {
                     let mut trailer = String::new();
-                    let n = read_line_with_timeout(reader, &mut trailer).await?;
+                    let n = read_bounded_line_with_timeout(
+                        reader,
+                        &mut trailer,
+                        IDLE_CONNECTION_TIMEOUT,
+                        MAX_CHUNK_LINE_BYTES,
+                    )
+                    .await?;
                     if n == 0 || trailer.trim().is_empty() {
                         break;
+                    }
+                    trailer_bytes = trailer_bytes.saturating_add(n);
+                    if trailer_bytes > MAX_HEADER_BYTES {
+                        return Err(AppError::SecurityViolation(
+                            "HTTP chunked trailer 超过安全上限".to_string(),
+                        ));
                     }
                 }
                 break;
@@ -1921,11 +2023,34 @@ fn is_virtual_cue_track(track: &LocalTrack) -> bool {
 
 fn physical_file_size(
     file_path: &str,
-    probe_cache: Option<&HashMap<String, (u64, i64, String)>>,
+    probe_sizes: Option<&HashMap<String, u64>>,
 ) -> u64 {
-    if let Some((sz, _, _)) = probe_cache.and_then(|m| m.get(file_path)) {
-        if *sz > 0 {
-            return *sz;
+    if let Some(map) = probe_sizes {
+        if let Some(&sz) = map.get(file_path) {
+            if sz > 0 {
+                return sz;
+            }
+        }
+        let norm = normalize_slashes(file_path);
+        let trimmed = if norm.len() > 3 {
+            norm.trim_end_matches('/')
+        } else {
+            norm.as_str()
+        };
+        if trimmed != file_path {
+            if let Some(&sz) = map.get(trimmed) {
+                if sz > 0 {
+                    return sz;
+                }
+            }
+        }
+        let lower = trimmed.to_lowercase();
+        if lower != file_path && lower != trimmed {
+            if let Some(&sz) = map.get(&lower) {
+                if sz > 0 {
+                    return sz;
+                }
+            }
         }
     }
     std::fs::metadata(Path::new(file_path))
@@ -1938,7 +2063,7 @@ fn resolve_track_wire_fields(
     tr: &LocalTrack,
     album_folder_path: &str,
     album_rel_path: &str,
-    probe_cache: Option<&HashMap<String, (u64, i64, String)>>,
+    probe_sizes: Option<&HashMap<String, u64>>,
     spec_cache: &mut HashMap<String, Option<LosslessPcmSpec>>,
 ) -> (String, String, String, u64) {
     // 1. Virtual SACD ISO track (`sacd-iso://track/<N>`)
@@ -2008,7 +2133,7 @@ fn resolve_track_wire_fields(
     } else {
         format!("{album_rel_path}/{file_name}")
     };
-    let size_bytes = physical_file_size(&tr.file_path, probe_cache);
+    let size_bytes = physical_file_size(&tr.file_path, probe_sizes);
     (tr.format.clone(), file_name, relative_path, size_bytes)
 }
 
@@ -2017,14 +2142,14 @@ fn to_api_track_summary(
     album_title: &str,
     album_folder_path: &str,
     album_rel_path: &str,
-    probe_cache: Option<&HashMap<String, (u64, i64, String)>>,
+    probe_sizes: Option<&HashMap<String, u64>>,
     spec_cache: &mut HashMap<String, Option<LosslessPcmSpec>>,
 ) -> ApiTrackSummary {
     let (format, file_name, relative_path, size_bytes) = resolve_track_wire_fields(
         &tr,
         album_folder_path,
         album_rel_path,
-        probe_cache,
+        probe_sizes,
         spec_cache,
     );
     ApiTrackSummary {
@@ -2106,7 +2231,7 @@ async fn handle_api_library(
         tokio::task::spawn_blocking(move || -> AppResult<(Vec<ApiAlbumSummary>, u32)> {
             let raw_albums = db.list_local_albums(None, None, false)?;
             let all_tracks = db.list_all_local_tracks(None, None).unwrap_or_default();
-            let probe_cache = db.load_local_probe_cache_map().unwrap_or_default();
+            let probe_sizes = db.load_probe_file_sizes_map().unwrap_or_default();
             let library_roots = collect_library_roots(&db);
 
             let mut tracks_by_album: HashMap<String, Vec<LocalTrack>> = HashMap::new();
@@ -2130,7 +2255,7 @@ async fn handle_api_library(
                                     tr,
                                     &alb.folder_path,
                                     &alb_rel,
-                                    Some(&probe_cache),
+                                    Some(&probe_sizes),
                                     &mut spec_cache,
                                 );
                                 sz
@@ -2208,7 +2333,10 @@ async fn handle_api_album(
         };
         let tracks = db.get_album_tracks(&album.id)?;
         let has_cover = album_has_cover_cached(&db, &album, Some(&tracks), &cover_cache);
-        let probe_cache = db.load_local_probe_cache_map().unwrap_or_default();
+        let track_paths: Vec<String> = tracks.iter().map(|t| t.file_path.clone()).collect();
+        let probe_sizes = db
+            .load_probe_file_sizes_for_paths(&track_paths)
+            .unwrap_or_default();
         let library_roots = collect_library_roots(&db);
         let album_rel = compute_album_relative_path(&album, &library_roots);
         let mut spec_cache: HashMap<String, Option<LosslessPcmSpec>> = HashMap::new();
@@ -2221,7 +2349,7 @@ async fn handle_api_album(
                     &album.title,
                     &album.folder_path,
                     &album_rel,
-                    Some(&probe_cache),
+                    Some(&probe_sizes),
                     &mut spec_cache,
                 )
             })
@@ -2255,7 +2383,7 @@ fn sync_favorites_into_desktop_db(
 ) -> AppResult<(u32, u32, serde_json::Value)> {
     let all_albums = db.list_local_albums(None, None, false)?;
     let all_tracks = db.list_all_local_tracks(None, None)?;
-    let probe_cache = db.load_local_probe_cache_map().unwrap_or_default();
+    let probe_sizes = db.load_probe_file_sizes_map().unwrap_or_default();
     let library_roots = collect_library_roots(db);
     let mut spec_cache: HashMap<String, Option<LosslessPcmSpec>> = HashMap::new();
 
@@ -2316,7 +2444,7 @@ fn sync_favorites_into_desktop_db(
             tr,
             &alb_folder,
             &alb_rel,
-            Some(&probe_cache),
+            Some(&probe_sizes),
             &mut spec_cache,
         );
 
@@ -2485,7 +2613,7 @@ fn sync_favorites_into_desktop_db(
                 tr,
                 &alb_folder,
                 &alb_rel,
-                Some(&probe_cache),
+                Some(&probe_sizes),
                 &mut spec_cache,
             );
             serde_json::json!({
@@ -2583,7 +2711,7 @@ async fn handle_api_favorites_sync(
 fn build_desktop_playlists_catalog(db: &Database) -> AppResult<Vec<ApiPlaylistEntry>> {
     let playlists = db.list_playlists()?;
     let albums = db.list_local_albums(None, None, false).unwrap_or_default();
-    let probe_cache = db.load_local_probe_cache_map().unwrap_or_default();
+    let probe_sizes = db.load_probe_file_sizes_map().unwrap_or_default();
     let library_roots = collect_library_roots(db);
 
     let mut album_meta: HashMap<String, (String, String, String)> =
@@ -2612,7 +2740,7 @@ fn build_desktop_playlists_catalog(db: &Database) -> AppResult<Vec<ApiPlaylistEn
                 &alb_title,
                 &alb_folder,
                 &alb_rel,
-                Some(&probe_cache),
+                Some(&probe_sizes),
                 &mut spec_cache,
             );
             if !summary.relative_path.is_empty() {
@@ -2698,7 +2826,7 @@ fn sync_playlists_into_desktop_db(
 ) -> AppResult<Vec<serde_json::Value>> {
     let all_albums = db.list_local_albums(None, None, false)?;
     let all_tracks = db.list_all_local_tracks(None, None)?;
-    let probe_cache = db.load_local_probe_cache_map().unwrap_or_default();
+    let probe_sizes = db.load_probe_file_sizes_map().unwrap_or_default();
     let library_roots = collect_library_roots(db);
     let mut spec_cache: HashMap<String, Option<LosslessPcmSpec>> = HashMap::new();
 
@@ -2728,7 +2856,7 @@ fn sync_playlists_into_desktop_db(
             tr,
             &alb_folder,
             &alb_rel,
-            Some(&probe_cache),
+            Some(&probe_sizes),
             &mut spec_cache,
         );
 
@@ -2953,6 +3081,15 @@ async fn handle_api_playlists(
     ctx: &ConnectionContext,
     head_only: bool,
 ) -> AppResult<()> {
+    let db_gen = ctx.db.library_generation();
+    let server_gen = ctx.server_library_gen.load(Ordering::Acquire);
+
+    if let Some(json_bytes) =
+        lookup_cached_library_snapshot(&ctx.playlists_snapshot_cache, db_gen, server_gen)
+    {
+        return write_raw_json_bytes_response(stream, "200 OK", &json_bytes, head_only).await;
+    }
+
     let db = ctx.db.clone();
     let playlists = tokio::task::spawn_blocking(move || build_desktop_playlists_catalog(&db))
         .await
@@ -2962,7 +3099,27 @@ async fn handle_api_playlists(
         ok: true,
         playlists,
     };
-    write_json_response(stream, "200 OK", &payload, head_only).await
+    let bytes = Arc::new(serde_json::to_vec(&payload)?);
+
+    if ctx.db.library_generation() == db_gen
+        && ctx.server_library_gen.load(Ordering::Acquire) == server_gen
+    {
+        let mut guard = ctx
+            .playlists_snapshot_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if ctx.db.library_generation() == db_gen
+            && ctx.server_library_gen.load(Ordering::Acquire) == server_gen
+        {
+            *guard = Some(CachedLibraryResponse {
+                db_gen,
+                server_gen,
+                json_bytes: Arc::clone(&bytes),
+            });
+        }
+    }
+
+    write_raw_json_bytes_response(stream, "200 OK", &bytes, head_only).await
 }
 
 async fn handle_api_playlists_sync(
@@ -4975,23 +5132,43 @@ async fn drain_unread_body_bounded(
                 break;
             }
             let mut size_line = String::new();
-            let line_res =
-                tokio::time::timeout(drain_timeout, reader.read_line(&mut size_line)).await;
-            let Ok(Ok(got)) = line_res else {
+            let Ok(got) = read_bounded_line_with_timeout(
+                reader,
+                &mut size_line,
+                drain_timeout,
+                MAX_CHUNK_LINE_BYTES,
+            )
+            .await
+            else {
                 break;
             };
             if got == 0 {
                 break;
             }
+            drained = drained.saturating_add(got);
             let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
             let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
                 break;
             };
             if chunk_len == 0 {
+                let mut trailer_drained: usize = 0;
                 loop {
+                    if trailer_drained >= MAX_HEADER_BYTES {
+                        break;
+                    }
                     let mut trailer = String::new();
-                    match tokio::time::timeout(drain_timeout, reader.read_line(&mut trailer)).await {
-                        Ok(Ok(n)) if n > 0 && !trailer.trim().is_empty() => continue,
+                    match read_bounded_line_with_timeout(
+                        reader,
+                        &mut trailer,
+                        drain_timeout,
+                        MAX_CHUNK_LINE_BYTES,
+                    )
+                    .await
+                    {
+                        Ok(n) if n > 0 && !trailer.trim().is_empty() => {
+                            trailer_drained = trailer_drained.saturating_add(n);
+                            continue;
+                        }
                         _ => break,
                     }
                 }
@@ -5240,6 +5417,7 @@ impl Drop for SyncPartCleanupGuard {
 enum StreamUploadOutcome {
     Completed(u64),
     InsufficientStorage { unread_hint: u64 },
+    PayloadTooLarge { unread_hint: u64 },
     BadRequest(&'static str),
 }
 
@@ -5257,7 +5435,13 @@ async fn stream_upload_body_to_file(
     if head.is_chunked {
         loop {
             let mut size_line = String::new();
-            let got = read_line_with_timeout(reader, &mut size_line).await?;
+            let got = read_bounded_line_with_timeout(
+                reader,
+                &mut size_line,
+                IDLE_CONNECTION_TIMEOUT,
+                MAX_CHUNK_LINE_BYTES,
+            )
+            .await?;
             if got == 0 {
                 return Err(AppError::Network("局域网上传 chunked 流意外中断".to_string()));
             }
@@ -5266,14 +5450,32 @@ async fn stream_upload_body_to_file(
                 return Ok(StreamUploadOutcome::BadRequest("invalid_chunked_encoding"));
             };
             if chunk_len == 0 {
+                let mut trailer_bytes: usize = 0;
                 loop {
                     let mut trailer = String::new();
-                    let n = read_line_with_timeout(reader, &mut trailer).await?;
+                    let n = read_bounded_line_with_timeout(
+                        reader,
+                        &mut trailer,
+                        IDLE_CONNECTION_TIMEOUT,
+                        MAX_CHUNK_LINE_BYTES,
+                    )
+                    .await?;
                     if n == 0 || trailer.trim().is_empty() {
                         break;
                     }
+                    trailer_bytes = trailer_bytes.saturating_add(n);
+                    if trailer_bytes > MAX_HEADER_BYTES {
+                        return Err(AppError::SecurityViolation(
+                            "HTTP chunked trailer 超过安全上限".to_string(),
+                        ));
+                    }
                 }
                 break;
+            }
+            if written.saturating_add(chunk_len as u64) > MAX_REVERSE_UPLOAD_FILE_BYTES {
+                return Ok(StreamUploadOutcome::PayloadTooLarge {
+                    unread_hint: MAX_EARLY_ERROR_DRAIN_BYTES as u64,
+                });
             }
             let mut chunk_rem = chunk_len;
             while chunk_rem > 0 {
@@ -5318,6 +5520,11 @@ async fn stream_upload_body_to_file(
     }
 
     let mut remaining = head.content_length.unwrap_or(0);
+    if remaining > MAX_REVERSE_UPLOAD_FILE_BYTES {
+        return Ok(StreamUploadOutcome::PayloadTooLarge {
+            unread_hint: remaining.min(MAX_EARLY_ERROR_DRAIN_BYTES as u64),
+        });
+    }
     while remaining > 0 {
         let want = (remaining as usize).min(buf.len());
         let n = tokio::time::timeout(IDLE_CONNECTION_TIMEOUT, reader.read(&mut buf[..want]))
@@ -5326,6 +5533,11 @@ async fn stream_upload_body_to_file(
             .map_err(AppError::from)?;
         if n == 0 {
             return Err(AppError::Network("局域网上传连接意外中断".to_string()));
+        }
+        if written.saturating_add(n as u64) > MAX_REVERSE_UPLOAD_FILE_BYTES {
+            return Ok(StreamUploadOutcome::PayloadTooLarge {
+                unread_hint: remaining.min(MAX_EARLY_ERROR_DRAIN_BYTES as u64),
+            });
         }
         tmp_file.write_all(&buf[..n]).await?;
         written = written.saturating_add(n as u64);
@@ -5366,6 +5578,7 @@ async fn schedule_debounced_album_scan(ctx: &ConnectionContext, scan_dir: PathBu
     let bridge_lock = Arc::clone(&ctx.bridge);
     let server_library_gen = Arc::clone(&ctx.server_library_gen);
     let library_snapshot_cache = Arc::clone(&ctx.library_snapshot_cache);
+    let playlists_snapshot_cache = Arc::clone(&ctx.playlists_snapshot_cache);
     let cancel = ctx.cancel.clone();
 
     tokio::spawn(async move {
@@ -5421,7 +5634,11 @@ async fn schedule_debounced_album_scan(ctx: &ConnectionContext, scan_dir: PathBu
                 }
             }
         }
-        invalidate_library_cache_parts(&server_library_gen, &library_snapshot_cache);
+        invalidate_library_cache_parts(
+            &server_library_gen,
+            &library_snapshot_cache,
+            &playlists_snapshot_cache,
+        );
     });
 }
 
@@ -5548,6 +5765,17 @@ async fn handle_api_upload(
         .await;
     };
 
+    if !head.is_chunked && head.content_length.unwrap_or(0) > MAX_REVERSE_UPLOAD_FILE_BYTES {
+        drain_unread_body_bounded(reader, head, MAX_EARLY_ERROR_DRAIN_BYTES).await;
+        return write_error_json(
+            reader.get_mut(),
+            "413 Payload Too Large",
+            "payload_too_large",
+            false,
+        )
+        .await;
+    }
+
     let Ok(_upload_permit) = ctx.upload_sem.acquire().await else {
         drain_unread_body_bounded(reader, head, MAX_EARLY_ERROR_DRAIN_BYTES).await;
         return write_error_json(
@@ -5652,6 +5880,19 @@ async fn handle_api_upload(
                 reader.get_mut(),
                 "507 Insufficient Storage",
                 "insufficient_storage",
+                false,
+            )
+            .await;
+        }
+        Ok(StreamUploadOutcome::PayloadTooLarge { unread_hint }) => {
+            drop(tmp_file);
+            let _ = fs::remove_file(&tmp_path).await;
+            tmp_guard.disarm();
+            drain_raw_bytes_bounded(reader, unread_hint).await;
+            return write_error_json(
+                reader.get_mut(),
+                "413 Payload Too Large",
+                "payload_too_large",
                 false,
             )
             .await;
@@ -10265,6 +10506,428 @@ mod tests {
             .is_some(),
             "cache should repopulate under new server_gen after GET /api/library"
         );
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn api_album_on_10000_probe_rows_uses_targeted_sizes_and_cached_playlists() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Database::new_in_memory().expect("in-memory db");
+        let now = Utc::now().timestamp();
+
+        let album_dir = tmp.path().join("Target_HiRes_Album");
+        let album_id = "alb-probe-target".to_string();
+        let expected_sizes: [u64; 5] = [
+            42_111_001,
+            53_222_002,
+            64_333_003,
+            75_444_004,
+            86_555_005,
+        ];
+        let expected_total_bytes: u64 = expected_sizes.iter().sum();
+
+        let album = LocalAlbum {
+            id: album_id.clone(),
+            title: "Targeted Probe Suite".to_string(),
+            artist: "Chamber Reference".to_string(),
+            format_badge: "FLAC 24bit/96kHz".to_string(),
+            sample_rate: 96_000,
+            bit_depth: 24,
+            cover_path: None,
+            cover_updated_at: 0,
+            folder_path: album_dir.to_string_lossy().into_owned(),
+            track_count: expected_sizes.len() as u32,
+            total_duration_secs: (expected_sizes.len() as f64) * 210.0,
+            is_favorite: false,
+            added_at: now,
+            ..Default::default()
+        };
+        db.upsert_local_album(&album).expect("upsert target album");
+
+        let mut target_tracks = Vec::with_capacity(expected_sizes.len());
+        let mut target_track_ids = Vec::with_capacity(expected_sizes.len());
+        for (idx, _sz) in expected_sizes.iter().enumerate() {
+            let track_no = (idx + 1) as u32;
+            let track_id = format!("trk-probe-target-{track_no:02}");
+            // Files are intentionally NOT created on disk so sizes must come from SQLite probe cache.
+            let file_path = album_dir.join(format!("{track_no:02}_Movement.flac"));
+            target_track_ids.push(track_id.clone());
+            target_tracks.push(LocalTrack {
+                id: track_id,
+                album_id: album_id.clone(),
+                disc_no: 1,
+                track_no,
+                title: format!("Movement {track_no:02}"),
+                artist: "Chamber Reference".to_string(),
+                file_path: file_path.to_string_lossy().into_owned(),
+                cue_path: None,
+                start_secs: 0.0,
+                end_secs: None,
+                duration_secs: 210.0,
+                format: "FLAC".to_string(),
+                sample_rate: 96_000,
+                bit_depth: 24,
+                channels: 2,
+                bitrate_kbps: 2950,
+                is_favorite: false,
+                cover_path: None,
+                ..Default::default()
+            });
+        }
+        db.replace_album_tracks(&album_id, &target_tracks)
+            .expect("insert target album tracks");
+
+        // Seed 10,000 rows in `local_file_probe_cache`, each with ~1.8 KB realistic `meta_json`.
+        const TOTAL_PROBE_ROWS: usize = 10_000;
+        let padding = "x".repeat(1700);
+        let meta_json = format!(
+            r#"{{"title":"Bench Track","artist":"Bench Artist","album":"Bench Album","format":"FLAC","sampleRate":96000,"bitDepth":24,"padding":"{padding}"}}"#
+        );
+        assert!(
+            meta_json.len() >= 1750,
+            "expected ~1.8 KB meta_json, got {} bytes",
+            meta_json.len()
+        );
+
+        let mut probe_entries: Vec<(String, u64, i64, String)> =
+            Vec::with_capacity(TOTAL_PROBE_ROWS);
+        for (idx, tr) in target_tracks.iter().enumerate() {
+            let db_key = if idx == expected_sizes.len() - 1 {
+                // Store last track under normalized lowercase forward-slash key to exercise fallback.
+                normalize_slashes(&tr.file_path)
+                    .trim_end_matches('/')
+                    .to_lowercase()
+            } else {
+                tr.file_path.clone()
+            };
+            probe_entries.push((db_key, expected_sizes[idx], now, meta_json.clone()));
+        }
+        for i in expected_sizes.len()..TOTAL_PROBE_ROWS {
+            probe_entries.push((
+                format!("d:/bulk_library/album_{:04}/track_{:02}.flac", i / 10, i % 10),
+                10_000_000 + (i as u64) * 1024,
+                now,
+                meta_json.clone(),
+            ));
+        }
+        assert_eq!(probe_entries.len(), TOTAL_PROBE_ROWS);
+        db.upsert_local_probe_cache_batch(&probe_entries)
+            .expect("seed 10000 probe cache rows");
+
+        let playlist = db
+            .create_playlist("Audiophile Reference")
+            .expect("create playlist");
+        db.add_tracks_to_playlist_batch(&playlist.id, &target_track_ids)
+            .expect("add target tracks to playlist");
+
+        let server = PcLanServer::new(db.clone());
+        let status = server.start_on_ports(0, 0).await.expect("start server");
+        let base = format!("http://127.0.0.1:{}", status.http_port);
+        let client = test_http_client();
+
+        assert!(
+            lookup_cached_library_snapshot(
+                &server.playlists_snapshot_cache,
+                db.library_generation(),
+                server.server_library_gen.load(Ordering::Acquire),
+            )
+            .is_none(),
+            "fresh server start must have an empty playlists snapshot cache"
+        );
+
+        // 1. Benchmark GET /api/album?id=... against 10,000 probe rows (targeted IN-query only)
+        let album_start = std::time::Instant::now();
+        let album_resp = client
+            .get(format!("{base}/api/album?id={album_id}"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("GET /api/album");
+        assert_eq!(album_resp.status().as_u16(), 200);
+        let album_json: Value = album_resp.json().await.expect("parse album detail json");
+        let album_ms = album_start.elapsed().as_secs_f64() * 1_000.0;
+
+        let tracks_arr = album_json["tracks"].as_array().expect("album tracks array");
+        assert_eq!(tracks_arr.len(), expected_sizes.len());
+        for (idx, expected_sz) in expected_sizes.iter().enumerate() {
+            assert_eq!(
+                tracks_arr[idx]["sizeBytes"].as_u64(),
+                Some(*expected_sz),
+                "track #{idx} must return exact targeted probe sizeBytes"
+            );
+        }
+        assert_eq!(
+            album_json["album"]["totalBytes"].as_u64(),
+            Some(expected_total_bytes)
+        );
+        eprintln!(
+            "[bench] GET /api/album ({TOTAL_PROBE_ROWS} probe rows, {} album tracks): {album_ms:.2}ms",
+            expected_sizes.len()
+        );
+
+        // 2. Cold GET /api/playlists
+        let cold_pl_start = std::time::Instant::now();
+        let cold_pl_resp = client
+            .get(format!("{base}/api/playlists"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("cold GET /api/playlists");
+        assert_eq!(cold_pl_resp.status().as_u16(), 200);
+        let cold_pl_body = cold_pl_resp.bytes().await.expect("cold playlists body");
+        let cold_pl_ms = cold_pl_start.elapsed().as_secs_f64() * 1_000.0;
+
+        let cold_pl_json: Value =
+            serde_json::from_slice(&cold_pl_body).expect("parse cold playlists json");
+        assert_eq!(cold_pl_json["ok"], true);
+        let cold_pls = cold_pl_json["playlists"]
+            .as_array()
+            .expect("playlists array");
+        assert_eq!(cold_pls.len(), 1);
+        assert_eq!(cold_pls[0]["name"], "Audiophile Reference");
+        let cold_pl_tracks = cold_pls[0]["tracks"]
+            .as_array()
+            .expect("playlist tracks array");
+        assert_eq!(cold_pl_tracks.len(), expected_sizes.len());
+        for (idx, expected_sz) in expected_sizes.iter().enumerate() {
+            assert_eq!(
+                cold_pl_tracks[idx]["sizeBytes"].as_u64(),
+                Some(*expected_sz),
+                "playlist track #{idx} must return exact probe sizeBytes"
+            );
+        }
+
+        // 3. Direct in-process playlists snapshot cache lookup (< 1 ms)
+        let lookup_start = std::time::Instant::now();
+        let cached_pl_arc = lookup_cached_library_snapshot(
+            &server.playlists_snapshot_cache,
+            db.library_generation(),
+            server.server_library_gen.load(Ordering::Acquire),
+        )
+        .expect("playlists snapshot cache must be populated after cold GET");
+        let lookup_elapsed = lookup_start.elapsed();
+        assert_eq!(cached_pl_arc.as_slice(), cold_pl_body.as_ref());
+        assert!(
+            lookup_elapsed < Duration::from_millis(1),
+            "in-process playlists cache lookup should take < 1ms, got {:?}",
+            lookup_elapsed
+        );
+
+        // 4. Warm cached GET /api/playlists requests -> byte-identical & < 15 ms
+        let mut warm_pl_times_ms = Vec::with_capacity(5);
+        for run in 0..5 {
+            let warm_start = std::time::Instant::now();
+            let warm_resp = client
+                .get(format!("{base}/api/playlists"))
+                .header(PC_LAN_PIN_HEADER, &status.pin)
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("warm GET /api/playlists #{run} failed: {e}"));
+            assert_eq!(warm_resp.status().as_u16(), 200);
+            let warm_body = warm_resp.bytes().await.expect("warm playlists body");
+            let elapsed_ms = warm_start.elapsed().as_secs_f64() * 1_000.0;
+            assert_eq!(
+                warm_body.as_ref(),
+                cold_pl_body.as_ref(),
+                "warm cached GET /api/playlists #{run} must return byte-identical JSON"
+            );
+            warm_pl_times_ms.push(elapsed_ms);
+        }
+
+        let warm_avg_ms =
+            warm_pl_times_ms.iter().sum::<f64>() / (warm_pl_times_ms.len() as f64);
+        let mut sorted_warm = warm_pl_times_ms.clone();
+        sorted_warm.sort_by(|a, b| a.total_cmp(b));
+        let warm_median_ms = sorted_warm[sorted_warm.len() / 2];
+
+        eprintln!(
+            "[bench] GET /api/playlists ({TOTAL_PROBE_ROWS} probe rows): cold={cold_pl_ms:.2}ms, warm_median={warm_median_ms:.2}ms, warm_avg={warm_avg_ms:.2}ms, in_process_cache_lookup={:.3}ms",
+            lookup_elapsed.as_secs_f64() * 1_000.0
+        );
+        assert!(
+            warm_median_ms < 15.0,
+            "warm cached GET /api/playlists median must stay under 15ms, got {warm_median_ms:.2}ms (cold={cold_pl_ms:.2}ms)"
+        );
+
+        // Verify HEAD /api/playlists on warm cache returns identical Content-Length and empty body
+        let head_resp = client
+            .head(format!("{base}/api/playlists"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("HEAD /api/playlists");
+        assert_eq!(head_resp.status().as_u16(), 200);
+        assert_eq!(
+            head_resp
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
+            Some(cold_pl_body.len().to_string().as_str())
+        );
+        assert!(head_resp.bytes().await.expect("head body").is_empty());
+
+        // 5. Mutate playlist -> immediate generation invalidation
+        let gen_before = db.library_generation();
+        let renamed = db
+            .rename_playlist(&playlist.id, "Audiophile Reference (v2)")
+            .expect("rename playlist");
+        assert_eq!(renamed.name, "Audiophile Reference (v2)");
+        let gen_after = db.library_generation();
+        assert!(
+            gen_after > gen_before,
+            "playlist mutation must increment db.library_generation() ({gen_before} -> {gen_after})"
+        );
+        assert!(
+            lookup_cached_library_snapshot(
+                &server.playlists_snapshot_cache,
+                gen_after,
+                server.server_library_gen.load(Ordering::Acquire),
+            )
+            .is_none(),
+            "playlist mutation must immediately invalidate cached playlists snapshot"
+        );
+
+        let post_mut_resp = client
+            .get(format!("{base}/api/playlists"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("GET /api/playlists after mutation");
+        assert_eq!(post_mut_resp.status().as_u16(), 200);
+        let post_mut_body = post_mut_resp.bytes().await.expect("post mutation body");
+        assert_ne!(post_mut_body.as_ref(), cold_pl_body.as_ref());
+        let post_mut_json: Value =
+            serde_json::from_slice(&post_mut_body).expect("parse mutated playlists json");
+        assert_eq!(
+            post_mut_json["playlists"][0]["name"],
+            "Audiophile Reference (v2)"
+        );
+
+        // 6. Explicit server.invalidate_library_cache() clears playlists_snapshot_cache as well
+        assert!(
+            lookup_cached_library_snapshot(
+                &server.playlists_snapshot_cache,
+                db.library_generation(),
+                server.server_library_gen.load(Ordering::Acquire),
+            )
+            .is_some(),
+            "playlists snapshot cache should repopulate after post-mutation GET"
+        );
+        server.invalidate_library_cache();
+        assert!(
+            server
+                .playlists_snapshot_cache
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_none(),
+            "invalidate_library_cache() must clear cached playlists snapshot"
+        );
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn lan_server_rejects_newlineless_oversized_line_without_oom() {
+        // 1. Direct bounded-reader unit assertion: 128 KiB of 'A' without '\n' fails at 16 KiB cap
+        //    with AppError::SecurityViolation and zero bytes pushed into the target String.
+        let pair_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback test listener");
+        let pair_addr = pair_listener.local_addr().expect("pair local addr");
+        let mut client_half = TcpStream::connect(pair_addr)
+            .await
+            .expect("connect loopback pair");
+        let (server_half, _) = pair_listener.accept().await.expect("accept loopback pair");
+
+        let writer_task = tokio::spawn(async move {
+            let flood = vec![b'A'; 128 * 1024];
+            let _ = client_half.write_all(&flood).await;
+            // Hold write half open without FIN/newline to prove reader does not wait for EOF.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let mut bounded_reader = BufReader::with_capacity(8 * 1024, server_half);
+        let mut line_buf = String::new();
+        let bounded_start = std::time::Instant::now();
+        let bounded_res = read_bounded_line_with_timeout(
+            &mut bounded_reader,
+            &mut line_buf,
+            Duration::from_secs(2),
+            MAX_REQUEST_LINE_BYTES,
+        )
+        .await;
+        assert!(
+            matches!(bounded_res, Err(AppError::SecurityViolation(_))),
+            "expected SecurityViolation for 128 KiB newlineless line, got {bounded_res:?}"
+        );
+        assert!(
+            line_buf.is_empty() && line_buf.capacity() == 0,
+            "bounded line reader must not allocate or populate target String past 16 KiB"
+        );
+        assert!(
+            bounded_start.elapsed() < Duration::from_secs(1),
+            "bounded line reader must reject immediately without waiting for timeout"
+        );
+        drop(bounded_reader);
+        writer_task.abort();
+
+        // 2. Live PcLanServer raw TCP attack: send 128 KiB of 'A' with NO '\n' (and no FIN)
+        //    and assert the server closes/rejects promptly while staying healthy for GET /api/status.
+        let db = Database::new_in_memory().expect("in-memory db");
+        let server = PcLanServer::new(db);
+        let status = server.start_on_ports(0, 0).await.expect("start server");
+        let base = format!("http://127.0.0.1:{}", status.http_port);
+
+        let mut raw_stream = TcpStream::connect(("127.0.0.1", status.http_port))
+            .await
+            .expect("connect raw TCP to live server");
+        let oversized = vec![b'A'; 128 * 1024];
+        let attack_start = std::time::Instant::now();
+
+        let write_outcome =
+            tokio::time::timeout(Duration::from_secs(2), raw_stream.write_all(&oversized))
+                .await
+                .expect("raw write of 128 KiB must not hang");
+        if write_outcome.is_ok() {
+            let mut resp_buf = [0u8; 512];
+            let read_outcome = tokio::time::timeout(
+                Duration::from_secs(2),
+                raw_stream.read(&mut resp_buf),
+            )
+            .await
+            .expect("server must close/reject newlineless 128 KiB line promptly without hitting 30s idle timeout");
+            match read_outcome {
+                Ok(0) | Err(_) => {}
+                Ok(n) => {
+                    let text = String::from_utf8_lossy(&resp_buf[..n]);
+                    assert!(
+                        text.starts_with("HTTP/1.1 4"),
+                        "unexpected non-4xx response for oversized newlineless line: {text}"
+                    );
+                }
+            }
+        }
+        let reject_elapsed = attack_start.elapsed();
+        assert!(
+            reject_elapsed < Duration::from_secs(2),
+            "live server must reject 128 KiB newlineless flood promptly, took {:?}",
+            reject_elapsed
+        );
+        drop(raw_stream);
+
+        // 3. Verify the live server remains completely healthy for a valid subsequent GET /api/status
+        let client = test_http_client();
+        let status_resp = client
+            .get(format!("{base}/api/status"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("subsequent GET /api/status after oversized line attack");
+        assert_eq!(status_resp.status().as_u16(), 200);
+        let status_json: Value = status_resp.json().await.expect("parse status json");
+        assert_eq!(status_json["httpPort"], status.http_port);
+        assert_eq!(status_json["protocolVersion"], PC_LAN_PROTOCOL_VERSION);
 
         server.stop().await;
     }

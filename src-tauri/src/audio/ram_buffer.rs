@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use tracing::warn;
 use uuid::Uuid;
@@ -387,20 +387,33 @@ impl CacheShared {
         }
     }
 
+    fn reap_finished_workers(&self) {
+        let mut finished = Vec::new();
+        {
+            let mut guard = self
+                .workers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut i = 0usize;
+            while i < guard.len() {
+                if guard[i].is_finished() {
+                    finished.push(guard.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        for done in finished {
+            let _ = done.join();
+        }
+    }
+
     fn track_worker(&self, handle: JoinHandle<()>) {
+        self.reap_finished_workers();
         let mut guard = self
             .workers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut i = 0usize;
-        while i < guard.len() {
-            if guard[i].is_finished() {
-                let done = guard.swap_remove(i);
-                let _ = done.join();
-            } else {
-                i += 1;
-            }
-        }
         guard.push(handle);
     }
 
@@ -512,6 +525,8 @@ impl RamTrackCache {
         } else {
             state.evict_for_space(0, false, true);
         }
+        drop(state);
+        self.inner.shared.reap_finished_workers();
     }
 
     /// Return the current normalized RAM preload budget in MiB (`0`, `256`, `512`, or `1024`).
@@ -774,9 +789,10 @@ impl RamTrackCache {
         self.inner.shared.lock_state().total_bytes
     }
 
-    /// Evict all cached tracks from RAM immediately.
+    /// Evict all cached tracks from RAM immediately and reap finished worker handles.
     pub fn clear(&self) {
         self.inner.shared.lock_state().clear_all();
+        self.inner.shared.reap_finished_workers();
     }
 
     fn build_handle(&self, token: String, filename: &str, bytes: u64) -> RamPreloadHandle {
@@ -1210,33 +1226,59 @@ fn write_payload_range_chunked(
     }
 }
 
+enum HeaderReadOutcome {
+    Complete(Vec<u8>, usize),
+    TooLarge,
+    Aborted,
+}
+
+fn read_http_request_headers(stream: &mut TcpStream) -> HeaderReadOutcome {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return HeaderReadOutcome::Aborted;
+        };
+        if remaining.is_zero() {
+            return HeaderReadOutcome::Aborted;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut tmp) {
+            Ok(0) => return HeaderReadOutcome::Aborted,
+            Ok(n) => {
+                let allowed = MAX_HTTP_HEADER_BYTES.saturating_sub(buf.len());
+                let take = n.min(allowed);
+                buf.extend_from_slice(&tmp[..take]);
+                if let Some(end) = find_header_end(&buf) {
+                    return HeaderReadOutcome::Complete(buf, end);
+                }
+                if buf.len() >= MAX_HTTP_HEADER_BYTES {
+                    return HeaderReadOutcome::TooLarge;
+                }
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return HeaderReadOutcome::Aborted,
+        }
+    }
+}
+
 fn handle_http_connection(mut stream: TcpStream, shared: Arc<CacheShared>) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
 
-    let mut buf = Vec::with_capacity(1024);
-    let mut tmp = [0u8; 1024];
-    let header_end = loop {
-        match stream.read(&mut tmp) {
-            Ok(0) => return,
-            Ok(n) => {
-                buf.extend_from_slice(&tmp[..n]);
-                if let Some(end) = find_header_end(&buf) {
-                    break end;
-                }
-                if buf.len() >= MAX_HTTP_HEADER_BYTES {
-                    let _ = write_simple_response(
-                        &mut stream,
-                        "431 Request Header Fields Too Large",
-                        &[],
-                    );
-                    return;
-                }
-            }
-            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return,
+    let (buf, header_end) = match read_http_request_headers(&mut stream) {
+        HeaderReadOutcome::Complete(buf, end) => (buf, end),
+        HeaderReadOutcome::TooLarge => {
+            let _ = write_simple_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                &[],
+            );
+            return;
         }
+        HeaderReadOutcome::Aborted => return,
     };
 
     let header_text = String::from_utf8_lossy(&buf[..header_end]);
@@ -1403,7 +1445,6 @@ fn handle_http_connection(mut stream: TcpStream, shared: Arc<CacheShared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
     use tempfile::tempdir;
 
     struct RawHttpResponse {
@@ -1884,5 +1925,64 @@ mod tests {
         let full_resp = send_http_request(&h.url, "GET", &[]);
         assert_eq!(full_resp.status_code, 200);
         assert_eq!(full_resp.body, big_bytes);
+    }
+
+    #[test]
+    fn ram_cache_clear_reaps_finished_worker_handles() {
+        let dir = tempdir().unwrap();
+        let track_a = dir.path().join("reap_a.flac");
+        let track_b = dir.path().join("reap_b.flac");
+        fs::write(&track_a, make_pattern_bytes(2048, 3)).unwrap();
+        fs::write(&track_b, make_pattern_bytes(2048, 9)).unwrap();
+
+        let cache = RamTrackCache::new(256).unwrap();
+        let handle = cache
+            .preload_file(&track_a)
+            .unwrap()
+            .expect("preload track_a");
+
+        // Spawn a background warm worker whose JoinHandle is tracked synchronously in `workers`.
+        cache.warm_lookahead_async(track_b);
+
+        // Wait until the warm worker completes while its JoinHandle still sits in `workers`.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (count, all_finished) = {
+                let guard = cache
+                    .inner
+                    .shared
+                    .workers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                (
+                    guard.len(),
+                    !guard.is_empty() && guard.iter().all(|h| h.is_finished()),
+                )
+            };
+            if count > 0 && all_finished {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for background worker to finish (count={count})"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Calling clear() must evict cached entries AND reap all finished worker JoinHandles.
+        cache.clear();
+        assert_eq!(cache.active_bytes(), 0);
+        let remaining_workers = cache
+            .inner
+            .shared
+            .workers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len();
+        assert_eq!(
+            remaining_workers, 0,
+            "RamTrackCache::clear() must reap finished worker handles"
+        );
+        assert_eq!(send_http_request(&handle.url, "GET", &[]).status_code, 404);
     }
 }

@@ -46,6 +46,8 @@ const CLOUD_STREAM_CACHE_TTL: Duration = Duration::from_secs(20 * 60);
 const STREAM_CLEANUP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const MAX_SHARE_LIST_DEPTH: usize = 3;
 const MAX_SHARE_PREVIEW_FILES: usize = 1000;
+const MAX_SHARE_META_CACHE_ENTRIES: usize = 128;
+const MAX_PAN_API_TEXT_BYTES: usize = 8 * 1024 * 1024;
 
 static SHAREID_RE: Lazy<Option<Regex>> =
     Lazy::new(|| Regex::new(r#""shareid"\s*:\s*"?(\d+)"?"#).ok());
@@ -555,6 +557,79 @@ fn normalize_randsk_cookie_value(raw: &str) -> String {
     }
 }
 
+fn insert_share_meta_into_map(
+    map: &mut HashMap<(String, String), CachedShareMeta>,
+    cache_key: (String, String),
+    meta: CachedShareMeta,
+    now: Instant,
+    ttl: Duration,
+    max_entries: usize,
+) {
+    map.retain(|_, v| now.saturating_duration_since(v.cached_at) < ttl);
+    map.remove(&cache_key);
+    while map.len() >= max_entries {
+        let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, v)| v.cached_at)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        map.remove(&oldest_key);
+    }
+    map.insert(cache_key, meta);
+}
+
+fn cache_share_meta(cache_key: (String, String), meta: CachedShareMeta) {
+    if let Ok(mut guard) = SHARE_META_CACHE.write() {
+        insert_share_meta_into_map(
+            &mut guard,
+            cache_key,
+            meta,
+            Instant::now(),
+            SHARE_PREVIEW_CACHE_TTL,
+            MAX_SHARE_META_CACHE_ENTRIES,
+        );
+    }
+}
+
+async fn read_bounded_http_text(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "response Content-Length ({len} bytes) exceeds limit ({max_bytes} bytes)"
+            ));
+        }
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(max_bytes).min(256 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+
+    loop {
+        let chunk_opt = tokio::time::timeout(Duration::from_secs(30), resp.chunk())
+            .await
+            .map_err(|_| "response stream chunk timed out".to_string())?
+            .map_err(|e| format!("response stream read error: {e}"))?;
+        let Some(chunk) = chunk_opt else {
+            break;
+        };
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("response body exceeded limit ({max_bytes} bytes)"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    Ok(String::from_utf8(buf)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
 /// Fetch & cache `bdstoken` for 10 minutes via official `/api/gettemplatevariable`.
 async fn fetch_bdstoken_cached(
     cookies: &HashMap<String, String>,
@@ -578,8 +653,7 @@ async fn fetch_bdstoken_cached(
         .await
         .map_err(|e| FastHttpError::FallbackDom(format!("gettemplatevariable failed: {e}")))?;
 
-    let text = resp
-        .text()
+    let text = read_bounded_http_text(resp, MAX_PAN_API_TEXT_BYTES)
         .await
         .map_err(|e| FastHttpError::FallbackDom(format!("gettemplatevariable read failed: {e}")))?;
     let json: Value = serde_json::from_str(&text)
@@ -658,8 +732,7 @@ async fn verify_share_pwd_http(
             .map_err(|e| FastHttpError::FallbackDom(format!("share/verify network: {e}")))?;
 
         let resp_headers = resp.headers().clone();
-        let text = resp
-            .text()
+        let text = read_bounded_http_text(resp, MAX_PAN_API_TEXT_BYTES)
             .await
             .map_err(|e| FastHttpError::FallbackDom(format!("share/verify read: {e}")))?;
         let json: Value = serde_json::from_str(&text)
@@ -930,8 +1003,7 @@ async fn fetch_share_list_page_http(
         .await
         .map_err(|e| FastHttpError::FallbackDom(format!("share/list network: {e}")))?;
 
-    let text = resp
-        .text()
+    let text = read_bounded_http_text(resp, MAX_PAN_API_TEXT_BYTES)
         .await
         .map_err(|e| FastHttpError::FallbackDom(format!("share/list read: {e}")))?;
     let json: Value = serde_json::from_str(&text)
@@ -1038,8 +1110,7 @@ async fn fetch_share_wxlist_http(
         .await
         .map_err(|e| FastHttpError::FallbackDom(format!("share/wxlist network: {e}")))?;
 
-    let text = resp
-        .text()
+    let text = read_bounded_http_text(resp, MAX_PAN_API_TEXT_BYTES)
         .await
         .map_err(|e| FastHttpError::FallbackDom(format!("share/wxlist read: {e}")))?;
     parse_share_wxlist_json(&text)
@@ -1094,9 +1165,7 @@ async fn resolve_share_meta_http(
                 root_entries: wx_entries,
                 cached_at: Instant::now(),
             };
-            if let Ok(mut guard) = SHARE_META_CACHE.write() {
-                guard.insert(cache_key, meta.clone());
-            }
+            cache_share_meta(cache_key, meta.clone());
             return Ok(meta);
         }
         return Err(FastHttpError::FallbackDom(
@@ -1146,9 +1215,7 @@ async fn resolve_share_meta_http(
                     root_entries: wx_entries,
                     cached_at: Instant::now(),
                 };
-                if let Ok(mut guard) = SHARE_META_CACHE.write() {
-                    guard.insert(cache_key, meta.clone());
-                }
+                cache_share_meta(cache_key, meta.clone());
                 return Ok(meta);
             }
         }
@@ -1161,8 +1228,7 @@ async fn resolve_share_meta_http(
         randsk = extract_bdclnd_from_headers(resp.headers());
     }
 
-    let html = resp
-        .text()
+    let html = read_bounded_http_text(resp, MAX_PAN_API_TEXT_BYTES)
         .await
         .map_err(|e| FastHttpError::FallbackDom(format!("read share html: {e}")))?;
 
@@ -1352,9 +1418,7 @@ async fn resolve_share_meta_http(
         cached_at: Instant::now(),
     };
 
-    if let Ok(mut guard) = SHARE_META_CACHE.write() {
-        guard.insert(cache_key, meta.clone());
-    }
+    cache_share_meta(cache_key, meta.clone());
 
     Ok(meta)
 }
@@ -1614,11 +1678,24 @@ pub async fn list_share_files_http(
     };
 
     if let Ok(mut guard) = SHARE_PREVIEW_CACHE.write() {
+        let now = Instant::now();
+        guard.retain(|_, v| now.saturating_duration_since(v.cached_at) < SHARE_PREVIEW_CACHE_TTL);
+        guard.remove(&cache_key);
+        while guard.len() >= MAX_SHARE_META_CACHE_ENTRIES {
+            let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.cached_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            guard.remove(&oldest_key);
+        }
         guard.insert(
             cache_key,
             CachedSharePreview {
                 preview: preview.clone(),
-                cached_at: Instant::now(),
+                cached_at: now,
             },
         );
     }
@@ -1685,8 +1762,7 @@ async fn execute_http_share_transfer(
         .await
         .map_err(|e| FastHttpError::FallbackDom(format!("share/transfer network: {e}")))?;
 
-    let text = resp
-        .text()
+    let text = read_bounded_http_text(resp, MAX_PAN_API_TEXT_BYTES)
         .await
         .map_err(|e| FastHttpError::FallbackDom(format!("share/transfer read: {e}")))?;
     let json: Value = serde_json::from_str(&text)
@@ -3087,5 +3163,163 @@ mod tests {
         assert_eq!(uk, "1103733552460");
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].fs_id, 1234);
+    }
+
+    fn make_test_share_meta(idx: usize, cached_at: Instant) -> CachedShareMeta {
+        CachedShareMeta {
+            share_id: format!("sid_{idx}"),
+            uk: format!("uk_{idx}"),
+            surl: format!("surl_{idx}"),
+            share_path: format!("/s/1surl_{idx}"),
+            randsk: None,
+            root_entries: Vec::new(),
+            cached_at,
+        }
+    }
+
+    #[test]
+    fn share_meta_cache_evicts_expired_and_enforces_max_entries() {
+        // 1. Deterministic TTL pruning & oldest-entry eviction using synthetic timestamps.
+        let mut map: HashMap<(String, String), CachedShareMeta> = HashMap::new();
+        let base = Instant::now();
+        let expired_key = (
+            "https://pan.baidu.com/s/1expired".to_string(),
+            "0000".to_string(),
+        );
+        map.insert(expired_key.clone(), make_test_share_meta(9999, base));
+
+        let now = base + SHARE_PREVIEW_CACHE_TTL + Duration::from_secs(5);
+        for i in 0..140usize {
+            let key = (format!("https://pan.baidu.com/s/1k{i}"), String::new());
+            let ts = now + Duration::from_millis(i as u64);
+            insert_share_meta_into_map(
+                &mut map,
+                key,
+                make_test_share_meta(i, ts),
+                ts,
+                SHARE_PREVIEW_CACHE_TTL,
+                MAX_SHARE_META_CACHE_ENTRIES,
+            );
+        }
+
+        assert!(
+            !map.contains_key(&expired_key),
+            "expired TTL entry must be pruned on insert"
+        );
+        assert_eq!(map.len(), MAX_SHARE_META_CACHE_ENTRIES);
+        for evicted in 0..12usize {
+            let k = (format!("https://pan.baidu.com/s/1k{evicted}"), String::new());
+            assert!(
+                !map.contains_key(&k),
+                "oldest entry #{evicted} must be evicted"
+            );
+        }
+        for retained in 12..140usize {
+            let k = (format!("https://pan.baidu.com/s/1k{retained}"), String::new());
+            assert!(
+                map.contains_key(&k),
+                "newest entry #{retained} must be retained"
+            );
+        }
+
+        // 2. Live global `SHARE_META_CACHE` via `cache_share_meta`.
+        if let Ok(mut guard) = SHARE_META_CACHE.write() {
+            guard.clear();
+            if let Some(expired_ts) =
+                Instant::now().checked_sub(SHARE_PREVIEW_CACHE_TTL + Duration::from_secs(10))
+            {
+                guard.insert(expired_key.clone(), make_test_share_meta(8888, expired_ts));
+            }
+        }
+
+        let start_ts = Instant::now()
+            .checked_sub(Duration::from_millis(200))
+            .unwrap_or_else(Instant::now);
+        for i in 0..140usize {
+            let key = (format!("https://pan.baidu.com/s/1live{i}"), String::new());
+            let ts = start_ts + Duration::from_millis(i as u64);
+            cache_share_meta(key, make_test_share_meta(i, ts));
+        }
+
+        let guard = SHARE_META_CACHE.read().unwrap();
+        assert!(!guard.contains_key(&expired_key));
+        assert!(guard.len() <= MAX_SHARE_META_CACHE_ENTRIES);
+        assert_eq!(guard.len(), MAX_SHARE_META_CACHE_ENTRIES);
+        assert!(
+            !guard.contains_key(&("https://pan.baidu.com/s/1live0".to_string(), String::new())),
+            "oldest live cache entry must be evicted"
+        );
+        assert!(
+            guard.contains_key(&("https://pan.baidu.com/s/1live139".to_string(), String::new())),
+            "newest live cache entry must remain cached"
+        );
+        drop(guard);
+
+        if let Ok(mut guard) = SHARE_META_CACHE.write() {
+            guard.clear();
+        }
+    }
+
+    #[tokio::test]
+    async fn read_bounded_http_text_rejects_oversized_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 1024];
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                if first.contains("/ok") {
+                    let body = r#"{"errno":0}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    if sock.write_all(hdr.as_bytes()).await.is_ok() {
+                        let chunk = vec![b'x'; 512];
+                        let len_line = format!("{:x}\r\n", chunk.len());
+                        for _ in 0..16 {
+                            if sock.write_all(len_line.as_bytes()).await.is_err()
+                                || sock.write_all(&chunk).await.is_err()
+                                || sock.write_all(b"\r\n").await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        let _ = sock.write_all(b"0\r\n\r\n").await;
+                    }
+                }
+                let _ = sock.flush().await;
+            }
+        });
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let ok_resp = client.get(format!("http://{addr}/ok")).send().await.unwrap();
+        let ok_text = read_bounded_http_text(ok_resp, 1024).await.unwrap();
+        assert_eq!(ok_text, r#"{"errno":0}"#);
+
+        let big_resp = client
+            .get(format!("http://{addr}/oversized"))
+            .send()
+            .await
+            .unwrap();
+        assert!(read_bounded_http_text(big_resp, 1024).await.is_err());
+
+        let _ = server.await;
     }
 }

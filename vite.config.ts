@@ -31,5 +31,28 @@ export default defineConfig({
     target: ["es2022", "chrome105", "safari13"],
     minify: !process.env.TAURI_ENV_DEBUG ? "esbuild" : false,
     sourcemap: !!process.env.TAURI_ENV_DEBUG,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const norm = id.replace(/\\/g, "/");
+          if (
+            norm.includes("/node_modules/react/") ||
+            norm.includes("/node_modules/react-dom/") ||
+            norm.includes("/node_modules/scheduler/") ||
+            norm.includes("/node_modules/zustand/") ||
+            norm.includes("/node_modules/use-sync-external-store/")
+          ) {
+            return "react-vendor";
+          }
+          if (norm.includes("/node_modules/lucide-react/")) {
+            return "lucide-icons";
+          }
+          if (norm.includes("/node_modules/@tauri-apps/")) {
+            return "tauri-vendor";
+          }
+          return undefined;
+        },
+      },
+    },
   },
 });

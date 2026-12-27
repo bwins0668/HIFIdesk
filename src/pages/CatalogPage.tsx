@@ -1302,7 +1302,7 @@ export const CatalogPage: React.FC = () => {
   return (
     <div className="min-h-full flex flex-col">
       {/* Top Sticky Search & Sync Header */}
-      <header className="sticky top-0 z-20 bg-[#0C0D10]/[0.97] shadow-[0_8px_24px_rgba(0,0,0,0.45)] border-b border-white/[0.07] px-6 py-3.5">
+      <header className="sticky top-0 z-20 bg-[#0C0D10] shadow-[0_8px_24px_rgba(0,0,0,0.45)] border-b border-white/[0.07] px-6 py-3.5">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3.5">
           {/* History Controls + Section Title / Label Breadcrumb */}
           <div className="flex items-center gap-2.5 min-w-0">

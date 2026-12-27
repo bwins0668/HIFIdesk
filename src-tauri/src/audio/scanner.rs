@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -21,8 +21,7 @@ use tracing::{debug, warn};
 use walkdir::WalkDir;
 
 use crate::audio::cue::{
-    decode_cue_bytes, parse_cue_file_with_duration_resolver, parse_cue_str,
-    parse_valid_release_year, CueSheet,
+    decode_cue_bytes, finalize_track_timings, parse_cue_str, parse_valid_release_year, CueSheet,
 };
 use crate::audio::mpv::{dsd_tier_label, AudioService};
 use crate::audio::parallel_scan::{parallel_probe_uncached_files, LibraryPruneResult};
@@ -50,6 +49,7 @@ const COVER_SUBDIR_NAMES: &[&str] = &[
 const COVER_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
 const MIN_FALLBACK_IMAGE_BYTES: u64 = 5 * 1024;
 pub const APPLEDOUBLE_MAGIC: [u8; 4] = [0x00, 0x05, 0x16, 0x07];
+const SCAN_DIR_RULE_EPOCH: i64 = 1;
 
 #[derive(Debug, Clone)]
 pub struct AudioFileMeta {
@@ -199,6 +199,66 @@ pub fn has_appledouble_magic(path: &Path) -> bool {
     };
     let mut magic = [0u8; 4];
     f.read_exact(&mut magic).is_ok() && magic == APPLEDOUBLE_MAGIC
+}
+
+/// Fast size/prefix gate determining whether a discovered file could plausibly carry a
+/// macOS AppleDouble (`00 05 16 07`) header and therefore warrants `has_appledouble_magic`.
+///
+/// Normal `.cue` sheets (`> 128 B`) and normal audio files (`> 4 KiB`) avoid `File::open`
+/// entirely during Phase 1 discovery; renamed `> 128 B` AppleDouble `.cue` files are filtered
+/// in-memory after `fs::read` in Phase 2 with zero extra syscalls.
+pub(crate) fn may_have_appledouble_header(path: &Path, file_len: u64, is_cue: bool) -> bool {
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.trim().starts_with("._"))
+    {
+        return true;
+    }
+    if file_len < 4 {
+        return false;
+    }
+    if is_cue {
+        file_len <= 128
+    } else {
+        file_len <= 4096
+    }
+}
+
+fn parse_cue_file_skip_appledouble<F>(
+    cue_path: &Path,
+    mut resolve_duration: F,
+) -> AppResult<Option<CueSheet>>
+where
+    F: FnMut(&Path) -> Option<f64>,
+{
+    let raw_bytes = fs::read(cue_path).map_err(|e| {
+        AppError::Io(format!(
+            "Failed to read CUE file '{}': {}",
+            cue_path.display(),
+            e
+        ))
+    })?;
+    if raw_bytes.len() >= 4 && raw_bytes[..4] == APPLEDOUBLE_MAGIC {
+        debug!(
+            "Skipping AppleDouble junk CUE file '{}'",
+            cue_path.display()
+        );
+        return Ok(None);
+    }
+    let content = decode_cue_bytes(&raw_bytes);
+    let cue_dir = cue_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut sheet = parse_cue_str(&content, cue_path, cue_dir)?;
+
+    let mut duration_cache: HashMap<PathBuf, Option<f64>> = HashMap::new();
+    for file in &sheet.referenced_files {
+        if !duration_cache.contains_key(file) {
+            let dur = resolve_duration(file);
+            duration_cache.insert(file.clone(), dur);
+        }
+    }
+    finalize_track_timings(&mut sheet.tracks, &duration_cache);
+    Ok(Some(sheet))
 }
 
 pub fn is_ignorable_junk_file(path: &Path) -> bool {
@@ -1216,6 +1276,8 @@ pub struct LibraryService {
     app_handle: Arc<RwLock<Option<AppHandle>>>,
     cancel_flag: Arc<AtomicBool>,
     scanning_flag: Arc<AtomicBool>,
+    last_scan_loaded_probe_rows: Arc<AtomicUsize>,
+    last_scan_skipped_dirs: Arc<AtomicUsize>,
 }
 
 struct ScanProgressGuard<'a> {
@@ -1263,6 +1325,8 @@ impl LibraryService {
             app_handle: Arc::new(RwLock::new(None)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             scanning_flag: Arc::new(AtomicBool::new(false)),
+            last_scan_loaded_probe_rows: Arc::new(AtomicUsize::new(0)),
+            last_scan_skipped_dirs: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -1273,6 +1337,8 @@ impl LibraryService {
             app_handle: Arc::new(RwLock::new(None)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             scanning_flag: Arc::new(AtomicBool::new(false)),
+            last_scan_loaded_probe_rows: Arc::new(AtomicUsize::new(0)),
+            last_scan_skipped_dirs: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -1284,33 +1350,62 @@ impl LibraryService {
         self.scanning_flag.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
+    pub(crate) fn last_scan_loaded_probe_rows(&self) -> usize {
+        self.last_scan_loaded_probe_rows.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_scan_skipped_dirs(&self) -> usize {
+        self.last_scan_skipped_dirs.load(Ordering::Relaxed)
+    }
+
     /// Prune local albums whose folders no longer exist on disk and tracks whose
-    /// audio files were deleted externally, cleaning up cached cover art as needed.
+    /// audio files or `.cue` sheets were deleted externally, cleaning up cached cover art as needed.
     pub fn prune_missing_entries(&self) -> AppResult<LibraryPruneResult> {
         let albums = self.db.list_local_albums(None, None, false)?;
         let mut result = LibraryPruneResult::default();
+        let mut removed_album_ids: Vec<String> = Vec::new();
 
         for album in albums {
             if !Path::new(&album.folder_path).is_dir() {
                 self.cleanup_album_cover_cache(&album.id, album.cover_path.as_deref());
                 self.db.delete_local_album(&album.id)?;
+                removed_album_ids.push(album.id);
                 result.removed_albums = result.removed_albums.saturating_add(1);
                 result.removed_tracks = result.removed_tracks.saturating_add(album.track_count);
                 continue;
             }
 
             let tracks = self.db.get_album_tracks(&album.id)?;
+            if tracks.is_empty() {
+                self.cleanup_album_cover_cache(&album.id, album.cover_path.as_deref());
+                self.db.delete_local_album(&album.id)?;
+                removed_album_ids.push(album.id);
+                result.removed_albums = result.removed_albums.saturating_add(1);
+                continue;
+            }
+
             for track in tracks {
-                if !Path::new(&track.file_path).is_file() {
+                let cue_missing = track.cue_path.as_deref().is_some_and(|raw_cp| {
+                    let cp = raw_cp.trim();
+                    !cp.is_empty() && !cp.starts_with("sacd-iso://") && !Path::new(cp).is_file()
+                });
+                if !Path::new(&track.file_path).is_file() || cue_missing {
                     if let Some((_, album_removed)) = self.db.delete_local_track(&track.id)? {
                         result.removed_tracks = result.removed_tracks.saturating_add(1);
                         if album_removed {
                             self.cleanup_album_cover_cache(&album.id, album.cover_path.as_deref());
+                            removed_album_ids.push(album.id.clone());
                             result.removed_albums = result.removed_albums.saturating_add(1);
                         }
                     }
                 }
             }
+        }
+
+        if !removed_album_ids.is_empty() {
+            let _ = self.db.delete_scan_dir_cache_by_album_ids(&removed_album_ids);
         }
 
         Ok(result)
@@ -1356,7 +1451,10 @@ impl LibraryService {
 
         let scanned_dirs = roots.len() as u32;
         if !roots.is_empty() {
-            self.scan_roots_with_progress(&roots, true)?;
+            let (_, cancelled) = self.scan_roots_with_progress(&roots, true, true)?;
+            if !cancelled && !self.cancel_flag.load(Ordering::Relaxed) {
+                let _ = self.prune_missing_entries();
+            }
         }
 
         let (albums_count, tracks_count) = self.db.count_library()?;
@@ -1391,7 +1489,7 @@ impl LibraryService {
             self.db.save_settings(&settings)?;
         }
 
-        let scanned = self.scan_roots_with_progress(&[path], true)?;
+        let (scanned, _) = self.scan_roots_with_progress(&[path], true, true)?;
         let tracks_count: u32 = scanned.iter().map(|a| a.track_count).sum();
         Ok(LibraryScanSummary {
             albums_count: scanned.len() as u32,
@@ -1409,7 +1507,8 @@ impl LibraryService {
                 folder.display()
             )));
         }
-        self.scan_roots_with_progress(&[folder.to_path_buf()], false)
+        let (scanned, _) = self.scan_roots_with_progress(&[folder.to_path_buf()], false, false)?;
+        Ok(scanned)
     }
 
     fn flush_probe_cache_upserts(&self, pending: HashMap<String, (u64, i64, String)>) {
@@ -1425,20 +1524,36 @@ impl LibraryService {
         }
     }
 
+    fn flush_dir_cache_upserts(&self, pending: Vec<(String, String, String, i64)>) {
+        if pending.is_empty() {
+            return;
+        }
+        if let Err(err) = self.db.upsert_scan_dir_cache_batch(&pending) {
+            warn!(
+                "Failed persisting scan directory fingerprint cache batch: {}",
+                err
+            );
+        }
+    }
+
     fn scan_roots_with_progress(
         &self,
         roots: &[PathBuf],
         emit_events: bool,
-    ) -> AppResult<Vec<LocalAlbum>> {
+        allow_dir_short_circuit: bool,
+    ) -> AppResult<(Vec<LocalAlbum>, bool)> {
         const PREPROBE_BATCH_TARGET: usize = 40;
         const PREPROBE_LOOKAHEAD_DIRS: usize = 32;
         const PREPROBE_MIN_PARALLEL: usize = 8;
         const PREPROBE_WORKERS: usize = 4;
 
         let mut progress_guard = ScanProgressGuard::new(self, emit_events);
+        self.last_scan_loaded_probe_rows.store(0, Ordering::Relaxed);
+        self.last_scan_skipped_dirs.store(0, Ordering::Relaxed);
 
-        let mut persistent_cache = self.db.load_local_probe_cache_map().unwrap_or_default();
         let mut pending_cache_upserts: HashMap<String, (u64, i64, String)> = HashMap::new();
+        let mut pending_dir_cache_upserts: Vec<(String, String, String, i64)> = Vec::new();
+        let mut stale_dir_cache_album_ids: Vec<String> = Vec::new();
 
         if emit_events {
             let first_label = roots
@@ -1461,9 +1576,15 @@ impl LibraryService {
             });
         }
 
-        // Phase 1: Discover all candidate album folders, CUE sheets, audio files, and SACD ISO images.
+        // Phase 1: Discover all candidate album folders, CUE sheets, audio files, SACD ISO images,
+        // and cover artwork metadata in one pass without redundant `stat()` or random `File::open`.
         let mut dir_entries: BTreeMap<PathBuf, (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>)> =
             BTreeMap::new();
+        let mut file_meta_sigs: HashMap<PathBuf, FileMetaSig> = HashMap::new();
+        let mut walked_dirs: HashSet<PathBuf> = HashSet::new();
+        let mut dir_cover_images: HashMap<PathBuf, Vec<CoverSigEntry>> = HashMap::new();
+        let mut cover_subdirs_of: HashMap<PathBuf, Vec<(String, PathBuf)>> = HashMap::new();
+        let mut nested_cover_subdirs_of: HashMap<PathBuf, Vec<(String, PathBuf)>> = HashMap::new();
         let mut discovered_files: u32 = 0;
         let mut last_discover_emit = Instant::now() - Duration::from_millis(200);
         let mut cancelled = false;
@@ -1498,18 +1619,61 @@ impl LibraryService {
                     cancelled = true;
                     break 'discover;
                 }
+                let file_type = entry.file_type();
                 let path = entry.path();
-                if !path.is_file() {
+                if file_type.is_dir() {
+                    walked_dirs.insert(path.to_path_buf());
+                    if entry.depth() > 0 {
+                        if let (Some(parent), Some(dir_name)) =
+                            (path.parent(), path.file_name().and_then(|n| n.to_str()))
+                        {
+                            if COVER_SUBDIR_NAMES
+                                .iter()
+                                .any(|cand| cand.eq_ignore_ascii_case(dir_name))
+                            {
+                                cover_subdirs_of
+                                    .entry(parent.to_path_buf())
+                                    .or_default()
+                                    .push((dir_name.to_ascii_lowercase(), path.to_path_buf()));
+                            }
+                            if parent
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|pname| {
+                                    COVER_SUBDIR_NAMES
+                                        .iter()
+                                        .any(|cand| cand.eq_ignore_ascii_case(pname))
+                                })
+                            {
+                                nested_cover_subdirs_of
+                                    .entry(parent.to_path_buf())
+                                    .or_default()
+                                    .push((dir_name.to_ascii_lowercase(), path.to_path_buf()));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if !file_type.is_file() && !path.is_file() {
                     continue;
                 }
                 let Some(parent) = path.parent() else {
                     continue;
                 };
                 if is_cue_file(path) {
-                    let check_magic = entry.metadata().map(|m| m.len() <= 262_144).unwrap_or(true);
+                    let meta_sig = entry
+                        .metadata()
+                        .ok()
+                        .map(|m| file_meta_sig_from_metadata(&m));
+                    let check_magic = meta_sig
+                        .map(|s| may_have_appledouble_header(path, s.size_bytes, true))
+                        .unwrap_or(true);
                     if check_magic && has_appledouble_magic(path) {
                         debug!("Skipping AppleDouble junk CUE file '{}'", path.display());
                         continue;
+                    }
+                    if let Some(sig) = meta_sig.or_else(|| file_meta_sig(path)) {
+                        file_meta_sigs.insert(path.to_path_buf(), sig);
                     }
                     dir_entries
                         .entry(parent.to_path_buf())
@@ -1523,6 +1687,14 @@ impl LibraryService {
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("iso"))
                 {
                     if crate::audio::sacd_iso::is_sacd_iso_file(path) {
+                        if let Some(sig) = entry
+                            .metadata()
+                            .ok()
+                            .map(|m| file_meta_sig_from_metadata(&m))
+                            .or_else(|| file_meta_sig(path))
+                        {
+                            file_meta_sigs.insert(path.to_path_buf(), sig);
+                        }
                         dir_entries
                             .entry(parent.to_path_buf())
                             .or_default()
@@ -1531,11 +1703,19 @@ impl LibraryService {
                         discovered_files = discovered_files.saturating_add(1);
                     }
                 } else if is_supported_audio_file(path) {
-                    // AppleDouble sidecar metadata forks are tiny (< 256 KiB); skip opening huge FLAC/DSD files during discovery.
-                    let check_magic = entry.metadata().map(|m| m.len() <= 262_144).unwrap_or(false);
+                    let meta_sig = entry
+                        .metadata()
+                        .ok()
+                        .map(|m| file_meta_sig_from_metadata(&m));
+                    let check_magic = meta_sig
+                        .map(|s| may_have_appledouble_header(path, s.size_bytes, false))
+                        .unwrap_or(false);
                     if check_magic && has_appledouble_magic(path) {
                         debug!("Skipping AppleDouble junk audio file '{}'", path.display());
                         continue;
+                    }
+                    if let Some(sig) = meta_sig.or_else(|| file_meta_sig(path)) {
+                        file_meta_sigs.insert(path.to_path_buf(), sig);
                     }
                     dir_entries
                         .entry(parent.to_path_buf())
@@ -1543,6 +1723,22 @@ impl LibraryService {
                         .1
                         .push(path.to_path_buf());
                     discovered_files = discovered_files.saturating_add(1);
+                } else if is_cover_image_ext(path) {
+                    if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
+                        if !is_junk_filename(fname) {
+                            if let Some(sig) = entry
+                                .metadata()
+                                .ok()
+                                .map(|m| file_meta_sig_from_metadata(&m))
+                                .or_else(|| file_meta_sig(path))
+                            {
+                                dir_cover_images
+                                    .entry(parent.to_path_buf())
+                                    .or_default()
+                                    .push((fname.to_ascii_lowercase(), sig));
+                            }
+                        }
+                    }
                 }
 
                 if emit_events && last_discover_emit.elapsed() >= Duration::from_millis(100) {
@@ -1571,6 +1767,7 @@ impl LibraryService {
 
         if cancelled {
             self.flush_probe_cache_upserts(pending_cache_upserts);
+            self.flush_dir_cache_upserts(pending_dir_cache_upserts);
             if emit_events {
                 self.emit_scan_progress(&LibraryScanProgressEvent {
                     running: false,
@@ -1587,47 +1784,228 @@ impl LibraryService {
                 });
                 progress_guard.finished = true;
             }
-            return Ok(Vec::new());
+            return Ok((Vec::new(), true));
         }
 
-        // Phase 2: Index every discovered album directory with parallel batch pre-probing,
-        // determinate file progress & ETA.
-        let ordered_dirs: Vec<(PathBuf, Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>)> = dir_entries
-            .into_iter()
-            .map(|(album_dir, (mut cue_files, mut audio_files, mut sacd_iso_files))| {
-                cue_files.sort();
-                audio_files.sort();
-                sacd_iso_files.sort();
-                (album_dir, cue_files, audio_files, sacd_iso_files)
-            })
+        // Phase 2: Index discovered album directories using directory-level fingerprint
+        // short-circuiting, lazy on-demand `local_file_probe_cache` loading, and parallel
+        // pre-probing for dirty/new directories only.
+        let mut ordered_dirs: Vec<(PathBuf, Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>)> =
+            dir_entries
+                .into_iter()
+                .map(|(album_dir, (mut cue_files, mut audio_files, mut sacd_iso_files))| {
+                    cue_files.sort();
+                    cue_files.dedup();
+                    audio_files.sort();
+                    audio_files.dedup();
+                    sacd_iso_files.sort();
+                    sacd_iso_files.dedup();
+                    (album_dir, cue_files, audio_files, sacd_iso_files)
+                })
+                .collect();
+
+        let dir_keys: Vec<String> = ordered_dirs
+            .iter()
+            .map(|(album_dir, _, _, _)| normalize_path_key(album_dir))
             .collect();
 
         // Pre-collect globally CUE-claimed backing image files across all discovered directories
         // so a single-file album image is NEVER indexed a second time alongside its split virtual
         // CUE tracks (even when `.cue` and its backing image sit in different scanned folders).
+        // Also filters renamed >128 B AppleDouble `.cue` files in-memory with zero extra syscalls
+        // and records CUE-referenced backing paths (including cross-directory backing signatures).
         let mut global_cue_claimed_keys: HashSet<String> = HashSet::new();
-        for (cue_dir, cue_files, _, _) in &ordered_dirs {
-            for cue_path in cue_files {
+        let mut claimed_parent_dir_keys: HashSet<String> = HashSet::new();
+        let mut cue_referenced_paths_by_dir: Vec<Vec<PathBuf>> =
+            vec![Vec::new(); ordered_dirs.len()];
+        let mut cue_external_backing_by_dir: Vec<Vec<(String, FileMetaSig)>> =
+            vec![Vec::new(); ordered_dirs.len()];
+
+        for (dir_idx, (cue_dir, cue_files, _, _)) in ordered_dirs.iter_mut().enumerate() {
+            let cue_dir_key = &dir_keys[dir_idx];
+            let mut valid_cues: Vec<PathBuf> = Vec::with_capacity(cue_files.len());
+            let mut dir_seen_refs: HashSet<String> = HashSet::new();
+
+            for cue_path in cue_files.iter() {
                 if let Ok(raw_bytes) = fs::read(cue_path) {
-                    let text = crate::audio::cue::decode_cue_bytes(&raw_bytes);
-                    if let Ok(sheet) = crate::audio::cue::parse_cue_str(&text, cue_path, cue_dir) {
+                    if raw_bytes.len() >= 4 && raw_bytes[..4] == APPLEDOUBLE_MAGIC {
+                        debug!(
+                            "Skipping renamed AppleDouble junk CUE file '{}'",
+                            cue_path.display()
+                        );
+                        continue;
+                    }
+                    valid_cues.push(cue_path.clone());
+                    let text = decode_cue_bytes(&raw_bytes);
+                    if let Ok(sheet) = parse_cue_str(&text, cue_path, cue_dir) {
                         let any_exists = sheet.tracks.iter().any(|t| t.audio_file.is_file());
                         if any_exists {
-                            for f in &sheet.referenced_files {
-                                if f.is_file() {
-                                    global_cue_claimed_keys.insert(normalize_path_key(f));
+                            let all_refs = sheet
+                                .referenced_files
+                                .iter()
+                                .chain(sheet.tracks.iter().map(|t| &t.audio_file));
+                            for f in all_refs {
+                                if !f.is_file() {
+                                    continue;
                                 }
-                            }
-                            for t in &sheet.tracks {
-                                if t.audio_file.is_file() {
-                                    global_cue_claimed_keys.insert(normalize_path_key(&t.audio_file));
+                                let norm_key = normalize_path_key(f);
+                                global_cue_claimed_keys.insert(norm_key.clone());
+                                if let Some(parent) = f.parent() {
+                                    claimed_parent_dir_keys.insert(normalize_path_key(parent));
+                                }
+                                if let Ok(canon_f) = fs::canonicalize(f) {
+                                    if let Some(canon_parent) = canon_f.parent() {
+                                        claimed_parent_dir_keys
+                                            .insert(normalize_path_key(canon_parent));
+                                    }
+                                }
+                                if dir_seen_refs.insert(norm_key.clone()) {
+                                    cue_referenced_paths_by_dir[dir_idx].push(f.clone());
+                                    let is_external = f
+                                        .parent()
+                                        .map(normalize_path_key)
+                                        .as_deref()
+                                        != Some(cue_dir_key.as_str());
+                                    if is_external {
+                                        let sig = file_meta_sigs
+                                            .get(f)
+                                            .copied()
+                                            .or_else(|| file_meta_sig(f))
+                                            .unwrap_or_default();
+                                        cue_external_backing_by_dir[dir_idx].push((norm_key, sig));
+                                    }
                                 }
                             }
                         }
                     }
+                } else {
+                    valid_cues.push(cue_path.clone());
+                }
+            }
+            *cue_files = valid_cues;
+        }
+
+        let (existing_albums_by_dir, dir_cache_map) = if allow_dir_short_circuit {
+            let ordered_canon_keys: HashSet<&str> = dir_keys.iter().map(String::as_str).collect();
+            let ordered_lex_keys: HashSet<String> = ordered_dirs
+                .iter()
+                .map(|(d, _, _, _)| lexical_normalize_path_key(d))
+                .collect();
+            let existing: HashMap<String, LocalAlbum> = self
+                .db
+                .list_local_albums(None, None, false)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|alb| {
+                    let p = Path::new(&alb.folder_path);
+                    let lex = lexical_normalize_path_key(p);
+                    if ordered_canon_keys.contains(lex.as_str()) {
+                        Some((lex, alb))
+                    } else if ordered_lex_keys.contains(&lex) || lex.contains('~') {
+                        Some((normalize_path_key(p), alb))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let cache = self.db.load_scan_dir_cache_map().unwrap_or_default();
+            (existing, cache)
+        } else {
+            (HashMap::new(), HashMap::new())
+        };
+
+        let mut fingerprints: Vec<String> = Vec::with_capacity(ordered_dirs.len());
+        let mut unchanged_albums: Vec<Option<LocalAlbum>> = Vec::with_capacity(ordered_dirs.len());
+        let mut dirty_indices: Vec<usize> = Vec::new();
+
+        for (dir_idx, (album_dir, cue_files, audio_files, sacd_iso_files)) in
+            ordered_dirs.iter().enumerate()
+        {
+            let dir_key = &dir_keys[dir_idx];
+            let cover_sigs = collect_cover_signatures_for_album(
+                album_dir,
+                Some(&walked_dirs),
+                &dir_cover_images,
+                &cover_subdirs_of,
+                &nested_cover_subdirs_of,
+            );
+            let dir_has_claimed_audio = claimed_parent_dir_keys.contains(dir_key);
+            let fp = compute_scan_dir_fingerprint(
+                cue_files,
+                audio_files,
+                sacd_iso_files,
+                &file_meta_sigs,
+                dir_has_claimed_audio,
+                &global_cue_claimed_keys,
+                &cue_external_backing_by_dir[dir_idx],
+                &cover_sigs,
+            );
+
+            let unchanged = if allow_dir_short_circuit {
+                dir_cache_map
+                    .get(dir_key)
+                    .and_then(|(cached_album_id, cached_fp, cached_epoch)| {
+                        if *cached_epoch != SCAN_DIR_RULE_EPOCH || cached_fp != &fp {
+                            return None;
+                        }
+                        let existing_alb = existing_albums_by_dir.get(dir_key)?;
+                        if existing_alb.id != *cached_album_id || existing_alb.track_count == 0 {
+                            return None;
+                        }
+                        if let Some(cp) = existing_alb
+                            .cover_path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if !Path::new(cp).is_file() {
+                                return None;
+                            }
+                        }
+                        Some(existing_alb.clone())
+                    })
+            } else {
+                None
+            };
+
+            if unchanged.is_none() {
+                dirty_indices.push(dir_idx);
+            }
+            fingerprints.push(fp);
+            unchanged_albums.push(unchanged);
+        }
+
+        let skipped_dirs = ordered_dirs.len().saturating_sub(dirty_indices.len());
+        let mut dirty_path_set: HashSet<String> = HashSet::new();
+        let mut dirty_paths: Vec<String> = Vec::new();
+        for &dir_idx in &dirty_indices {
+            let (_, _, audio_files, _) = &ordered_dirs[dir_idx];
+            for audio_path in audio_files {
+                let key = normalize_path_key(audio_path);
+                if dirty_path_set.insert(key.clone()) {
+                    dirty_paths.push(key);
+                }
+            }
+            for cue_backing in &cue_referenced_paths_by_dir[dir_idx] {
+                let key = normalize_path_key(cue_backing);
+                if dirty_path_set.insert(key.clone()) {
+                    dirty_paths.push(key);
                 }
             }
         }
+
+        let mut persistent_cache: HashMap<String, (u64, i64, String)> = if dirty_paths.is_empty() {
+            HashMap::new()
+        } else {
+            self.db
+                .load_local_probe_cache_for_paths(&dirty_paths)
+                .unwrap_or_default()
+        };
+        let loaded_probe_rows = persistent_cache.len();
+        self.last_scan_loaded_probe_rows
+            .store(loaded_probe_rows, Ordering::Relaxed);
+        self.last_scan_skipped_dirs
+            .store(skipped_dirs, Ordering::Relaxed);
 
         let total_dirs = ordered_dirs.len() as u32;
         let total_files: u32 = ordered_dirs
@@ -1642,7 +2020,8 @@ impl LibraryService {
         let mut tracks_indexed: u32 = 0;
         let index_started = Instant::now();
         let mut last_index_emit = Instant::now() - Duration::from_millis(200);
-        let mut preprobed_until: usize = 0;
+        let mut dirty_preprobe_cursor: usize = 0;
+        let mut preprobed_until_dir_idx: usize = 0;
         let no_cancel = AtomicBool::new(false);
         let effective_cancel: &AtomicBool = if emit_events {
             self.cancel_flag.as_ref()
@@ -1672,87 +2051,6 @@ impl LibraryService {
                 break;
             }
 
-            // Collect uncached non-CUE audio files across upcoming directories in batches of 40
-            // and pre-probe them in parallel so directory indexing hits the warm cache immediately.
-            if dir_idx >= preprobed_until {
-                let mut uncached_entries: Vec<(PathBuf, String, u64, i64)> = Vec::new();
-                let mut seen_batch_keys: HashSet<String> = HashSet::new();
-                let mut lookahead_idx = dir_idx;
-
-                while lookahead_idx < ordered_dirs.len()
-                    && uncached_entries.len() < PREPROBE_BATCH_TARGET
-                    && (lookahead_idx - dir_idx) < PREPROBE_LOOKAHEAD_DIRS
-                {
-                    if emit_events && self.cancel_flag.load(Ordering::Relaxed) {
-                        cancelled = true;
-                        break;
-                    }
-                    let (_, _, candidate_audios, _) = &ordered_dirs[lookahead_idx];
-                    for audio_path in candidate_audios {
-                        if let Some((size_bytes, modified_at)) = file_size_and_mtime(audio_path) {
-                            let norm_key = normalize_path_key(audio_path);
-                            let is_cached = persistent_cache.get(&norm_key).is_some_and(
-                                |(c_size, c_mtime, c_json)| {
-                                    *c_size == size_bytes
-                                        && *c_mtime == modified_at
-                                        && serde_json::from_str::<CachedProbeMeta>(c_json)
-                                            .map(|m| m.classical_probed)
-                                            .unwrap_or(false)
-                                },
-                            );
-                            if !is_cached && seen_batch_keys.insert(norm_key.clone()) {
-                                uncached_entries.push((
-                                    audio_path.clone(),
-                                    norm_key,
-                                    size_bytes,
-                                    modified_at,
-                                ));
-                            }
-                        }
-                    }
-                    lookahead_idx += 1;
-                }
-                preprobed_until = lookahead_idx;
-
-                if cancelled {
-                    break;
-                }
-
-                if uncached_entries.len() >= PREPROBE_MIN_PARALLEL {
-                    for chunk in uncached_entries.chunks(PREPROBE_BATCH_TARGET) {
-                        if emit_events && self.cancel_flag.load(Ordering::Relaxed) {
-                            cancelled = true;
-                            break;
-                        }
-                        let chunk_paths: Vec<PathBuf> =
-                            chunk.iter().map(|(p, _, _, _)| p.clone()).collect();
-                        let mut probed_map = parallel_probe_uncached_files(
-                            &chunk_paths,
-                            effective_cancel,
-                            PREPROBE_WORKERS,
-                        );
-                        for (path, norm_key, size_bytes, modified_at) in chunk {
-                            if let Some(probed) = probed_map.remove(path) {
-                                let dto = CachedProbeMeta::from_audio_meta(&probed, None);
-                                if let Ok(json) = serde_json::to_string(&dto) {
-                                    let entry = (*size_bytes, *modified_at, json);
-                                    persistent_cache.insert(norm_key.clone(), entry.clone());
-                                    pending_cache_upserts.insert(norm_key.clone(), entry);
-                                }
-                            }
-                        }
-                        if pending_cache_upserts.len() >= 250 {
-                            let to_flush = std::mem::take(&mut pending_cache_upserts);
-                            self.flush_probe_cache_upserts(to_flush);
-                        }
-                    }
-                    if cancelled || (emit_events && self.cancel_flag.load(Ordering::Relaxed)) {
-                        cancelled = true;
-                        break;
-                    }
-                }
-            }
-
             let (album_dir, cue_files, audio_files, sacd_iso_files) = &ordered_dirs[dir_idx];
             let dir_file_count =
                 (cue_files.len() + audio_files.len() + sacd_iso_files.len()) as u32;
@@ -1762,33 +2060,176 @@ impl LibraryService {
                 .unwrap_or_default()
                 .to_string();
 
-            match self.index_single_directory_with_cache(
-                album_dir,
-                cue_files,
-                audio_files,
-                sacd_iso_files,
-                &global_cue_claimed_keys,
-                &mut persistent_cache,
-                &mut pending_cache_upserts,
-            ) {
-                Ok(Some(album)) => {
-                    albums_indexed = albums_indexed.saturating_add(1);
-                    tracks_indexed = tracks_indexed.saturating_add(album.track_count);
-                    indexed_albums.push(album);
+            if let Some(existing_alb) = unchanged_albums[dir_idx].take() {
+                albums_indexed = albums_indexed.saturating_add(1);
+                tracks_indexed = tracks_indexed.saturating_add(existing_alb.track_count);
+                indexed_albums.push(existing_alb);
+            } else {
+                while dirty_preprobe_cursor < dirty_indices.len()
+                    && dirty_indices[dirty_preprobe_cursor] < dir_idx
+                {
+                    dirty_preprobe_cursor += 1;
                 }
-                Ok(None) => {}
-                Err(err) => {
-                    warn!("Failed indexing directory '{}': {}", album_dir.display(), err);
+
+                // Collect uncached audio files across upcoming dirty/new directories in batches
+                // of 40 and pre-probe them in parallel so directory indexing hits the warm cache.
+                if dir_idx >= preprobed_until_dir_idx {
+                    let mut uncached_entries: Vec<(PathBuf, String, u64, i64)> = Vec::new();
+                    let mut seen_batch_keys: HashSet<String> = HashSet::new();
+                    let mut looked_dirty_dirs: usize = 0;
+
+                    while dirty_preprobe_cursor < dirty_indices.len()
+                        && uncached_entries.len() < PREPROBE_BATCH_TARGET
+                        && looked_dirty_dirs < PREPROBE_LOOKAHEAD_DIRS
+                    {
+                        if emit_events && self.cancel_flag.load(Ordering::Relaxed) {
+                            cancelled = true;
+                            break;
+                        }
+                        let lookahead_dir_idx = dirty_indices[dirty_preprobe_cursor];
+                        let (_, _, candidate_audios, _) = &ordered_dirs[lookahead_dir_idx];
+                        for audio_path in candidate_audios {
+                            let sig_opt = file_meta_sigs
+                                .get(audio_path)
+                                .map(|s| (s.size_bytes, s.modified_at))
+                                .or_else(|| file_size_and_mtime(audio_path));
+                            if let Some((size_bytes, modified_at)) = sig_opt {
+                                let norm_key = normalize_path_key(audio_path);
+                                let is_cached = persistent_cache.get(&norm_key).is_some_and(
+                                    |(c_size, c_mtime, c_json)| {
+                                        *c_size == size_bytes
+                                            && *c_mtime == modified_at
+                                            && serde_json::from_str::<CachedProbeMeta>(c_json)
+                                                .map(|m| m.classical_probed)
+                                                .unwrap_or(false)
+                                    },
+                                );
+                                if !is_cached && seen_batch_keys.insert(norm_key.clone()) {
+                                    uncached_entries.push((
+                                        audio_path.clone(),
+                                        norm_key,
+                                        size_bytes,
+                                        modified_at,
+                                    ));
+                                }
+                            }
+                        }
+                        dirty_preprobe_cursor += 1;
+                        looked_dirty_dirs += 1;
+                    }
+                    preprobed_until_dir_idx = dirty_indices
+                        .get(dirty_preprobe_cursor)
+                        .copied()
+                        .unwrap_or(ordered_dirs.len());
+
+                    if cancelled {
+                        break;
+                    }
+
+                    if uncached_entries.len() >= PREPROBE_MIN_PARALLEL {
+                        for chunk in uncached_entries.chunks(PREPROBE_BATCH_TARGET) {
+                            if emit_events && self.cancel_flag.load(Ordering::Relaxed) {
+                                cancelled = true;
+                                break;
+                            }
+                            let chunk_paths: Vec<PathBuf> =
+                                chunk.iter().map(|(p, _, _, _)| p.clone()).collect();
+                            let mut probed_map = parallel_probe_uncached_files(
+                                &chunk_paths,
+                                effective_cancel,
+                                PREPROBE_WORKERS,
+                            );
+                            for (path, norm_key, size_bytes, modified_at) in chunk {
+                                if let Some(probed) = probed_map.remove(path) {
+                                    let dto = CachedProbeMeta::from_audio_meta(&probed, None);
+                                    if let Ok(json) = serde_json::to_string(&dto) {
+                                        let entry = (*size_bytes, *modified_at, json);
+                                        persistent_cache.insert(norm_key.clone(), entry.clone());
+                                        pending_cache_upserts.insert(norm_key.clone(), entry);
+                                    }
+                                }
+                            }
+                            if pending_cache_upserts.len() >= 250 {
+                                let to_flush = std::mem::take(&mut pending_cache_upserts);
+                                self.flush_probe_cache_upserts(to_flush);
+                            }
+                        }
+                        if cancelled || (emit_events && self.cancel_flag.load(Ordering::Relaxed)) {
+                            cancelled = true;
+                            break;
+                        }
+                    }
+                }
+
+                match self.index_single_directory_with_cache(
+                    album_dir,
+                    cue_files,
+                    audio_files,
+                    sacd_iso_files,
+                    &file_meta_sigs,
+                    &global_cue_claimed_keys,
+                    &mut persistent_cache,
+                    &mut pending_cache_upserts,
+                ) {
+                    Ok(Some(album)) => {
+                        let final_fp = if album.cover_path.as_deref().is_some_and(|cp| {
+                            Path::new(cp)
+                                .parent()
+                                .is_some_and(|p| normalize_path_key(p) == dir_keys[dir_idx])
+                        }) {
+                            let refreshed_covers = collect_cover_signatures_for_album(
+                                album_dir,
+                                None,
+                                &dir_cover_images,
+                                &cover_subdirs_of,
+                                &nested_cover_subdirs_of,
+                            );
+                            compute_scan_dir_fingerprint(
+                                cue_files,
+                                audio_files,
+                                sacd_iso_files,
+                                &file_meta_sigs,
+                                claimed_parent_dir_keys.contains(&dir_keys[dir_idx]),
+                                &global_cue_claimed_keys,
+                                &cue_external_backing_by_dir[dir_idx],
+                                &refreshed_covers,
+                            )
+                        } else {
+                            fingerprints[dir_idx].clone()
+                        };
+                        pending_dir_cache_upserts.push((
+                            dir_keys[dir_idx].clone(),
+                            album.id.clone(),
+                            final_fp,
+                            SCAN_DIR_RULE_EPOCH,
+                        ));
+                        albums_indexed = albums_indexed.saturating_add(1);
+                        tracks_indexed = tracks_indexed.saturating_add(album.track_count);
+                        indexed_albums.push(album);
+                    }
+                    Ok(None) => {
+                        if let Some((cached_album_id, _, _)) = dir_cache_map.get(&dir_keys[dir_idx])
+                        {
+                            stale_dir_cache_album_ids.push(cached_album_id.clone());
+                        }
+                    }
+                    Err(err) => {
+                        warn!("Failed indexing directory '{}': {}", album_dir.display(), err);
+                    }
                 }
             }
 
             dirs_done = dirs_done.saturating_add(1);
             files_done = files_done.saturating_add(dir_file_count);
 
-            // Periodically flush probe cache batches during huge library scans so progress survives crashes.
+            // Periodically flush cache batches during huge library scans so progress survives crashes.
             if pending_cache_upserts.len() >= 250 {
                 let to_flush = std::mem::take(&mut pending_cache_upserts);
                 self.flush_probe_cache_upserts(to_flush);
+            }
+            if pending_dir_cache_upserts.len() >= 100 {
+                let to_flush = std::mem::take(&mut pending_dir_cache_upserts);
+                self.flush_dir_cache_upserts(to_flush);
             }
 
             if emit_events
@@ -1832,6 +2273,20 @@ impl LibraryService {
         }
 
         self.flush_probe_cache_upserts(pending_cache_upserts);
+        self.flush_dir_cache_upserts(pending_dir_cache_upserts);
+        if !stale_dir_cache_album_ids.is_empty() {
+            let _ = self
+                .db
+                .delete_scan_dir_cache_by_album_ids(&stale_dir_cache_album_ids);
+        }
+
+        debug!(
+            "Local library scan completed: total_dirs={}, skipped_dirs={}, loaded_probe_rows={}, cancelled={}",
+            total_dirs,
+            self.last_scan_skipped_dirs.load(Ordering::Relaxed),
+            self.last_scan_loaded_probe_rows.load(Ordering::Relaxed),
+            cancelled
+        );
 
         if emit_events {
             let final_progress = if cancelled {
@@ -1863,7 +2318,7 @@ impl LibraryService {
             progress_guard.finished = true;
         }
 
-        Ok(indexed_albums)
+        Ok((indexed_albums, cancelled))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1873,6 +2328,7 @@ impl LibraryService {
         cue_files: &[PathBuf],
         audio_files: &[PathBuf],
         sacd_iso_files: &[PathBuf],
+        file_meta_sigs: &HashMap<PathBuf, FileMetaSig>,
         global_cue_claimed_keys: &HashSet<String>,
         persistent_cache: &mut HashMap<String, (u64, i64, String)>,
         pending_cache_upserts: &mut HashMap<String, (u64, i64, String)>,
@@ -1913,7 +2369,10 @@ impl LibraryService {
             }
 
             let norm_key = normalize_path_key(p);
-            let file_sig = file_size_and_mtime(p);
+            let file_sig = file_meta_sigs
+                .get(p)
+                .map(|s| (s.size_bytes, s.modified_at))
+                .or_else(|| file_size_and_mtime(p));
 
             if let Some((size_bytes, modified_at)) = file_sig {
                 if let Some((c_size, c_mtime, c_json)) = persistent_cache.get(&norm_key) {
@@ -1955,7 +2414,7 @@ impl LibraryService {
         let mut cue_claimed_keys: HashSet<String> = global_cue_claimed_keys.clone();
 
         for cue_path in cue_files {
-            let parsed = parse_cue_file_with_duration_resolver(cue_path, |audio_path| {
+            let parsed = parse_cue_file_skip_appledouble(cue_path, |audio_path| {
                 if audio_path.is_file() {
                     let meta = get_meta(audio_path, false);
                     let dur = sanitize_finite_nonneg_secs(meta.duration_secs);
@@ -1970,7 +2429,7 @@ impl LibraryService {
             });
 
             match parsed {
-                Ok(sheet) => {
+                Ok(Some(sheet)) => {
                     let has_existing = sheet.tracks.iter().any(|t| t.audio_file.is_file());
                     if has_existing {
                         let mut backing_vec: Vec<String> = Vec::new();
@@ -2031,6 +2490,7 @@ impl LibraryService {
                         );
                     }
                 }
+                Ok(None) => {}
                 Err(err) => {
                     warn!("Failed to parse CUE '{}': {}", cue_path.display(), err);
                 }
@@ -3875,7 +4335,9 @@ fn is_valid_audio_candidate_file(path: &Path) -> bool {
     if !path.is_file() || !is_supported_audio_file(path) {
         return false;
     }
-    let check_magic = fs::metadata(path).map(|m| m.len() <= 262_144).unwrap_or(false);
+    let check_magic = fs::metadata(path)
+        .map(|m| may_have_appledouble_header(path, m.len(), false))
+        .unwrap_or(false);
     !(check_magic && has_appledouble_magic(path))
 }
 
@@ -4065,19 +4527,21 @@ pub fn backfill_classical_metadata_from_disk(db: &Database) -> AppResult<u32> {
             let cue_path = Path::new(cue_str);
             if cue_path.is_file() {
                 if let Ok(raw_bytes) = fs::read(cue_path) {
-                    let decoded = decode_cue_bytes(&raw_bytes);
-                    let cue_dir = cue_path.parent().unwrap_or_else(|| Path::new("."));
-                    if let Ok(sheet) = parse_cue_str(&decoded, cue_path, cue_dir) {
-                        cue_composer = sheet.composer.as_deref().and_then(clean_classical_tag_value);
-                        cue_label = sheet.label.as_deref().and_then(clean_classical_tag_value);
-                        cue_catalog_no = sheet
-                            .catalog_no
-                            .as_deref()
-                            .and_then(clean_classical_tag_value);
-                        cue_release_year = sheet.release_year;
-                        for ct in &sheet.tracks {
-                            if let Some(tc) = ct.composer.as_deref().and_then(clean_classical_tag_value) {
-                                cue_track_composers.insert((ct.disc_no, ct.track_no), tc);
+                    if !(raw_bytes.len() >= 4 && raw_bytes[..4] == APPLEDOUBLE_MAGIC) {
+                        let decoded = decode_cue_bytes(&raw_bytes);
+                        let cue_dir = cue_path.parent().unwrap_or_else(|| Path::new("."));
+                        if let Ok(sheet) = parse_cue_str(&decoded, cue_path, cue_dir) {
+                            cue_composer = sheet.composer.as_deref().and_then(clean_classical_tag_value);
+                            cue_label = sheet.label.as_deref().and_then(clean_classical_tag_value);
+                            cue_catalog_no = sheet
+                                .catalog_no
+                                .as_deref()
+                                .and_then(clean_classical_tag_value);
+                            cue_release_year = sheet.release_year;
+                            for ct in &sheet.tracks {
+                                if let Some(tc) = ct.composer.as_deref().and_then(clean_classical_tag_value) {
+                                    cue_track_composers.insert((ct.disc_no, ct.track_no), tc);
+                                }
                             }
                         }
                     }
@@ -4572,16 +5036,336 @@ fn file_mtime_secs(path: &Path) -> i64 {
         .unwrap_or(0)
 }
 
-fn file_size_and_mtime(path: &Path) -> Option<(u64, i64)> {
-    let meta = fs::metadata(path).ok()?;
-    let size = meta.len();
-    let mtime = meta
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FileMetaSig {
+    size_bytes: u64,
+    modified_at: i64,
+    modified_nanos: u32,
+}
+
+type CoverSigEntry = (String, FileMetaSig);
+
+fn file_meta_sig_from_metadata(meta: &fs::Metadata) -> FileMetaSig {
+    let size_bytes = meta.len();
+    let (modified_at, modified_nanos) = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    Some((size, mtime))
+        .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    FileMetaSig {
+        size_bytes,
+        modified_at,
+        modified_nanos,
+    }
+}
+
+fn file_meta_sig(path: &Path) -> Option<FileMetaSig> {
+    fs::metadata(path)
+        .ok()
+        .map(|m| file_meta_sig_from_metadata(&m))
+}
+
+fn file_size_and_mtime(path: &Path) -> Option<(u64, i64)> {
+    let sig = file_meta_sig(path)?;
+    Some((sig.size_bytes, sig.modified_at))
+}
+
+fn collect_cover_signatures_single_dir_from_disk(dir: &Path) -> Vec<CoverSigEntry> {
+    let mut out: Vec<CoverSigEntry> = Vec::new();
+    let Ok(rd) = fs::read_dir(dir) else {
+        return out;
+    };
+    let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
+
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if ft.is_dir() {
+            if !is_junk_directory_name(name)
+                && COVER_SUBDIR_NAMES
+                    .iter()
+                    .any(|cand| cand.eq_ignore_ascii_case(name))
+            {
+                subdirs.push((name.to_ascii_lowercase(), path));
+            }
+            continue;
+        }
+        if ft.is_file() && !is_junk_filename(name) && is_cover_image_ext(&path) {
+            if let Ok(meta) = entry.metadata() {
+                out.push((
+                    name.to_ascii_lowercase(),
+                    file_meta_sig_from_metadata(&meta),
+                ));
+            }
+        }
+    }
+
+    for (sub_lower, sub_path) in subdirs {
+        let Ok(sub_rd) = fs::read_dir(&sub_path) else {
+            continue;
+        };
+        for sub_entry in sub_rd.flatten() {
+            let Ok(sft) = sub_entry.file_type() else {
+                continue;
+            };
+            let spath = sub_entry.path();
+            let Some(sname) = spath.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if sft.is_dir() {
+                if is_junk_directory_name(sname) {
+                    continue;
+                }
+                let sname_lower = sname.to_ascii_lowercase();
+                if let Ok(sub2_rd) = fs::read_dir(&spath) {
+                    for sub2_entry in sub2_rd.flatten() {
+                        let Ok(s2ft) = sub2_entry.file_type() else {
+                            continue;
+                        };
+                        if !s2ft.is_file() {
+                            continue;
+                        }
+                        let s2path = sub2_entry.path();
+                        let Some(s2name) = s2path.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        if !is_junk_filename(s2name) && is_cover_image_ext(&s2path) {
+                            if let Ok(meta) = sub2_entry.metadata() {
+                                out.push((
+                                    format!(
+                                        "{}/{}/{}",
+                                        sub_lower,
+                                        sname_lower,
+                                        s2name.to_ascii_lowercase()
+                                    ),
+                                    file_meta_sig_from_metadata(&meta),
+                                ));
+                            }
+                        }
+                    }
+                }
+            } else if sft.is_file() && !is_junk_filename(sname) && is_cover_image_ext(&spath) {
+                if let Ok(meta) = sub_entry.metadata() {
+                    out.push((
+                        format!("{}/{}", sub_lower, sname.to_ascii_lowercase()),
+                        file_meta_sig_from_metadata(&meta),
+                    ));
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn collect_cover_signatures_single_dir_from_walk(
+    dir: &Path,
+    dir_cover_images: &HashMap<PathBuf, Vec<CoverSigEntry>>,
+    cover_subdirs_of: &HashMap<PathBuf, Vec<(String, PathBuf)>>,
+    nested_cover_subdirs_of: &HashMap<PathBuf, Vec<(String, PathBuf)>>,
+) -> Vec<CoverSigEntry> {
+    let mut out: Vec<CoverSigEntry> = Vec::new();
+    if let Some(direct) = dir_cover_images.get(dir) {
+        out.extend(direct.iter().cloned());
+    }
+    if let Some(subs) = cover_subdirs_of.get(dir) {
+        for (sub_lower, sub_path) in subs {
+            if let Some(sub_imgs) = dir_cover_images.get(sub_path) {
+                for (fname_lower, sig) in sub_imgs {
+                    out.push((format!("{sub_lower}/{fname_lower}"), *sig));
+                }
+            }
+            if let Some(sub2s) = nested_cover_subdirs_of.get(sub_path) {
+                for (sub2_lower, sub2_path) in sub2s {
+                    if let Some(sub2_imgs) = dir_cover_images.get(sub2_path) {
+                        for (fname_lower, sig) in sub2_imgs {
+                            out.push((format!("{sub_lower}/{sub2_lower}/{fname_lower}"), *sig));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_cover_signatures_for_album(
+    album_dir: &Path,
+    walked_dirs: Option<&HashSet<PathBuf>>,
+    dir_cover_images: &HashMap<PathBuf, Vec<CoverSigEntry>>,
+    cover_subdirs_of: &HashMap<PathBuf, Vec<(String, PathBuf)>>,
+    nested_cover_subdirs_of: &HashMap<PathBuf, Vec<(String, PathBuf)>>,
+) -> Vec<CoverSigEntry> {
+    let mut sigs = if walked_dirs.is_some_and(|w| w.contains(album_dir)) {
+        collect_cover_signatures_single_dir_from_walk(
+            album_dir,
+            dir_cover_images,
+            cover_subdirs_of,
+            nested_cover_subdirs_of,
+        )
+    } else {
+        collect_cover_signatures_single_dir_from_disk(album_dir)
+    };
+
+    if is_disc_subfolder(album_dir) {
+        if let Some(parent) = album_dir.parent() {
+            let parent_sigs = if walked_dirs.is_some_and(|w| w.contains(parent)) {
+                collect_cover_signatures_single_dir_from_walk(
+                    parent,
+                    dir_cover_images,
+                    cover_subdirs_of,
+                    nested_cover_subdirs_of,
+                )
+            } else {
+                collect_cover_signatures_single_dir_from_disk(parent)
+            };
+            for (rel_lower, sig) in parent_sigs {
+                sigs.push((format!("../{rel_lower}"), sig));
+            }
+        }
+    }
+
+    sigs.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.size_bytes.cmp(&b.1.size_bytes))
+            .then_with(|| a.1.modified_at.cmp(&b.1.modified_at))
+            .then_with(|| a.1.modified_nanos.cmp(&b.1.modified_nanos))
+    });
+    sigs.dedup();
+    sigs
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_scan_dir_fingerprint(
+    cue_files: &[PathBuf],
+    audio_files: &[PathBuf],
+    sacd_iso_files: &[PathBuf],
+    file_meta_sigs: &HashMap<PathBuf, FileMetaSig>,
+    dir_has_claimed_audio: bool,
+    global_cue_claimed_keys: &HashSet<String>,
+    external_cue_backing: &[(String, FileMetaSig)],
+    cover_sigs: &[CoverSigEntry],
+) -> String {
+    let mut hasher = Md5::new();
+    hasher.update(format!("epoch={SCAN_DIR_RULE_EPOCH}\n").as_bytes());
+
+    let mut cue_items: Vec<(String, FileMetaSig)> = cue_files
+        .iter()
+        .map(|p| {
+            let name_lower = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let sig = file_meta_sigs
+                .get(p)
+                .copied()
+                .or_else(|| file_meta_sig(p))
+                .unwrap_or_default();
+            (name_lower, sig)
+        })
+        .collect();
+    cue_items.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name_lower, sig) in cue_items {
+        hasher.update(
+            format!(
+                "cue|{}|{}|{}|{}\n",
+                name_lower, sig.size_bytes, sig.modified_at, sig.modified_nanos
+            )
+            .as_bytes(),
+        );
+    }
+
+    let mut audio_items: Vec<(String, FileMetaSig, bool)> = audio_files
+        .iter()
+        .map(|p| {
+            let name_lower = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let sig = file_meta_sigs
+                .get(p)
+                .copied()
+                .or_else(|| file_meta_sig(p))
+                .unwrap_or_default();
+            let claimed =
+                dir_has_claimed_audio && global_cue_claimed_keys.contains(&normalize_path_key(p));
+            (name_lower, sig, claimed)
+        })
+        .collect();
+    audio_items.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name_lower, sig, claimed) in audio_items {
+        hasher.update(
+            format!(
+                "aud|{}|{}|{}|{}|{}\n",
+                name_lower,
+                sig.size_bytes,
+                sig.modified_at,
+                sig.modified_nanos,
+                if claimed { 1 } else { 0 }
+            )
+            .as_bytes(),
+        );
+    }
+
+    let mut iso_items: Vec<(String, FileMetaSig)> = sacd_iso_files
+        .iter()
+        .map(|p| {
+            let name_lower = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let sig = file_meta_sigs
+                .get(p)
+                .copied()
+                .or_else(|| file_meta_sig(p))
+                .unwrap_or_default();
+            (name_lower, sig)
+        })
+        .collect();
+    iso_items.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name_lower, sig) in iso_items {
+        hasher.update(
+            format!(
+                "iso|{}|{}|{}|{}\n",
+                name_lower, sig.size_bytes, sig.modified_at, sig.modified_nanos
+            )
+            .as_bytes(),
+        );
+    }
+
+    let mut ext_items: Vec<(String, FileMetaSig)> = external_cue_backing.to_vec();
+    ext_items.sort_by(|a, b| a.0.cmp(&b.0));
+    ext_items.dedup();
+    for (norm_path, sig) in ext_items {
+        hasher.update(
+            format!(
+                "ext|{}|{}|{}|{}\n",
+                norm_path, sig.size_bytes, sig.modified_at, sig.modified_nanos
+            )
+            .as_bytes(),
+        );
+    }
+
+    for (rel_lower, sig) in cover_sigs {
+        hasher.update(
+            format!(
+                "cov|{}|{}|{}|{}\n",
+                rel_lower, sig.size_bytes, sig.modified_at, sig.modified_nanos
+            )
+            .as_bytes(),
+        );
+    }
+
+    hex::encode(hasher.finalize())
 }
 
 fn write_file_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -6221,5 +7005,328 @@ FILE "KindOfBlue.flac" WAVE
         let parsed_album: LocalAlbum = serde_json::from_str(&album_json)
             .expect("sanitized LocalAlbum JSON must round-trip without null f64 poison");
         assert!((parsed_album.total_duration_secs - 180.5).abs() < 1e-9);
+    }
+
+    fn make_minimal_pcm_wav(path: &Path, sample_rate: u32, bit_depth: u16, frames: u32) {
+        let channels: u16 = 2;
+        let bytes_per_sample = bit_depth / 8;
+        let block_align = channels * bytes_per_sample;
+        let byte_rate = sample_rate * (block_align as u32);
+        let data_bytes = frames * (block_align as u32);
+        let riff_size = 36u32 + data_bytes;
+
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&riff_size.to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&channels.to_le_bytes());
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&byte_rate.to_le_bytes());
+        buf.extend_from_slice(&block_align.to_le_bytes());
+        buf.extend_from_slice(&bit_depth.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        buf.resize(44 + data_bytes as usize, 0u8);
+        fs::write(path, &buf).unwrap();
+    }
+
+    #[test]
+    fn may_have_appledouble_header_skips_normal_cue_and_audio_files() {
+        assert!(may_have_appledouble_header(
+            Path::new("._foo.flac"),
+            500_000,
+            false
+        ));
+        assert!(may_have_appledouble_header(
+            Path::new("._foo.cue"),
+            500,
+            true
+        ));
+        assert!(may_have_appledouble_header(
+            Path::new("album.cue"),
+            64,
+            true
+        ));
+        assert!(may_have_appledouble_header(
+            Path::new("album.cue"),
+            128,
+            true
+        ));
+        assert!(!may_have_appledouble_header(
+            Path::new("album.cue"),
+            200,
+            true
+        ));
+        assert!(!may_have_appledouble_header(
+            Path::new("01 - Normal.flac"),
+            500 * 1024,
+            false
+        ));
+        assert!(may_have_appledouble_header(
+            Path::new("tiny.flac"),
+            2 * 1024,
+            false
+        ));
+        assert!(may_have_appledouble_header(
+            Path::new("tiny_edge.flac"),
+            4096,
+            false
+        ));
+        assert!(!may_have_appledouble_header(
+            Path::new("normal_edge.flac"),
+            4097,
+            false
+        ));
+        assert!(!may_have_appledouble_header(
+            Path::new("sub4.flac"),
+            3,
+            false
+        ));
+        assert!(!may_have_appledouble_header(
+            Path::new("sub4.cue"),
+            3,
+            true
+        ));
+
+        // Verify a renamed >128B AppleDouble `.cue` file is safely skipped in-memory in Phase 2
+        let tmp = TempDir::new().unwrap();
+        let album_dir = tmp.path().join("Artist - Renamed Cue AppleDouble");
+        fs::create_dir_all(&album_dir).unwrap();
+        make_minimal_pcm_wav(&album_dir.join("01 - Real Track.wav"), 44_100, 16, 4_410);
+        let mut fake_cue = vec![0u8; 256];
+        fake_cue[0..4].copy_from_slice(&APPLEDOUBLE_MAGIC);
+        fs::write(album_dir.join("ghost_renamed.cue"), &fake_cue).unwrap();
+
+        let db = Database::new_in_memory().unwrap();
+        let lib = LibraryService::with_covers_dir(db, tmp.path().join("covers"));
+        let scanned = lib.scan_album_folder(&album_dir).unwrap();
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].track_count, 1);
+    }
+
+    #[test]
+    fn incremental_hot_rescan_short_circuits_unchanged_dirs_and_detects_cover_or_file_edits() {
+        let tmp = TempDir::new().unwrap();
+        let lib_root = tmp.path().join("Library");
+        fs::create_dir_all(&lib_root).unwrap();
+
+        let mut album_dirs: Vec<PathBuf> = Vec::with_capacity(20);
+        for i in 1..=20u32 {
+            let dir = lib_root.join(format!("Artist {i:02} - Album {i:02}"));
+            fs::create_dir_all(&dir).unwrap();
+            make_minimal_pcm_wav(
+                &dir.join(format!("01 - Track {i:02}.wav")),
+                44_100,
+                16,
+                4_410,
+            );
+            album_dirs.push(dir);
+        }
+
+        let db = Database::new_in_memory().unwrap();
+        let mut settings = AppSettings::default();
+        settings.default_download_dir = lib_root.to_string_lossy().into_owned();
+        settings.extra_library_dirs.clear();
+        db.save_settings(&settings).unwrap();
+
+        let lib = LibraryService::with_covers_dir(db.clone(), tmp.path().join("covers"));
+
+        // 1. Cold scan populates SQLite albums, probe cache, and scan_dir_cache
+        let cold_start = Instant::now();
+        let cold = lib.scan_all().unwrap();
+        let cold_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(cold.albums_count, 20);
+        assert_eq!(cold.tracks_count, 20);
+        assert_eq!(lib.last_scan_skipped_dirs(), 0);
+        let dir_cache = db.load_scan_dir_cache_map().unwrap();
+        assert_eq!(dir_cache.len(), 20);
+
+        // 2. Hot rescan: all 20 dirs unchanged -> 0 probe cache rows loaded, 20 dirs skipped
+        let hot_start = Instant::now();
+        let hot = lib.scan_all().unwrap();
+        let hot_ms = hot_start.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "[v16-scanner-bench] 20 dirs: cold={cold_ms:.2}ms vs hot={hot_ms:.2}ms (loaded_probe_rows={}, skipped_dirs={})",
+            lib.last_scan_loaded_probe_rows(),
+            lib.last_scan_skipped_dirs()
+        );
+        assert_eq!(hot.albums_count, 20);
+        assert_eq!(hot.tracks_count, 20);
+        assert_eq!(lib.last_scan_loaded_probe_rows(), 0);
+        assert_eq!(lib.last_scan_skipped_dirs(), 20);
+
+        // 3. Add cover.jpg to dir #1 AND modify audio file in dir #2 -> ONLY 2 dirs re-indexed (18 skipped!)
+        let cover_dir = &album_dirs[0];
+        let added_cover = cover_dir.join("cover.jpg");
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        jpg.resize(6 * 1024, 0xAB);
+        fs::write(&added_cover, &jpg).unwrap();
+
+        let edited_dir = &album_dirs[1];
+        let edited_wav = edited_dir.join("01 - Track 02.wav");
+        make_minimal_pcm_wav(&edited_wav, 96_000, 24, 9_600);
+
+        let edited = lib.scan_all().unwrap();
+        assert_eq!(edited.albums_count, 20);
+        assert_eq!(edited.tracks_count, 20);
+        assert_eq!(lib.last_scan_skipped_dirs(), 18);
+        assert_eq!(lib.last_scan_loaded_probe_rows(), 2);
+
+        let all_albums = db.list_local_albums(None, None, false).unwrap();
+        let alb1 = all_albums
+            .iter()
+            .find(|a| normalize_path_key(Path::new(&a.folder_path)) == normalize_path_key(cover_dir))
+            .expect("dir #1 album should exist");
+        assert_eq!(
+            alb1.cover_path.as_deref(),
+            Some(added_cover.to_string_lossy().as_ref())
+        );
+        assert!(alb1.cover_updated_at > 0);
+
+        let alb2 = all_albums
+            .iter()
+            .find(|a| {
+                normalize_path_key(Path::new(&a.folder_path)) == normalize_path_key(edited_dir)
+            })
+            .expect("dir #2 album should exist");
+        assert_eq!(alb2.sample_rate, 96_000);
+        assert_eq!(alb2.bit_depth, 24);
+        assert_eq!(alb2.format_badge, "WAV 24bit/96kHz");
+
+        // 4. Subsequent hot rescan skips all 20 dirs again with 0 probe rows loaded
+        let hot2 = lib.scan_all().unwrap();
+        assert_eq!(hot2.albums_count, 20);
+        assert_eq!(lib.last_scan_skipped_dirs(), 20);
+        assert_eq!(lib.last_scan_loaded_probe_rows(), 0);
+    }
+
+    #[test]
+    fn scan_all_prunes_deleted_folders_and_deleted_cue_ghost_tracks() {
+        let tmp = TempDir::new().unwrap();
+        let lib_root = tmp.path().join("Library");
+        let ghost_cover_dir = lib_root.join("Artist One - Ghost Cover Only");
+        let deleted_dir = lib_root.join("Artist Two - Deleted Folder");
+        let cue_dir = lib_root.join("Artist Three - Cue Album");
+        fs::create_dir_all(&ghost_cover_dir).unwrap();
+        fs::create_dir_all(&deleted_dir).unwrap();
+        fs::create_dir_all(&cue_dir).unwrap();
+
+        // Album 1: audio + cover.jpg (audio will be deleted leaving cover.jpg behind)
+        let ghost_wav = ghost_cover_dir.join("01 - Vanishing.wav");
+        make_minimal_pcm_wav(&ghost_wav, 44_100, 16, 4_410);
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        jpg.resize(6 * 1024, 0xCD);
+        fs::write(ghost_cover_dir.join("cover.jpg"), &jpg).unwrap();
+
+        // Album 2: entire folder will be deleted
+        make_minimal_pcm_wav(&deleted_dir.join("01 - Gone.wav"), 44_100, 16, 4_410);
+
+        // Album 3: CUE-based album (3 virtual tracks referencing CDImage.wav)
+        let cue_wav = cue_dir.join("CDImage.wav");
+        make_minimal_pcm_wav(&cue_wav, 44_100, 16, 88_200);
+        let cue_path = cue_dir.join("CDImage.cue");
+        let cue_body = r#"PERFORMER "Artist Three"
+TITLE "Cue Album"
+FILE "CDImage.wav" WAVE
+  TRACK 01 AUDIO
+    TITLE "Movement I"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE "Movement II"
+    INDEX 01 00:00:35
+  TRACK 03 AUDIO
+    TITLE "Movement III"
+    INDEX 01 00:01:10
+"#;
+        fs::write(&cue_path, cue_body).unwrap();
+
+        let db = Database::new_in_memory().unwrap();
+        let mut settings = AppSettings::default();
+        settings.default_download_dir = lib_root.to_string_lossy().into_owned();
+        settings.extra_library_dirs.clear();
+        db.save_settings(&settings).unwrap();
+
+        let lib = LibraryService::with_covers_dir(db.clone(), tmp.path().join("covers"));
+
+        let initial = lib.scan_all().unwrap();
+        assert_eq!(initial.albums_count, 3);
+        assert_eq!(initial.tracks_count, 5);
+
+        let initial_albums = db.list_local_albums(None, None, false).unwrap();
+        let ghost_alb_id = initial_albums
+            .iter()
+            .find(|a| {
+                normalize_path_key(Path::new(&a.folder_path))
+                    == normalize_path_key(&ghost_cover_dir)
+            })
+            .expect("ghost album should exist initially")
+            .id
+            .clone();
+        let deleted_alb_id = initial_albums
+            .iter()
+            .find(|a| {
+                normalize_path_key(Path::new(&a.folder_path)) == normalize_path_key(&deleted_dir)
+            })
+            .expect("deleted folder album should exist initially")
+            .id
+            .clone();
+        let cue_alb_id = initial_albums
+            .iter()
+            .find(|a| normalize_path_key(Path::new(&a.folder_path)) == normalize_path_key(&cue_dir))
+            .expect("cue album should exist initially")
+            .id
+            .clone();
+        let initial_cue_tracks = lib.get_album_tracks(&cue_alb_id).unwrap();
+        assert_eq!(initial_cue_tracks.len(), 3);
+        assert!(initial_cue_tracks.iter().all(|t| t.cue_path.is_some()));
+
+        // Delete Album 1's audio (leaving cover.jpg), Album 2's folder, and Album 3's `.cue` (leaving CDImage.wav)
+        fs::remove_file(&ghost_wav).unwrap();
+        fs::remove_dir_all(&deleted_dir).unwrap();
+        fs::remove_file(&cue_path).unwrap();
+
+        let after_scan = lib.scan_all().unwrap();
+        assert_eq!(after_scan.albums_count, 1);
+        assert_eq!(after_scan.tracks_count, 1);
+        assert!(db.get_local_album(&ghost_alb_id).unwrap().is_none());
+        assert!(db.get_local_album(&deleted_alb_id).unwrap().is_none());
+
+        let remaining_tracks = lib.get_album_tracks(&cue_alb_id).unwrap();
+        assert_eq!(remaining_tracks.len(), 1);
+        assert!(
+            remaining_tracks.iter().all(|t| t.cue_path.is_none()),
+            "orphaned virtual CUE tracks must be replaced cleanly after .cue deletion"
+        );
+
+        // Also directly test `prune_missing_entries()` when a `.cue` sheet is deleted while backing `.wav` remains
+        let direct_cue_dir = lib_root.join("Artist Four - Direct Prune Cue");
+        fs::create_dir_all(&direct_cue_dir).unwrap();
+        make_minimal_pcm_wav(&direct_cue_dir.join("Disc.wav"), 44_100, 16, 88_200);
+        let direct_cue_path = direct_cue_dir.join("Disc.cue");
+        let direct_cue_body = cue_body.replace("CDImage.wav", "Disc.wav");
+        fs::write(&direct_cue_path, direct_cue_body).unwrap();
+
+        let rescan_with_cue = lib.scan_all().unwrap();
+        assert_eq!(rescan_with_cue.albums_count, 2);
+        let direct_alb_id = db
+            .list_local_albums(None, None, false)
+            .unwrap()
+            .into_iter()
+            .find(|a| {
+                normalize_path_key(Path::new(&a.folder_path))
+                    == normalize_path_key(&direct_cue_dir)
+            })
+            .expect("direct cue album should exist")
+            .id;
+        assert_eq!(lib.get_album_tracks(&direct_alb_id).unwrap().len(), 3);
+
+        fs::remove_file(&direct_cue_path).unwrap();
+        let pruned = lib.prune_missing_entries().unwrap();
+        assert_eq!(pruned.removed_tracks, 3);
+        assert_eq!(pruned.removed_albums, 1);
+        assert!(db.get_local_album(&direct_alb_id).unwrap().is_none());
     }
 }

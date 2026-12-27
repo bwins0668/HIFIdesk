@@ -913,7 +913,7 @@ const OpticalArtworkLightbox: React.FC<OpticalArtworkLightboxProps> = ({
       }}
     >
       {/* Top Bar */}
-      <div className="px-5 py-3.5 border-b border-white/[0.07] bg-[#0C0D10]/90 flex items-center justify-between gap-4 shrink-0">
+      <div className="px-5 py-3.5 border-b border-white/[0.07] bg-[#0C0D10] flex items-center justify-between gap-4 shrink-0">
         <div className="flex items-center gap-3 min-w-0">
           <span className="px-2 py-0.5 rounded text-[11px] font-mono tabular-nums bg-[#D4A853]/14 text-[#D4A853] border border-[#D4A853]/30 shrink-0">
             {index + 1} / {items.length}
@@ -1020,7 +1020,7 @@ const OpticalArtworkLightbox: React.FC<OpticalArtworkLightboxProps> = ({
 
       {/* Filmstrip Thumbnails */}
       {items.length > 1 && (
-        <div className="px-5 py-3 border-t border-white/[0.07] bg-[#0C0D10]/90 flex items-center justify-center gap-2 overflow-x-auto shrink-0">
+        <div className="px-5 py-3 border-t border-white/[0.07] bg-[#0C0D10] flex items-center justify-center gap-2 overflow-x-auto shrink-0">
           {items.map((item, idx) => {
             const active = idx === index;
             return (
@@ -1470,7 +1470,7 @@ export const OpticalPage: React.FC = () => {
   return (
     <div className="min-h-full flex flex-col bg-[#0C0D10] text-[#ECEEF2]">
       {/* 1. Top Studio Hardware Header */}
-      <header className="sticky top-0 z-20 bg-[#0C0D10]/[0.97] border-b border-white/[0.07] px-6 py-4">
+      <header className="sticky top-0 z-20 bg-[#0C0D10] border-b border-white/[0.07] px-6 py-4">
         <div className="flex flex-wrap items-center justify-between gap-3.5">
           {/* Left: Title + Active Drive Selector Dropdown */}
           <div className="flex items-center gap-3 flex-wrap min-w-0">

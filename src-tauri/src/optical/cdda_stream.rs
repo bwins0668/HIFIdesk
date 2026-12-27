@@ -20,7 +20,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tracing::{debug, warn};
 
@@ -1468,33 +1468,59 @@ fn stream_from_progressive_buffer(
     let _ = stream.flush();
 }
 
+enum HeaderReadOutcome {
+    Complete(Vec<u8>, usize),
+    TooLarge,
+    Aborted,
+}
+
+fn read_http_request_headers(stream: &mut TcpStream) -> HeaderReadOutcome {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return HeaderReadOutcome::Aborted;
+        };
+        if remaining.is_zero() {
+            return HeaderReadOutcome::Aborted;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut tmp) {
+            Ok(0) => return HeaderReadOutcome::Aborted,
+            Ok(n) => {
+                let allowed = MAX_HTTP_HEADER_BYTES.saturating_sub(buf.len());
+                let take = n.min(allowed);
+                buf.extend_from_slice(&tmp[..take]);
+                if let Some(end) = find_header_end(&buf) {
+                    return HeaderReadOutcome::Complete(buf, end);
+                }
+                if buf.len() >= MAX_HTTP_HEADER_BYTES {
+                    return HeaderReadOutcome::TooLarge;
+                }
+            }
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return HeaderReadOutcome::Aborted,
+        }
+    }
+}
+
 fn handle_http_connection(mut stream: TcpStream, shared: Arc<ServerShared>) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
 
-    let mut buf = Vec::with_capacity(1024);
-    let mut tmp = [0u8; 1024];
-    let header_end = loop {
-        match stream.read(&mut tmp) {
-            Ok(0) => return,
-            Ok(n) => {
-                buf.extend_from_slice(&tmp[..n]);
-                if let Some(end) = find_header_end(&buf) {
-                    break end;
-                }
-                if buf.len() >= MAX_HTTP_HEADER_BYTES {
-                    let _ = write_simple_response(
-                        &mut stream,
-                        "431 Request Header Fields Too Large",
-                        &[],
-                    );
-                    return;
-                }
-            }
-            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => return,
+    let (buf, header_end) = match read_http_request_headers(&mut stream) {
+        HeaderReadOutcome::Complete(buf, end) => (buf, end),
+        HeaderReadOutcome::TooLarge => {
+            let _ = write_simple_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                &[],
+            );
+            return;
         }
+        HeaderReadOutcome::Aborted => return,
     };
 
     let header_text = String::from_utf8_lossy(&buf[..header_end]);
@@ -1851,7 +1877,6 @@ fn write_burst_overlap(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
-    use std::time::Instant;
 
     struct RawHttpResponse {
         status_code: u16,
@@ -2208,5 +2233,40 @@ mod tests {
         // (`[100, 126, 152, 178, 204, 230, 256]` — ZERO duplicate reads and ZERO backward laser seeks!).
         let lbas = recorded_lbas.lock().unwrap().clone();
         assert_eq!(lbas, vec![100, 126, 152, 178, 204, 230, 256]);
+    }
+
+    #[test]
+    fn test_oversized_http_headers_rejected_with_431() {
+        let reader: SectorReaderFn = Arc::new(|_drive, _start_lba, count| {
+            Ok(vec![0u8; (count as usize) * CDDA_SECTOR_BYTES])
+        });
+        let server = OpticalCddaLoopbackServer::start_with_reader(reader).expect("start server");
+
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", server.port())).expect("connect CD-DA loopback");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("set read timeout");
+
+        let prefix = "GET /optical/disc/01.wav HTTP/1.1\r\nX-Pad: ";
+        let mut oversized_req = String::with_capacity(MAX_HTTP_HEADER_BYTES);
+        oversized_req.push_str(prefix);
+        oversized_req.push_str(&"a".repeat(MAX_HTTP_HEADER_BYTES.saturating_sub(prefix.len())));
+        let _ = stream.write_all(oversized_req.as_bytes());
+        let _ = stream.flush();
+
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 512];
+        while let Ok(n) = stream.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        }
+        let resp_text = String::from_utf8_lossy(&raw);
+        assert!(
+            resp_text.starts_with("HTTP/1.1 431"),
+            "expected HTTP 431 for oversized headers, got: {resp_text}"
+        );
     }
 }

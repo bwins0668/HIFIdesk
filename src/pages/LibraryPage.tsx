@@ -3844,7 +3844,7 @@ export const LibraryPage: React.FC = () => {
   return (
     <div ref={pageRootRef} className="min-h-full flex flex-col">
       {/* Sticky Minimalist Header */}
-      <header className="sticky top-0 z-20 bg-[#0C0D10]/[0.97] border-b border-white/[0.07] px-6 py-4 space-y-3.5">
+      <header className="sticky top-0 z-20 bg-[#0C0D10] border-b border-white/[0.07] px-6 py-4 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-baseline gap-3 min-w-0">
             <h2 className="text-[18px] font-semibold text-[#ECEEF2] tracking-tight shrink-0">
@@ -5422,8 +5422,8 @@ export const LibraryPage: React.FC = () => {
                         <p className="text-[12px]">当前专题规则未命中本地曲库中的专辑</p>
                       </div>
                     ) : (
-                      <div className="rounded-xl bg-[#121419] border border-white/[0.07] divide-y divide-white/[0.05] overflow-hidden">
-                        {smartEval.albums.map((album) => {
+                      (() => {
+                        const renderSmartAlbumRow = (album: LocalAlbum) => {
                           const coverSrc = resolveCoverSrc(
                             album.coverThumbPath || album.coverPath,
                             album.coverUpdatedAt,
@@ -5433,9 +5433,11 @@ export const LibraryPage: React.FC = () => {
                           return (
                             <div
                               key={album.id}
+                              data-smart-album-row="true"
+                              style={{ height: 64 }}
                               onClick={() => void handleSelectAlbum(album)}
                               onContextMenu={(e) => openAlbumContextMenu(e, album)}
-                              className="group px-4 py-2.5 flex items-center gap-3.5 cursor-pointer hover:bg-[#161920] transition-colors"
+                              className="group px-4 h-[64px] border-b border-white/[0.05] flex items-center gap-3.5 cursor-pointer hover:bg-[#161920] transition-colors"
                             >
                               <div className="w-11 h-11 rounded-lg bg-[#0C0D10] border border-white/[0.07] overflow-hidden shrink-0">
                                 {coverSrc && !failedCoverUrls.has(coverSrc) ? (
@@ -5526,8 +5528,27 @@ export const LibraryPage: React.FC = () => {
                               </div>
                             </div>
                           );
-                        })}
-                      </div>
+                        };
+
+                        return (
+                          <div className="rounded-xl bg-[#121419] border border-white/[0.07] overflow-hidden">
+                            {smartEval.albums.length > 20 ? (
+                              <VirtualList
+                                items={smartEval.albums}
+                                itemHeight={64}
+                                overscan={8}
+                                getKey={(album) => album.id}
+                                renderItem={renderSmartAlbumRow}
+                                resetScrollKey={selectedSmartId || 'smart'}
+                                hasFloatingBar={abCompareActive}
+                                className="h-[calc(100vh-330px)] min-h-[400px] overflow-y-auto"
+                              />
+                            ) : (
+                              smartEval.albums.map((album) => renderSmartAlbumRow(album))
+                            )}
+                          </div>
+                        );
+                      })()
                     )
                   ) : (
                     <>
@@ -6680,8 +6701,15 @@ export const LibraryPage: React.FC = () => {
                       </span>
                     </div>
 
-                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-4">
-                      {historyAlbums.map(({ album, playCount, lastPlayedAt }, idx) => {
+                    {(() => {
+                      const renderHistoryAlbumCard = (
+                        {
+                          album,
+                          playCount,
+                          lastPlayedAt,
+                        }: (typeof historyAlbums)[number],
+                        idx: number,
+                      ) => {
                         const coverSrc = resolveCoverSrc(
                           album.coverThumbPath || album.coverPath,
                           album.coverUpdatedAt,
@@ -6689,6 +6717,7 @@ export const LibraryPage: React.FC = () => {
                         return (
                           <div
                             key={album.id}
+                            data-history-album-card="true"
                             role="button"
                             tabIndex={0}
                             onClick={() => void handleSelectAlbum(album)}
@@ -6774,8 +6803,33 @@ export const LibraryPage: React.FC = () => {
                             </div>
                           </div>
                         );
-                      })}
-                    </div>
+                      };
+
+                      if (historyAlbums.length > 24) {
+                        return (
+                          <VirtualGrid
+                            items={historyAlbums}
+                            minItemWidth={185}
+                            gap={16}
+                            minColumns={2}
+                            maxColumns={6}
+                            metaHeight={86}
+                            overscanRows={2}
+                            getKey={(item) => item.album.id}
+                            renderItem={renderHistoryAlbumCard}
+                            resetScrollKey={`hist-alb-${historyMode}-${formatFilter}-${deferredQuery}`}
+                            hasFloatingBar={abCompareActive}
+                            className="h-[480px] overflow-y-auto pr-1"
+                          />
+                        );
+                      }
+
+                      return (
+                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-4">
+                          {historyAlbums.map(renderHistoryAlbumCard)}
+                        </div>
+                      );
+                    })()}
                   </section>
                 )}
 
@@ -6804,8 +6858,15 @@ export const LibraryPage: React.FC = () => {
                       </button>
                     </div>
 
-                    <div className="rounded-xl bg-[#121419] border border-white/[0.07] overflow-hidden divide-y divide-white/[0.05]">
-                      {historyTracks.map(({ track, playCount, lastPlayedAt }, idx) => {
+                    {(() => {
+                      const renderHistoryTrackRow = (
+                        {
+                          track,
+                          playCount,
+                          lastPlayedAt,
+                        }: (typeof historyTracks)[number],
+                        idx: number,
+                      ) => {
                         const isCurrent = currentPlayingTrackId === track.id;
                         const matchedAlbum = albumById.get(track.albumId);
                         const specText = formatAudioSpec(
@@ -6817,6 +6878,8 @@ export const LibraryPage: React.FC = () => {
                         return (
                           <div
                             key={track.id}
+                            data-history-track-row="true"
+                            style={{ height: 56 }}
                             onDoubleClick={() => void playTrack(track.id, historyTrackIds)}
                             onContextMenu={(e) =>
                               openTrackContextMenu(e, track, {
@@ -6825,7 +6888,7 @@ export const LibraryPage: React.FC = () => {
                                 folderPath: matchedAlbum?.folderPath,
                               })
                             }
-                            className={`group px-4 py-2.5 flex items-center gap-3 transition-colors cursor-pointer ${
+                            className={`group px-4 h-[56px] border-b border-white/[0.05] flex items-center gap-3 transition-colors cursor-pointer ${
                               isCurrent ? 'bg-[#D4A853]/10' : 'hover:bg-white/[0.03]'
                             }`}
                           >
@@ -6893,8 +6956,27 @@ export const LibraryPage: React.FC = () => {
                             </span>
                           </div>
                         );
-                      })}
-                    </div>
+                      };
+
+                      return (
+                        <div className="rounded-xl bg-[#121419] border border-white/[0.07] overflow-hidden">
+                          {historyTracks.length > 24 ? (
+                            <VirtualList
+                              items={historyTracks}
+                              itemHeight={56}
+                              overscan={8}
+                              getKey={(item) => item.track.id}
+                              renderItem={renderHistoryTrackRow}
+                              resetScrollKey={`hist-trk-${historyMode}-${formatFilter}-${deferredQuery}`}
+                              hasFloatingBar={abCompareActive}
+                              className="h-[calc(100vh-340px)] min-h-[380px] max-h-[600px] overflow-y-auto"
+                            />
+                          ) : (
+                            historyTracks.map(renderHistoryTrackRow)
+                          )}
+                        </div>
+                      );
+                    })()}
                   </section>
                 )}
               </>

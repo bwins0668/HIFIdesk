@@ -870,7 +870,7 @@ export const SettingsPage: React.FC = () => {
   return (
     <div className="min-h-full flex flex-col">
       {/* Sticky Header with 4-Tab Bar */}
-      <header className="sticky top-0 z-20 bg-[#0C0D10]/[0.97] border-b border-white/[0.07] px-6 py-4 space-y-3.5">
+      <header className="sticky top-0 z-20 bg-[#0C0D10] border-b border-white/[0.07] px-6 py-4 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <h2 className="text-[18px] font-semibold text-[#ECEEF2] tracking-tight">设置</h2>
 

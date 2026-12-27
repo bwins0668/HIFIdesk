@@ -66,6 +66,39 @@ const STRAGGLER_MIN_BPS: u64 = 256 * 1024;
 const STRAGGLER_FAST_BASELINE_BPS: u64 = 1_500_000;
 const CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(12);
 
+/// Maximum HTTP error-body bytes buffered for diagnostic snippets (`4 KiB`).
+const MAX_ERROR_SNIPPET_BYTES: usize = 4096;
+
+/// Read a bounded UTF-8 error-body snippet from an unexpected HTTP response.
+/// Streams chunks with a 3s per-chunk timeout and stops immediately once `max_bytes`
+/// have been accumulated so an unexpected multi-GB body can never exhaust memory.
+async fn read_bounded_error_snippet(
+    mut resp: Response,
+    max_bytes: usize,
+    max_chars: usize,
+) -> String {
+    if max_bytes == 0 || max_chars == 0 {
+        return String::new();
+    }
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
+    while buf.len() < max_bytes {
+        let next_chunk = match tokio::time::timeout(Duration::from_secs(3), resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => chunk,
+            _ => break,
+        };
+        let remaining = max_bytes - buf.len();
+        let take = next_chunk.len().min(remaining);
+        buf.extend_from_slice(&next_chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf)
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
 /// 4 MiB threshold above which Baidu Netdisk sliced uploads report a
 /// chunk-combined MD5 instead of whole-file MD5.
 const BAIDU_SLICE_MD5_THRESHOLD: u64 = 4 * 1024 * 1024;
@@ -1532,8 +1565,8 @@ where
                 continue;
             }
             if status != StatusCode::PARTIAL_CONTENT {
-                let body_snippet = resp.text().await.unwrap_or_default();
-                let snippet: String = body_snippet.chars().take(200).collect();
+                let snippet =
+                    read_bounded_error_snippet(resp, MAX_ERROR_SNIPPET_BYTES, 200).await;
                 return Err(AppError::Network(format!(
                     "下载 {} 响应异常 (HTTP {}): {}",
                     spec.filename, status, snippet
@@ -2559,8 +2592,8 @@ where
         }
 
         if !status.is_success() {
-            let body_snippet = response.text().await.unwrap_or_default();
-            let snippet: String = body_snippet.chars().take(240).collect();
+            let snippet =
+                read_bounded_error_snippet(response, MAX_ERROR_SNIPPET_BYTES, 240).await;
             return Err(AppError::Network(format!(
                 "下载 {} 失败 (HTTP {}): {}",
                 spec.filename, status, snippet
@@ -3131,5 +3164,90 @@ mod tests {
 
         l_shutdown.notify_waiters();
         l_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn read_bounded_error_snippet_caps_oversized_response_at_4kib() {
+        const TOTAL_BODY_BYTES: usize = 256 * 1024;
+        const CHUNK_SIZE: usize = 4096;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(Notify::new());
+        let shutdown_srv = Arc::clone(&shutdown);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    res = listener.accept() => res,
+                    _ = shutdown_srv.notified() => break,
+                };
+                let Ok((mut sock, _)) = accepted else {
+                    break;
+                };
+                let shutdown_conn = Arc::clone(&shutdown_srv);
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {TOTAL_BODY_BYTES}\r\nConnection: close\r\n\r\n"
+                    );
+                    if sock.write_all(hdr.as_bytes()).await.is_err() {
+                        return;
+                    }
+
+                    let mut first_chunk = Vec::with_capacity(CHUNK_SIZE);
+                    first_chunk.extend_from_slice(b"ERR_PREFIX:");
+                    first_chunk.resize(CHUNK_SIZE, b'A');
+                    if sock.write_all(&first_chunk).await.is_err() {
+                        return;
+                    }
+                    let _ = sock.flush().await;
+
+                    let rest_chunk = vec![b'B'; CHUNK_SIZE];
+                    let remaining_chunks = (TOTAL_BODY_BYTES / CHUNK_SIZE).saturating_sub(1);
+                    for _ in 0..remaining_chunks {
+                        tokio::select! {
+                            _ = shutdown_conn.notified() => return,
+                            _ = tokio::time::sleep(Duration::from_millis(40)) => {}
+                        }
+                        if sock.write_all(&rest_chunk).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/oversized-error");
+
+        let started = Instant::now();
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let snippet = read_bounded_error_snippet(resp, MAX_ERROR_SNIPPET_BYTES, 200).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "bounded error snippet reader stalled instead of stopping at 4 KiB"
+        );
+        assert!(snippet.starts_with("ERR_PREFIX:"));
+        assert!(snippet.len() <= MAX_ERROR_SNIPPET_BYTES);
+        assert_eq!(snippet.chars().count(), 200);
+        assert!(!snippet.contains('B'));
+
+        let started_full = Instant::now();
+        let resp_full = client.get(&url).send().await.unwrap();
+        let snippet_full =
+            read_bounded_error_snippet(resp_full, MAX_ERROR_SNIPPET_BYTES, 10_000).await;
+        assert!(started_full.elapsed() < Duration::from_secs(2));
+        assert!(snippet_full.starts_with("ERR_PREFIX:"));
+        assert_eq!(snippet_full.len(), MAX_ERROR_SNIPPET_BYTES);
+        assert!(!snippet_full.contains('B'));
+
+        shutdown.notify_waiters();
+        server.abort();
     }
 }

@@ -3696,7 +3696,7 @@ export const DapPage: React.FC = () => {
   return (
     <div ref={pageRootRef} className="min-h-full flex flex-col">
       {/* Sticky Header */}
-      <header className="sticky top-0 z-20 bg-[#0C0D10]/[0.97] border-b border-white/[0.07] px-6 py-4 space-y-3.5">
+      <header className="sticky top-0 z-20 bg-[#0C0D10] border-b border-white/[0.07] px-6 py-4 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="min-w-0">
             <div className="flex items-center gap-2.5 flex-wrap">

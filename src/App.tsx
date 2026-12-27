@@ -1,4 +1,4 @@
-import React, { Suspense, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import {
   AlertCircle,
@@ -11,8 +11,6 @@ import {
 import { isTauriRuntime, tauriApi } from './api/tauri';
 import { PlayerBar } from './components/PlayerBar';
 import { Sidebar } from './components/Sidebar';
-import { CatalogPage } from './pages/CatalogPage';
-import { LibraryPage } from './pages/LibraryPage';
 import { useAppStore } from './store/useAppStore';
 import {
   TOP_MODAL_SELECTOR,
@@ -21,7 +19,13 @@ import {
   resolveEffectiveTrackDuration,
 } from './utils/audioFormat';
 
-// Code-split secondary workspaces (loaded on demand)
+// Code-split primary & secondary workspaces (loaded on demand; primary chunks idle-prewarmed)
+const CatalogPage = lazy(() =>
+  import('./pages/CatalogPage').then((m) => ({ default: m.CatalogPage })),
+);
+const LibraryPage = lazy(() =>
+  import('./pages/LibraryPage').then((m) => ({ default: m.LibraryPage })),
+);
 const DapPage = React.lazy(() =>
   import('./pages/DapPage').then((m) => ({ default: m.DapPage })),
 );
@@ -164,6 +168,30 @@ export const App: React.FC = () => {
   const toasts = useAppStore((s) => s.toasts);
   const dismissToast = useAppStore((s) => s.dismissToast);
   const [isDragOver, setIsDragOver] = useState(false);
+
+  // Idle prewarm primary workspace chunks after first paint for instant tab switching
+  useEffect(() => {
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
+      cancelIdleCallback?: (handle: number) => void;
+    };
+    const prewarm = () => {
+      void import('./pages/LibraryPage').catch(() => {});
+      void import('./pages/CatalogPage').catch(() => {});
+    };
+    if (typeof win.requestIdleCallback === 'function') {
+      const idleId = win.requestIdleCallback(prewarm, { timeout: 600 });
+      return () => {
+        if (typeof win.cancelIdleCallback === 'function') {
+          win.cancelIdleCallback(idleId);
+        }
+      };
+    }
+    const timerId = window.setTimeout(prewarm, 120);
+    return () => {
+      window.clearTimeout(timerId);
+    };
+  }, []);
 
   // Bootstrap initial state & register real-time Tauri event listeners
   useEffect(() => {
@@ -642,28 +670,14 @@ export const App: React.FC = () => {
           id="hiresdesk-main-scroll"
           className="flex-1 min-w-0 h-full overflow-y-auto scroll-smooth"
         >
-          {activeWorkspace === 'catalog' && <CatalogPage />}
-          {activeWorkspace === 'downloads' && (
-            <Suspense fallback={<div className="h-full w-full bg-[#0C0D10]" />}>
-              <DownloadsPage />
-            </Suspense>
-          )}
-          {activeWorkspace === 'library' && <LibraryPage />}
-          {activeWorkspace === 'dap' && (
-            <Suspense fallback={<div className="h-full w-full bg-[#0C0D10]" />}>
-              <DapPage />
-            </Suspense>
-          )}
-          {activeWorkspace === 'optical' && (
-            <Suspense fallback={<div className="h-full w-full bg-[#0C0D10]" />}>
-              <OpticalPage />
-            </Suspense>
-          )}
-          {activeWorkspace === 'settings' && (
-            <Suspense fallback={<div className="h-full w-full bg-[#0C0D10]" />}>
-              <SettingsPage />
-            </Suspense>
-          )}
+          <Suspense fallback={<div className="h-full w-full bg-[#0C0D10]" />}>
+            {activeWorkspace === 'catalog' && <CatalogPage />}
+            {activeWorkspace === 'downloads' && <DownloadsPage />}
+            {activeWorkspace === 'library' && <LibraryPage />}
+            {activeWorkspace === 'dap' && <DapPage />}
+            {activeWorkspace === 'optical' && <OpticalPage />}
+            {activeWorkspace === 'settings' && <SettingsPage />}
+          </Suspense>
         </main>
       </div>
 

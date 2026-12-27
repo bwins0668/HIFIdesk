@@ -1,6 +1,6 @@
 [package]
 name = "hires-desk-launcher"
-version = "15.0.0"
+version = "16.0.0"
 edition = "2021"
 description = "Self-extracting single-file portable launcher for HiResDesk"
 

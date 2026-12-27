@@ -3,7 +3,7 @@
 //! Redline #0 guarantee:
 //! - Strictly offline library metadata, fast 3-window file fingerprinting, Union-Find (`O(N)`)
 //!   clustering, and SQLite/filesystem cleanup governance — zero EQ, zero DSP, zero signal coloration.
-//! - Bulk SQLite loading (`list_local_albums`, `list_all_local_tracks`, `load_local_probe_cache_map`)
+//! - Bulk SQLite loading (`list_local_albums`, `list_all_local_tracks`, `load_probe_file_sizes_map`)
 //!   with zero N+1 queries, clustering 26,000+ tracks in well under 200 ms.
 //! - Version-qualifier safety guard strictly isolates `Live` / `Instrumental` / `Acoustic` /
 //!   `Remix` / `Demo` / `Radio Edit` / language editions from plain Studio masters.
@@ -289,7 +289,7 @@ where
     // 4.a) Bulk SQLite reads (strictly zero N+1 SQLite queries)
     let albums = db.list_local_albums(None, None, false)?;
     let tracks = db.list_all_local_tracks(None, None)?;
-    let raw_probe_cache = db.load_local_probe_cache_map().unwrap_or_default();
+    let raw_probe_sizes = db.load_probe_file_sizes_map().unwrap_or_default();
 
     let scanned_tracks = tracks.len().min(u32::MAX as usize) as u32;
     let scanned_albums = albums.len().min(u32::MAX as usize) as u32;
@@ -297,8 +297,8 @@ where
     check_cancel(cancel, &on_progress, 0, scanned_tracks)?;
 
     let mut probe_size_map: HashMap<String, u64> =
-        HashMap::with_capacity(raw_probe_cache.len().saturating_mul(2));
-    for (raw_path, (sz, _mtime, _json)) in raw_probe_cache {
+        HashMap::with_capacity(raw_probe_sizes.len().saturating_mul(2));
+    for (raw_path, sz) in raw_probe_sizes {
         if sz > 0 {
             let fast_key = fast_lexical_path_key(&raw_path);
             if !fast_key.is_empty() {

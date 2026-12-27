@@ -2664,7 +2664,19 @@ impl DapService {
     ) -> AppResult<diff_sync::DapDiffSummary> {
         let local_albums = db.list_local_albums(None, None, false)?;
         let all_tracks = db.list_all_local_tracks(None, None)?;
-        let probe_cache = db.load_local_probe_cache_map().unwrap_or_default();
+        let raw_probe_sizes = db.load_probe_file_sizes_map().unwrap_or_default();
+        let mut probe_sizes: HashMap<String, u64> =
+            HashMap::with_capacity(raw_probe_sizes.len());
+        for (raw_path, sz) in raw_probe_sizes {
+            if sz == 0 {
+                continue;
+            }
+            let lex_key = lexical_path_key(&raw_path);
+            if !lex_key.is_empty() && lex_key != raw_path {
+                probe_sizes.entry(lex_key).or_insert(sz);
+            }
+            probe_sizes.insert(raw_path, sz);
+        }
 
         let mut tracks_by_album: HashMap<&str, Vec<&LocalTrack>> =
             HashMap::with_capacity(local_albums.len());
@@ -2689,9 +2701,10 @@ impl DapService {
                 if lex_key.is_empty() || !seen_files.insert(lex_key.clone()) {
                     continue;
                 }
-                let size = probe_cache
+                let size = probe_sizes
                     .get(&lex_key)
-                    .map(|(sz, _, _)| *sz)
+                    .or_else(|| probe_sizes.get(&track.file_path))
+                    .copied()
                     .filter(|&sz| sz > 0)
                     .unwrap_or_else(|| {
                         fs::metadata(&track.file_path).map(|m| m.len()).unwrap_or(0)

@@ -22,6 +22,7 @@ const OPTICAL_COVER_USER_AGENT: &str = "HiResDesk/5.0 (https://github.com/bwins0
 const NETEASE_COVER_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 const MAX_OPTICAL_COVER_BYTES: u64 = 15 * 1024 * 1024;
+const MAX_OPTICAL_COVER_DOWNLOAD_BYTES: usize = 15 * 1024 * 1024;
 const TIER4_MIN_CANDIDATE_SCORE: f32 = 0.58;
 const TIER4_MAX_CANDIDATES_TO_TRY: usize = 4;
 
@@ -399,6 +400,56 @@ fn build_caa_candidate_urls_with_base(
     urls
 }
 
+/// Stream an HTTP response body up to `max_bytes` with a 12-second per-chunk timeout.
+/// Immediately rejects oversized `Content-Length` headers and aborts chunked streams the
+/// instant accumulated bytes would exceed `max_bytes`.
+async fn read_bounded_response_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    if resp.content_length().is_some_and(|len| len > max_bytes as u64) {
+        return None;
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(max_bytes).min(256 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+
+    loop {
+        let chunk_opt = match tokio::time::timeout(
+            Duration::from_secs(DOWNLOAD_TIMEOUT_SECS),
+            resp.chunk(),
+        )
+        .await
+        {
+            Ok(Ok(c)) => c,
+            Ok(Err(err)) => {
+                debug!("Optical cover stream read error: {err}");
+                return None;
+            }
+            Err(_) => {
+                debug!("Optical cover stream chunk timed out after {DOWNLOAD_TIMEOUT_SECS}s");
+                return None;
+            }
+        };
+
+        let Some(chunk) = chunk_opt else {
+            break;
+        };
+
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            debug!("Optical cover stream exceeded {max_bytes} byte limit; aborting download");
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    Some(buf)
+}
+
 async fn fetch_caa_cover_with_base(
     base_url: &str,
     release_mbid: Option<&str>,
@@ -436,19 +487,11 @@ async fn fetch_caa_cover_with_base(
             continue;
         }
 
-        if let Some(cl) = resp.content_length() {
-            if cl > MAX_OPTICAL_COVER_BYTES {
-                debug!("CAA cover exceeds 15 MiB ({cl} bytes) for {url}");
-                continue;
-            }
-        }
-
-        let bytes = match resp.bytes().await {
-            Ok(b) => b.to_vec(),
-            Err(err) => {
-                debug!("CAA cover body read failed ({url}): {err}");
-                continue;
-            }
+        let Some(bytes) =
+            read_bounded_response_bytes(resp, MAX_OPTICAL_COVER_DOWNLOAD_BYTES).await
+        else {
+            debug!("CAA cover body read failed or exceeded 15 MiB for {url}");
+            continue;
         };
 
         if ArtworkService::validate_image_bytes(&bytes).is_ok() {
@@ -475,8 +518,12 @@ async fn fetch_caa_cover_with_base(
                         .await
                     {
                         if resp.status() == reqwest::StatusCode::OK {
-                            if let Ok(b) = resp.bytes().await {
-                                let vec_bytes = b.to_vec();
+                            if let Some(vec_bytes) = read_bounded_response_bytes(
+                                resp,
+                                MAX_OPTICAL_COVER_DOWNLOAD_BYTES,
+                            )
+                            .await
+                            {
                                 if ArtworkService::validate_image_bytes(&vec_bytes).is_ok() {
                                     return Some(vec_bytes);
                                 }
@@ -582,11 +629,11 @@ async fn download_validated_cover_url(image_url: &str, timeout: Duration) -> App
         }
     }
 
-    let bytes = resp
-        .bytes()
+    let bytes = read_bounded_response_bytes(resp, MAX_OPTICAL_COVER_DOWNLOAD_BYTES)
         .await
-        .map_err(|e| AppError::Network(format!("读取光盘封面图像数据失败: {e}")))?
-        .to_vec();
+        .ok_or_else(|| {
+            AppError::Network("读取光盘封面图像数据失败或超过 15 MB 上限".to_string())
+        })?;
 
     let _ = ArtworkService::validate_image_bytes(&bytes)?;
     Ok(bytes)
@@ -1026,5 +1073,117 @@ mod tests {
         assert!(saved_ts >= 1);
 
         cleanup_test_cover_files(&disc_id);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_response_bytes_rejects_oversized_chunked_stream() {
+        const CAP_BYTES: usize = 4096;
+        let valid_payload = make_valid_jpg(CAP_BYTES);
+        let valid_payload_srv = valid_payload.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let server_handle = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_srv.load(Ordering::SeqCst) {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req_text = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req_text.lines().next().unwrap_or("");
+
+                if first_line.contains("/chunked-ok") {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    if stream.write_all(hdr.as_bytes()).is_ok() {
+                        for chunk in valid_payload_srv.chunks(1024) {
+                            let len_line = format!("{:x}\r\n", chunk.len());
+                            if stream.write_all(len_line.as_bytes()).is_err()
+                                || stream.write_all(chunk).is_err()
+                                || stream.write_all(b"\r\n").is_err()
+                            {
+                                break;
+                            }
+                        }
+                        let _ = stream.write_all(b"0\r\n\r\n");
+                    }
+                } else if first_line.contains("/chunked-oversized") {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    if stream.write_all(hdr.as_bytes()).is_ok() {
+                        let chunk = vec![0xABu8; 1024];
+                        let len_line = format!("{:x}\r\n", chunk.len());
+                        for _ in 0..64 {
+                            if stream.write_all(len_line.as_bytes()).is_err()
+                                || stream.write_all(&chunk).is_err()
+                                || stream.write_all(b"\r\n").is_err()
+                            {
+                                break;
+                            }
+                        }
+                        let _ = stream.write_all(b"0\r\n\r\n");
+                    }
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        CAP_BYTES * 10
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        let _srv_guard = MockHttpServerGuard {
+            stop,
+            port,
+            handle: Some(server_handle),
+        };
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+
+        let ok_resp = client.get(format!("{base}/chunked-ok")).send().await.unwrap();
+        let ok_bytes = read_bounded_response_bytes(ok_resp, CAP_BYTES)
+            .await
+            .expect("valid chunked stream within cap must succeed");
+        assert_eq!(ok_bytes, valid_payload);
+
+        let over_resp = client
+            .get(format!("{base}/chunked-oversized"))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            read_bounded_response_bytes(over_resp, CAP_BYTES)
+                .await
+                .is_none(),
+            "oversized chunked stream must be rejected"
+        );
+
+        let cl_resp = client
+            .get(format!("{base}/oversized-cl"))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            read_bounded_response_bytes(cl_resp, CAP_BYTES)
+                .await
+                .is_none(),
+            "oversized Content-Length response must be rejected"
+        );
     }
 }

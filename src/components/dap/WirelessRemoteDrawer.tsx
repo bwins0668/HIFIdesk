@@ -1893,7 +1893,7 @@ export const WirelessRemoteDrawer: React.FC<WirelessRemoteDrawerProps> = ({
             }
           }}
         >
-          <div className="px-5 py-3.5 border-b border-white/[0.07] bg-[#0C0D10]/90 flex items-center justify-between gap-3 shrink-0">
+          <div className="px-5 py-3.5 border-b border-white/[0.07] bg-[#0C0D10] flex items-center justify-between gap-3 shrink-0">
             <div className="flex items-center gap-2.5 min-w-0">
               <span className="text-[12px] font-mono tabular-nums text-[#D4A853] shrink-0">
                 {(lightboxImageIndex ?? 0) + 1} / {imageFiles.length}

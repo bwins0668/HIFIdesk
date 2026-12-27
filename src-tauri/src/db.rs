@@ -17,6 +17,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 const READ_POOL_SIZE: usize = 4;
+const SQL_IN_CHUNK_SIZE: usize = 400;
 const TRACK_BOOKMARK_DEDUP_TOLERANCE_SECS: f64 = 0.150_000_001;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -381,6 +382,15 @@ impl Database {
                 modified_at INTEGER NOT NULL,
                 meta_json TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS scan_dir_cache (
+                dir_key TEXT PRIMARY KEY,
+                album_id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                rule_epoch INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_scan_dir_cache_album ON scan_dir_cache(album_id);
 
             CREATE TABLE IF NOT EXISTS optical_disc_cache (
                 disc_id TEXT PRIMARY KEY,
@@ -1261,6 +1271,10 @@ impl Database {
                 next_release_year,
             ],
         )?;
+        tx.execute(
+            "DELETE FROM scan_dir_cache WHERE album_id = ?1",
+            params![album_id],
+        )?;
 
         let updated = tx.query_row(
             "SELECT id, title, artist, format_badge, sample_rate, bit_depth,
@@ -1294,14 +1308,20 @@ impl Database {
         updated_at: i64,
     ) -> AppResult<()> {
         {
-            let conn = self.lock_write()?;
-            let changed = conn.execute(
+            let mut conn = self.lock_write()?;
+            let tx = conn.transaction()?;
+            let changed = tx.execute(
                 "UPDATE local_albums SET cover_path = ?2, cover_updated_at = ?3 WHERE id = ?1",
                 params![album_id, cover_path, updated_at],
             )?;
             if changed == 0 {
                 return Err(AppError::NotFound(format!("Album {album_id} not found")));
             }
+            tx.execute(
+                "DELETE FROM scan_dir_cache WHERE album_id = ?1",
+                params![album_id],
+            )?;
+            tx.commit()?;
         }
         let _ = crate::artwork::thumb_cache::resolve_or_generate_thumb_320_blocking(cover_path);
         Ok(())
@@ -1410,6 +1430,24 @@ impl Database {
                    AND (artist = ?3 OR TRIM(artist) = '' OR LOWER(TRIM(artist)) = LOWER(TRIM(?3)))",
                 params![album_id, artist, old_artist],
             )?;
+        }
+
+        tx.execute(
+            "DELETE FROM scan_dir_cache WHERE album_id = ?1",
+            params![album_id],
+        )?;
+        let mut invalidated_dir_keys = std::collections::HashSet::new();
+        for folder in [old_folder_path.as_str(), effective_folder_path] {
+            for dir_key in Self::expand_path_lookup_keys(folder) {
+                invalidated_dir_keys.insert(dir_key);
+            }
+        }
+        if !invalidated_dir_keys.is_empty() {
+            let mut del_dir_stmt =
+                tx.prepare("DELETE FROM scan_dir_cache WHERE dir_key = ?1")?;
+            for dir_key in &invalidated_dir_keys {
+                del_dir_stmt.execute(params![dir_key])?;
+            }
         }
 
         let mut updated = tx.query_row(
@@ -1697,6 +1735,7 @@ impl Database {
              WHERE track_id IN (SELECT id FROM local_tracks WHERE album_id = ?1)",
             params![id],
         )?;
+        tx.execute("DELETE FROM scan_dir_cache WHERE album_id = ?1", params![id])?;
         tx.execute("DELETE FROM local_albums WHERE id = ?1", params![id])?;
         let _ = crate::audio::history::delete_album_play_stat(&tx, id);
         let _ = crate::audio::history::delete_track_play_stats_by_album(&tx, id);
@@ -1859,6 +1898,10 @@ impl Database {
         tx.execute(
             "DELETE FROM track_bookmarks WHERE track_id = ?1",
             params![track_id],
+        )?;
+        tx.execute(
+            "DELETE FROM scan_dir_cache WHERE album_id = ?1",
+            params![album_id],
         )?;
         let _ = crate::audio::history::delete_track_play_stat(&tx, track_id);
 
@@ -2087,8 +2130,15 @@ impl Database {
         let mut updated: u32 = 0;
         {
             let mut stmt = tx.prepare("UPDATE local_tracks SET file_path = ?1 WHERE id = ?2")?;
+            let mut del_dir_stmt = tx.prepare(
+                "DELETE FROM scan_dir_cache
+                 WHERE album_id IN (SELECT album_id FROM local_tracks WHERE id = ?1)",
+            )?;
             for (track_id, new_file_path) in updates {
                 let affected = stmt.execute(params![new_file_path, track_id])?;
+                if affected > 0 {
+                    del_dir_stmt.execute(params![track_id])?;
+                }
                 updated = updated.saturating_add(affected as u32);
             }
         }
@@ -2124,6 +2174,12 @@ impl Database {
                 ])?;
                 updated = updated.saturating_add(affected as u32);
             }
+        }
+        if updated > 0 {
+            tx.execute(
+                "DELETE FROM scan_dir_cache WHERE album_id = ?1",
+                params![album_id],
+            )?;
         }
         tx.commit()?;
         Ok(updated)
@@ -2387,6 +2443,8 @@ impl Database {
             let mut del_tracks = tx.prepare("DELETE FROM local_tracks WHERE album_id = ?1")?;
             let mut del_cover_attempts =
                 tx.prepare("DELETE FROM cover_fetch_attempts WHERE album_id = ?1")?;
+            let mut del_scan_dir_cache =
+                tx.prepare("DELETE FROM scan_dir_cache WHERE album_id = ?1")?;
             let mut del_albums = tx.prepare("DELETE FROM local_albums WHERE id = ?1")?;
             let mut seen = std::collections::HashSet::with_capacity(album_ids.len());
 
@@ -2398,6 +2456,7 @@ impl Database {
                 del_track_bookmarks.execute(params![album_id])?;
                 del_tracks.execute(params![album_id])?;
                 del_cover_attempts.execute(params![album_id])?;
+                del_scan_dir_cache.execute(params![album_id])?;
                 let _ = crate::audio::history::delete_album_play_stat(&tx, album_id);
                 let _ = crate::audio::history::delete_track_play_stats_by_album(&tx, album_id);
                 let affected = del_albums.execute(params![album_id])?;
@@ -3556,6 +3615,64 @@ impl Database {
         Ok(())
     }
 
+    fn sql_in_placeholders(count: usize) -> String {
+        use std::fmt::Write as _;
+        let mut sql = String::with_capacity(count.saturating_mul(5));
+        for idx in 1..=count {
+            if idx > 1 {
+                sql.push_str(", ");
+            }
+            let _ = write!(sql, "?{idx}");
+        }
+        sql
+    }
+
+    fn expand_path_lookup_keys(raw: &str) -> Vec<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(4);
+        let mut push_unique = |cand: String| {
+            if !cand.is_empty() && !out.contains(&cand) {
+                out.push(cand);
+            }
+        };
+        push_unique(trimmed.to_string());
+        push_unique(Self::normalize_track_path_key(trimmed));
+
+        let p = Path::new(trimmed);
+        let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let resolved_raw = resolved.to_string_lossy();
+        let stripped = resolved_raw
+            .strip_prefix(r"\\?\UNC\")
+            .map(|rest| format!(r"\\{rest}"))
+            .unwrap_or_else(|| {
+                resolved_raw
+                    .strip_prefix(r"\\?\")
+                    .unwrap_or(&resolved_raw)
+                    .to_string()
+            });
+        let unified = stripped.replace('\\', "/");
+        push_unique(unified.trim_end_matches('/').to_lowercase());
+
+        // Also match scanner.rs::normalize_path_key (ASCII lowercase on Windows) so paths
+        // containing non-ASCII uppercase characters hit scanner-persisted keys identically.
+        let mut scanner_norm = unified;
+        if scanner_norm.len() > 1 && !(scanner_norm.len() == 3 && scanner_norm.ends_with(":/")) {
+            while scanner_norm.ends_with('/') && scanner_norm.len() > 1 {
+                scanner_norm.pop();
+            }
+        }
+        let scanner_key = if cfg!(target_os = "windows") {
+            scanner_norm.to_ascii_lowercase()
+        } else {
+            scanner_norm
+        };
+        push_unique(scanner_key);
+        out
+    }
+
     pub fn load_local_probe_cache_map(&self) -> AppResult<HashMap<String, (u64, i64, String)>> {
         self.with_read_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -3573,6 +3690,149 @@ impl Database {
             for row in rows {
                 let (file_path, entry) = row?;
                 map.insert(file_path, entry);
+            }
+            Ok(map)
+        })
+    }
+
+    pub fn load_probe_file_sizes_map(&self) -> AppResult<HashMap<String, u64>> {
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT file_path, size_bytes
+                 FROM local_file_probe_cache",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let file_path: String = row.get(0)?;
+                let size_bytes: i64 = row.get(1)?;
+                Ok((file_path, size_bytes.max(0) as u64))
+            })?;
+            let mut map = HashMap::new();
+            for row in rows {
+                let (file_path, size_bytes) = row?;
+                map.insert(file_path, size_bytes);
+            }
+            Ok(map)
+        })
+    }
+
+    pub fn load_probe_file_sizes_for_paths(
+        &self,
+        paths: &[String],
+    ) -> AppResult<HashMap<String, u64>> {
+        if paths.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut candidate_keys: Vec<String> = Vec::with_capacity(paths.len() * 2);
+        let mut candidate_to_callers: HashMap<String, Vec<usize>> =
+            HashMap::with_capacity(paths.len() * 2);
+        let mut path_variants: Vec<Vec<String>> = Vec::with_capacity(paths.len());
+
+        for (idx, raw) in paths.iter().enumerate() {
+            let variants = Self::expand_path_lookup_keys(raw);
+            for cand in &variants {
+                match candidate_to_callers.get_mut(cand) {
+                    Some(callers) => {
+                        if callers.last().copied() != Some(idx) {
+                            callers.push(idx);
+                        }
+                    }
+                    None => {
+                        candidate_keys.push(cand.clone());
+                        candidate_to_callers.insert(cand.clone(), vec![idx]);
+                    }
+                }
+            }
+            path_variants.push(variants);
+        }
+        if candidate_keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        self.with_read_conn(|conn| {
+            let mut map: HashMap<String, u64> = HashMap::with_capacity(paths.len() * 2);
+            for chunk in candidate_keys.chunks(SQL_IN_CHUNK_SIZE) {
+                let placeholders = Self::sql_in_placeholders(chunk.len());
+                let sql = format!(
+                    "SELECT file_path, size_bytes
+                     FROM local_file_probe_cache
+                     WHERE file_path IN ({placeholders})"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                    let db_path: String = row.get(0)?;
+                    let size_bytes: i64 = row.get(1)?;
+                    Ok((db_path, size_bytes.max(0) as u64))
+                })?;
+                for row in rows {
+                    let (db_path, sz) = row?;
+                    if let Some(caller_indices) = candidate_to_callers.get(&db_path) {
+                        for &idx in caller_indices {
+                            let raw = &paths[idx];
+                            if !raw.is_empty() {
+                                map.insert(raw.clone(), sz);
+                            }
+                            for variant in &path_variants[idx] {
+                                map.insert(variant.clone(), sz);
+                            }
+                        }
+                    }
+                    map.insert(db_path, sz);
+                }
+            }
+            Ok(map)
+        })
+    }
+
+    pub fn load_local_probe_cache_for_paths(
+        &self,
+        paths: &[String],
+    ) -> AppResult<HashMap<String, (u64, i64, String)>> {
+        if paths.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut candidate_keys: Vec<String> = Vec::with_capacity(paths.len() * 2);
+        let mut seen_candidates = std::collections::HashSet::with_capacity(paths.len() * 2);
+        for raw in paths {
+            for cand in Self::expand_path_lookup_keys(raw) {
+                if seen_candidates.insert(cand.clone()) {
+                    candidate_keys.push(cand);
+                }
+            }
+        }
+        if candidate_keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        self.with_read_conn(|conn| {
+            let mut map: HashMap<String, (u64, i64, String)> =
+                HashMap::with_capacity(paths.len());
+            for chunk in candidate_keys.chunks(SQL_IN_CHUNK_SIZE) {
+                let placeholders = Self::sql_in_placeholders(chunk.len());
+                let sql = format!(
+                    "SELECT file_path, size_bytes, modified_at, meta_json
+                     FROM local_file_probe_cache
+                     WHERE file_path IN ({placeholders})"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                    let db_path: String = row.get(0)?;
+                    let size_bytes: i64 = row.get(1)?;
+                    let modified_at: i64 = row.get(2)?;
+                    let meta_json: String = row.get(3)?;
+                    Ok((db_path, (size_bytes.max(0) as u64, modified_at, meta_json)))
+                })?;
+                for row in rows {
+                    let (db_path, entry) = row?;
+                    let norm_cache_key = Self::normalize_cache_path_key(Path::new(&db_path));
+                    if !norm_cache_key.is_empty() && norm_cache_key != db_path {
+                        map.entry(norm_cache_key).or_insert_with(|| entry.clone());
+                    }
+                    let norm_track_key = Self::normalize_track_path_key(&db_path);
+                    if !norm_track_key.is_empty() && norm_track_key != db_path {
+                        map.entry(norm_track_key).or_insert_with(|| entry.clone());
+                    }
+                    map.insert(db_path, entry);
+                }
             }
             Ok(map)
         })
@@ -3614,14 +3874,24 @@ impl Database {
             return Ok(0);
         }
         let mut keys = std::collections::HashSet::with_capacity(paths.len() * 2);
+        let mut dir_keys = std::collections::HashSet::with_capacity(paths.len() * 2);
         for raw in paths {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            keys.insert(trimmed.to_string());
-            keys.insert(Self::normalize_track_path_key(trimmed));
-            keys.insert(Self::normalize_cache_path_key(Path::new(trimmed)));
+            for key in Self::expand_path_lookup_keys(trimmed) {
+                dir_keys.insert(key.clone());
+                keys.insert(key);
+            }
+            if let Some(parent) = Path::new(trimmed).parent() {
+                let parent_str = parent.to_string_lossy();
+                if !parent_str.trim().is_empty() {
+                    for dir_key in Self::expand_path_lookup_keys(&parent_str) {
+                        dir_keys.insert(dir_key);
+                    }
+                }
+            }
         }
         if keys.is_empty() {
             return Ok(0);
@@ -3636,6 +3906,109 @@ impl Database {
                 let affected = stmt.execute(params![key])?;
                 removed = removed.saturating_add(affected);
             }
+        }
+        if !dir_keys.is_empty() {
+            let mut dir_stmt =
+                tx.prepare("DELETE FROM scan_dir_cache WHERE dir_key = ?1")?;
+            for dir_key in &dir_keys {
+                dir_stmt.execute(params![dir_key])?;
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    // -------------------------------------------------------------------------
+    // Directory-Level Incremental Scan Fingerprint Cache (`scan_dir_cache`)
+    // -------------------------------------------------------------------------
+
+    pub fn load_scan_dir_cache_map(&self) -> AppResult<HashMap<String, (String, String, i64)>> {
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT dir_key, album_id, fingerprint, rule_epoch
+                 FROM scan_dir_cache",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    (
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ),
+                ))
+            })?;
+            let mut map = HashMap::new();
+            for row in rows {
+                let (dir_key, entry) = row?;
+                map.insert(dir_key, entry);
+            }
+            Ok(map)
+        })
+    }
+
+    pub fn upsert_scan_dir_cache_batch(
+        &self,
+        entries: &[(String, String, String, i64)],
+    ) -> AppResult<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now().timestamp();
+        let mut conn = self.lock_write()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO scan_dir_cache (dir_key, album_id, fingerprint, rule_epoch, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(dir_key) DO UPDATE SET
+                     album_id = excluded.album_id,
+                     fingerprint = excluded.fingerprint,
+                     rule_epoch = excluded.rule_epoch,
+                     updated_at = excluded.updated_at",
+            )?;
+            for (dir_key, album_id, fingerprint, rule_epoch) in entries {
+                let trimmed_key = dir_key.trim();
+                let trimmed_album = album_id.trim();
+                if trimmed_key.is_empty() || trimmed_album.is_empty() {
+                    continue;
+                }
+                stmt.execute(params![
+                    trimmed_key,
+                    trimmed_album,
+                    fingerprint,
+                    rule_epoch,
+                    now,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_scan_dir_cache_by_album_ids(&self, album_ids: &[String]) -> AppResult<usize> {
+        if album_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut unique_ids: Vec<&str> = Vec::with_capacity(album_ids.len());
+        let mut seen = std::collections::HashSet::with_capacity(album_ids.len());
+        for raw in album_ids {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed) {
+                unique_ids.push(trimmed);
+            }
+        }
+        if unique_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock_write()?;
+        let tx = conn.transaction()?;
+        let mut removed = 0usize;
+        for chunk in unique_ids.chunks(SQL_IN_CHUNK_SIZE) {
+            let placeholders = Self::sql_in_placeholders(chunk.len());
+            let sql = format!("DELETE FROM scan_dir_cache WHERE album_id IN ({placeholders})");
+            let affected = tx.execute(&sql, rusqlite::params_from_iter(chunk.iter().copied()))?;
+            removed = removed.saturating_add(affected);
         }
         tx.commit()?;
         Ok(removed)
@@ -7350,6 +7723,14 @@ mod tests {
         let _ = db.get_local_track("gen-trk-1").unwrap();
         let _ = db.count_library().unwrap();
         let _ = db.load_local_probe_cache_map().unwrap();
+        let _ = db.load_probe_file_sizes_map().unwrap();
+        let _ = db
+            .load_probe_file_sizes_for_paths(&[r"C:\Music\GenTest\01.flac".to_string()])
+            .unwrap();
+        let _ = db
+            .load_local_probe_cache_for_paths(&[r"C:\Music\GenTest\01.flac".to_string()])
+            .unwrap();
+        let _ = db.load_scan_dir_cache_map().unwrap();
         let _ = db.list_playlists().unwrap();
         let _ = db.get_playlist_tracks("missing").unwrap();
         let _ = db.list_smart_playlists().unwrap();
@@ -7401,5 +7782,379 @@ mod tests {
         );
         mem_db.upsert_local_album(&album).unwrap();
         assert_eq!(mem_db.library_generation(), 2);
+    }
+
+    #[test]
+    fn probe_file_sizes_queries_eliminate_10000_row_meta_json_allocation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("v16_probe_diet_bench.db");
+        let db = Database::open(&db_path).unwrap();
+
+        // 1. Seed 10,000 rows into local_file_probe_cache with realistic ~1,800-byte meta_json (~18 MB total)
+        const TOTAL_ROWS: usize = 10_000;
+        let credits_padding = "HiResDesk-Studio-Master-24bit-192kHz-Liner-Notes-".repeat(29);
+        let sample_meta_json = format!(
+            r#"{{"title":"Symphony Movement","artist":"Berliner Philharmoniker","album":"Master Edition","track_no":1,"disc_no":1,"composer":"Gustav Mahler","label":"Deutsche Grammophon","catalog_no":"DG 477 5569","release_year":1973,"format":"FLAC","sample_rate":192000,"bit_depth":24,"channels":2,"duration_secs":482.75,"bitrate_kbps":5420,"has_embedded_cover":true,"classical_probed":true,"notes":"{credits_padding}"}}"#
+        );
+        assert!(
+            sample_meta_json.len() >= 1_750 && sample_meta_json.len() <= 1_900,
+            "expected ~1,800-byte meta_json, got {} bytes",
+            sample_meta_json.len()
+        );
+
+        let seed_entries: Vec<(String, u64, i64, String)> = (0..TOTAL_ROWS)
+            .map(|i| {
+                let alb_idx = i / 12;
+                let trk_idx = (i % 12) + 1;
+                let norm_path = format!("c:/music/bench/album_{alb_idx:04}/track_{trk_idx:02}.flac");
+                let size_bytes = 25_000_000_u64 + (i as u64) * 1_024;
+                let modified_at = 1_735_000_000_i64 + (i as i64);
+                (norm_path, size_bytes, modified_at, sample_meta_json.clone())
+            })
+            .collect();
+        db.upsert_local_probe_cache_batch(&seed_entries).unwrap();
+
+        let gen_before_reads = db.library_generation();
+
+        // 2a. Legacy full map load (allocates all keys + all ~18 MB meta_json)
+        let t_full = std::time::Instant::now();
+        let full_map = db.load_local_probe_cache_map().unwrap();
+        let full_ms = t_full.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(full_map.len(), TOTAL_ROWS);
+        let full_string_bytes: usize = full_map
+            .iter()
+            .map(|(k, (_, _, json))| k.len() + json.len())
+            .sum();
+        assert!(
+            full_string_bytes >= 17_500_000,
+            "expected >= 17.5 MB total string bytes from load_local_probe_cache_map, got {full_string_bytes}"
+        );
+
+        // 2b. Lightweight size-only full map load (zero meta_json allocated)
+        let t_sizes = std::time::Instant::now();
+        let sizes_map = db.load_probe_file_sizes_map().unwrap();
+        let sizes_ms = t_sizes.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(sizes_map.len(), TOTAL_ROWS);
+        let sizes_key_bytes: usize = sizes_map.keys().map(String::len).sum();
+        assert!(
+            sizes_key_bytes * 20 < full_string_bytes,
+            "size-only map ({sizes_key_bytes} B) should be >20x smaller than full probe map ({full_string_bytes} B)"
+        );
+        assert_eq!(
+            sizes_map.get("c:/music/bench/album_0042/track_01.flac"),
+            Some(&(25_000_000_u64 + 504 * 1_024))
+        );
+
+        // 2c. Targeted 12-path album size lookup (raw Windows paths -> < 2 KB total String bytes, O(1) raw + norm hits)
+        assert!(db.load_probe_file_sizes_for_paths(&[]).unwrap().is_empty());
+        let album_42_raw_paths: Vec<String> = (0..12)
+            .map(|k| format!(r"C:\Music\Bench\Album_0042\Track_{:02}.flac", k + 1))
+            .collect();
+        let t_targeted = std::time::Instant::now();
+        let targeted_sizes = db
+            .load_probe_file_sizes_for_paths(&album_42_raw_paths)
+            .unwrap();
+        let targeted_ms = t_targeted.elapsed().as_secs_f64() * 1000.0;
+        let targeted_string_bytes: usize = targeted_sizes.keys().map(String::len).sum();
+        assert!(
+            targeted_string_bytes < 2_048,
+            "targeted 12-path lookup must allocate < 2 KB of String bytes, got {targeted_string_bytes}"
+        );
+        for (k, raw_path) in album_42_raw_paths.iter().enumerate() {
+            let row_idx = 42 * 12 + k;
+            let expected_size = 25_000_000_u64 + (row_idx as u64) * 1_024;
+            let norm_path = format!("c:/music/bench/album_0042/track_{:02}.flac", k + 1);
+            assert_eq!(
+                targeted_sizes.get(raw_path),
+                Some(&expected_size),
+                "raw caller path {raw_path} must hit in O(1)"
+            );
+            assert_eq!(
+                targeted_sizes.get(&norm_path),
+                Some(&expected_size),
+                "normalized path {norm_path} must hit in O(1)"
+            );
+        }
+
+        // Verify batched >400-parameter chunking in load_probe_file_sizes_for_paths
+        let chunk_test_paths: Vec<String> = (0..450)
+            .map(|i| {
+                format!(
+                    r"C:\Music\Bench\Album_{:04}\Track_{:02}.flac",
+                    i / 12,
+                    (i % 12) + 1
+                )
+            })
+            .collect();
+        let chunk_sizes = db
+            .load_probe_file_sizes_for_paths(&chunk_test_paths)
+            .unwrap();
+        for (i, raw_path) in chunk_test_paths.iter().enumerate() {
+            let expected_size = 25_000_000_u64 + (i as u64) * 1_024;
+            assert_eq!(chunk_sizes.get(raw_path), Some(&expected_size));
+        }
+
+        // 2d. Targeted full probe cache lookup for dirty/new directory paths only
+        assert!(db.load_local_probe_cache_for_paths(&[]).unwrap().is_empty());
+        let targeted_probe = db
+            .load_local_probe_cache_for_paths(&album_42_raw_paths)
+            .unwrap();
+        assert_eq!(targeted_probe.len(), 12);
+        for k in 0..12 {
+            let row_idx = 42 * 12 + k;
+            let norm_path = format!("c:/music/bench/album_0042/track_{:02}.flac", k + 1);
+            let (sz, mtime, meta) = targeted_probe
+                .get(&norm_path)
+                .expect("targeted probe cache must contain normalized key");
+            assert_eq!(*sz, 25_000_000_u64 + (row_idx as u64) * 1_024);
+            assert_eq!(*mtime, 1_735_000_000_i64 + (row_idx as i64));
+            assert_eq!(meta.len(), sample_meta_json.len());
+        }
+
+        eprintln!(
+            "[v160-bench] probe_file_sizes_queries_eliminate_10000_row_meta_json_allocation: \
+             rows={TOTAL_ROWS} | load_local_probe_cache_map={full_string_bytes}B ({full_ms:.2}ms) | \
+             load_probe_file_sizes_map={sizes_key_bytes}B ({sizes_ms:.2}ms) | \
+             load_probe_file_sizes_for_paths(12)={targeted_string_bytes}B ({targeted_ms:.2}ms)"
+        );
+
+        assert_eq!(
+            db.library_generation(),
+            gen_before_reads,
+            "probe size/cache WAL reads must not increment library_generation"
+        );
+
+        // 3. Verify scan_dir_cache schema, round-trip, chunked delete, and automatic invalidation
+        {
+            let conn = db.lock().unwrap();
+            let idx_exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(1) FROM sqlite_master WHERE type = 'index' AND name = 'idx_scan_dir_cache_album'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(idx_exists, 1, "missing idx_scan_dir_cache_album");
+        }
+
+        let now = Utc::now().timestamp();
+        for (aid, folder) in [
+            ("sdc-alb-1", r"C:\Music\SDC\Alb1"),
+            ("sdc-alb-2", r"C:\Music\SDC\Alb2"),
+            ("sdc-alb-3", r"C:\Music\SDC\Alb3"),
+        ] {
+            db.upsert_local_album(&LocalAlbum {
+                id: aid.to_string(),
+                title: format!("Album {aid}"),
+                artist: "Artist".to_string(),
+                format_badge: "FLAC 24bit/96kHz".to_string(),
+                sample_rate: 96_000,
+                bit_depth: 24,
+                folder_path: folder.to_string(),
+                track_count: 2,
+                total_duration_secs: 400.0,
+                added_at: now,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        db.replace_album_tracks(
+            "sdc-alb-2",
+            &[
+                LocalTrack {
+                    id: "sdc-t-2a".to_string(),
+                    album_id: "sdc-alb-2".to_string(),
+                    disc_no: 1,
+                    track_no: 1,
+                    title: "Track 1".to_string(),
+                    artist: "Artist".to_string(),
+                    file_path: r"C:\Music\SDC\Alb2\01.flac".to_string(),
+                    duration_secs: 200.0,
+                    format: "FLAC".to_string(),
+                    sample_rate: 96_000,
+                    bit_depth: 24,
+                    channels: 2,
+                    ..Default::default()
+                },
+                LocalTrack {
+                    id: "sdc-t-2b".to_string(),
+                    album_id: "sdc-alb-2".to_string(),
+                    disc_no: 1,
+                    track_no: 2,
+                    title: "Track 2".to_string(),
+                    artist: "Artist".to_string(),
+                    file_path: r"C:\Music\SDC\Alb2\02.flac".to_string(),
+                    duration_secs: 200.0,
+                    format: "FLAC".to_string(),
+                    sample_rate: 96_000,
+                    bit_depth: 24,
+                    channels: 2,
+                    ..Default::default()
+                },
+            ],
+        )
+        .unwrap();
+
+        db.upsert_scan_dir_cache_batch(&[]).unwrap();
+        assert_eq!(db.delete_scan_dir_cache_by_album_ids(&[]).unwrap(), 0);
+        assert!(db.load_scan_dir_cache_map().unwrap().is_empty());
+
+        db.upsert_scan_dir_cache_batch(&[
+            (
+                "c:/music/sdc/alb1".to_string(),
+                "sdc-alb-1".to_string(),
+                "fp-alb1-v1".to_string(),
+                1,
+            ),
+            (
+                "c:/music/sdc/alb2".to_string(),
+                "sdc-alb-2".to_string(),
+                "fp-alb2-v1".to_string(),
+                1,
+            ),
+            (
+                "c:/music/sdc/alb3".to_string(),
+                "sdc-alb-3".to_string(),
+                "fp-alb3-v1".to_string(),
+                1,
+            ),
+        ])
+        .unwrap();
+
+        let loaded_sdc = db.load_scan_dir_cache_map().unwrap();
+        assert_eq!(loaded_sdc.len(), 3);
+        assert_eq!(
+            loaded_sdc.get("c:/music/sdc/alb1"),
+            Some(&("sdc-alb-1".to_string(), "fp-alb1-v1".to_string(), 1))
+        );
+
+        // Upsert updates existing dir_key in place
+        db.upsert_scan_dir_cache_batch(&[(
+            "c:/music/sdc/alb1".to_string(),
+            "sdc-alb-1".to_string(),
+            "fp-alb1-v2".to_string(),
+            2,
+        )])
+        .unwrap();
+        assert_eq!(
+            db.load_scan_dir_cache_map()
+                .unwrap()
+                .get("c:/music/sdc/alb1"),
+            Some(&("sdc-alb-1".to_string(), "fp-alb1-v2".to_string(), 2))
+        );
+
+        // Auto-invalidation on update_local_album_cover
+        db.update_local_album_cover("sdc-alb-1", Some(r"C:\Music\SDC\Alb1\cover.jpg"), now)
+            .unwrap();
+        let after_cover = db.load_scan_dir_cache_map().unwrap();
+        assert!(!after_cover.contains_key("c:/music/sdc/alb1"));
+        assert!(after_cover.contains_key("c:/music/sdc/alb2"));
+        assert!(after_cover.contains_key("c:/music/sdc/alb3"));
+
+        // Auto-invalidation on update_local_album_meta_and_folder
+        db.upsert_scan_dir_cache_batch(&[(
+            "c:/music/sdc/alb1".to_string(),
+            "sdc-alb-1".to_string(),
+            "fp-alb1-v3".to_string(),
+            1,
+        )])
+        .unwrap();
+        db.update_local_album_meta_and_folder(
+            "sdc-alb-1",
+            "Album 1 Renamed",
+            "Artist",
+            Some(r"C:\Music\SDC\Alb1Renamed"),
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(!db
+            .load_scan_dir_cache_map()
+            .unwrap()
+            .contains_key("c:/music/sdc/alb1"));
+
+        // Auto-invalidation on delete_local_album
+        db.upsert_scan_dir_cache_batch(&[(
+            "c:/music/sdc/alb1renamed".to_string(),
+            "sdc-alb-1".to_string(),
+            "fp-alb1-v4".to_string(),
+            1,
+        )])
+        .unwrap();
+        db.delete_local_album("sdc-alb-1").unwrap();
+        let after_del_alb = db.load_scan_dir_cache_map().unwrap();
+        assert!(!after_del_alb.contains_key("c:/music/sdc/alb1renamed"));
+        assert!(after_del_alb.contains_key("c:/music/sdc/alb2"));
+        assert!(after_del_alb.contains_key("c:/music/sdc/alb3"));
+
+        // Auto-invalidation on delete_local_track (even when sibling track remains)
+        assert_eq!(
+            db.delete_local_track("sdc-t-2a").unwrap(),
+            Some(("sdc-alb-2".to_string(), false))
+        );
+        assert!(!db
+            .load_scan_dir_cache_map()
+            .unwrap()
+            .contains_key("c:/music/sdc/alb2"));
+
+        // Auto-invalidation on invalidate_probe_cache_paths (parent directory key)
+        db.upsert_scan_dir_cache_batch(&[(
+            "c:/music/sdc/alb2".to_string(),
+            "sdc-alb-2".to_string(),
+            "fp-alb2-v2".to_string(),
+            1,
+        )])
+        .unwrap();
+        let _ = db
+            .invalidate_probe_cache_paths(&[r"C:\Music\SDC\Alb2\02.flac".to_string()])
+            .unwrap();
+        assert!(!db
+            .load_scan_dir_cache_map()
+            .unwrap()
+            .contains_key("c:/music/sdc/alb2"));
+
+        // Auto-invalidation on delete_local_albums_batch
+        db.upsert_scan_dir_cache_batch(&[(
+            "c:/music/sdc/alb2".to_string(),
+            "sdc-alb-2".to_string(),
+            "fp-alb2-v3".to_string(),
+            1,
+        )])
+        .unwrap();
+        assert_eq!(
+            db.delete_local_albums_batch(&["sdc-alb-2".to_string()])
+                .unwrap(),
+            1
+        );
+        assert!(!db
+            .load_scan_dir_cache_map()
+            .unwrap()
+            .contains_key("c:/music/sdc/alb2"));
+
+        // Explicit delete_scan_dir_cache_by_album_ids (including >400 chunking)
+        let bulk_entries: Vec<(String, String, String, i64)> = (0..450)
+            .map(|i| {
+                (
+                    format!("c:/music/sdc/bulk_{i:04}"),
+                    format!("bulk-alb-{i:04}"),
+                    format!("fp-{i:04}"),
+                    1,
+                )
+            })
+            .collect();
+        db.upsert_scan_dir_cache_batch(&bulk_entries).unwrap();
+        let mut bulk_delete_ids: Vec<String> = (0..450)
+            .map(|i| format!("bulk-alb-{i:04}"))
+            .collect();
+        bulk_delete_ids.push("sdc-alb-3".to_string());
+        assert_eq!(
+            db.delete_scan_dir_cache_by_album_ids(&bulk_delete_ids)
+                .unwrap(),
+            451
+        );
+        assert!(db.load_scan_dir_cache_map().unwrap().is_empty());
+
+        drop(db);
+        drop(tmp);
     }
 }

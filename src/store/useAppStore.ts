@@ -456,6 +456,8 @@ let cuePreviewRequestSeq = 0;
 let catalogFetchSeq = 0;
 let albumDetailFetchSeq = 0;
 let libraryRefreshSeq = 0;
+let libraryAutoRefreshDebounceTimer: number | null = null;
+let libraryAutoRefreshSeq = 0;
 let lastWaveformFilePath: string | null = null;
 let lastPlayStatTrackId: string | null = null;
 let lastAnnouncedOpticalDiscId: string | null = null;
@@ -2445,6 +2447,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           title: '未找到网盘下载链接',
           description: '已打开专辑详情页',
         });
+        albumDetailFetchSeq += 1;
         set({
           detailOpen: true,
           detailLoading: false,
@@ -2667,20 +2670,32 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   handleLibraryAutoRefreshed: async () => {
     if (!isTauriRuntime()) return;
-    try {
-      const [albums, favoriteTracks, playlists] = await Promise.all([
-        tauriApi.libraryListAlbums(),
-        tauriApi.libraryListFavoriteTracks(),
-        tauriApi.libraryListPlaylists(),
-      ]);
-      set({ localAlbums: albums, favoriteTracks, playlists });
-      if (get().allLocalTracks.length > 0) {
-        const allTracks = await tauriApi.libraryListAllTracks(null, null);
-        set({ allLocalTracks: allTracks });
-      }
-    } catch {
-      // Silent background refresh should never disturb active UI
+    if (libraryAutoRefreshDebounceTimer !== null) {
+      window.clearTimeout(libraryAutoRefreshDebounceTimer);
+      libraryAutoRefreshDebounceTimer = null;
     }
+    libraryAutoRefreshDebounceTimer = window.setTimeout(() => {
+      libraryAutoRefreshDebounceTimer = null;
+      const seq = ++libraryAutoRefreshSeq;
+      void (async () => {
+        try {
+          const [albums, favoriteTracks, playlists] = await Promise.all([
+            tauriApi.libraryListAlbums(),
+            tauriApi.libraryListFavoriteTracks(),
+            tauriApi.libraryListPlaylists(),
+          ]);
+          if (seq !== libraryAutoRefreshSeq) return;
+          set({ localAlbums: albums, favoriteTracks, playlists });
+          if (get().allLocalTracks.length > 0) {
+            const allTracks = await tauriApi.libraryListAllTracks(null, null);
+            if (seq !== libraryAutoRefreshSeq) return;
+            set({ allLocalTracks: allTracks });
+          }
+        } catch {
+          // Silent background refresh should never disturb active UI
+        }
+      })();
+    }, 250);
   },
 
   loadCurrentTrackMediaAssets: async (trackIdOrPath) => {
