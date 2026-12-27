@@ -14,6 +14,7 @@ import net.cnhifi.hiresdap.MainActivity
 import net.cnhifi.hiresdap.R
 import net.cnhifi.hiresdap.audio.HiResPlaybackService
 import net.cnhifi.hiresdap.audio.PlaybackNotificationMeta
+import java.lang.ref.WeakReference
 
 /**
  * Minimalist Graphite-Black-Gold `4x1` / `4x2` Android Home Screen Playback Widget.
@@ -21,7 +22,9 @@ import net.cnhifi.hiresdap.audio.PlaybackNotificationMeta
  * Battery & Memory discipline:
  * - `updatePeriodMillis="0"` -> zero periodic background wakeups or timers.
  * - Strictly event-driven: pushed only when [HiResPlaybackService] updates track/play state.
- * - Downsamples cover art to `<= 192x192` so Binder `RemoteViews` transactions stay tiny (< 150 KB).
+ * - Fingerprints display fields + source artwork identity so redundant `playback:state` events
+ *   skip `Bitmap.createScaledBitmap` and `AppWidgetManager.updateAppWidget` Binder IPC completely.
+ * - Single-slot scaled `<= 192x192` cover cache prevents repeated bitmap allocations across toggles.
  */
 class HiResPlayerAppWidget : AppWidgetProvider() {
 
@@ -31,6 +34,9 @@ class HiResPlayerAppWidget : AppWidgetProvider() {
         appWidgetIds: IntArray,
     ) {
         val meta = latestMeta
+        synchronized(widgetCacheLock) {
+            lastPushedFingerprint = computeFingerprint(appWidgetIds, meta)
+        }
         for (widgetId in appWidgetIds) {
             val options = appWidgetManager.getAppWidgetOptions(widgetId)
             val views = buildRemoteViews(context, meta, options)
@@ -48,6 +54,17 @@ class HiResPlayerAppWidget : AppWidgetProvider() {
         appWidgetManager.updateAppWidget(appWidgetId, views)
     }
 
+    internal data class WidgetRenderFingerprint(
+        val idsHash: Int,
+        val title: String,
+        val artist: String,
+        val album: String,
+        val formatBadge: String,
+        val isPlaying: Boolean,
+        val artworkIdentityHash: Int,
+        val artworkGenId: Int,
+    )
+
     companion object {
         private const val MAX_WIDGET_COVER_PX = 192
         private const val TALL_LAYOUT_MIN_HEIGHT_DP = 110
@@ -56,8 +73,57 @@ class HiResPlayerAppWidget : AppWidgetProvider() {
         private const val REQ_WIDGET_TOGGLE = 8103
         private const val REQ_WIDGET_NEXT = 8104
 
+        private val widgetCacheLock = Any()
+
         @Volatile
         private var latestMeta: PlaybackNotificationMeta = PlaybackNotificationMeta()
+
+        private var lastPushedFingerprint: WidgetRenderFingerprint? = null
+        private var cachedSrcArtworkRef: WeakReference<Bitmap>? = null
+        private var cachedSrcGenerationId: Int = -1
+        private var cachedDownsampledArtwork: Bitmap? = null
+
+        internal fun computeFingerprint(
+            ids: IntArray,
+            meta: PlaybackNotificationMeta,
+        ): WidgetRenderFingerprint {
+            val art = meta.artwork?.takeUnless { runCatching { it.isRecycled }.getOrDefault(false) }
+            val artId = if (art != null) System.identityHashCode(art) else 0
+            val artGen = if (art != null) runCatching { art.generationId }.getOrDefault(0) else 0
+            return WidgetRenderFingerprint(
+                idsHash = ids.contentHashCode(),
+                title = meta.title,
+                artist = meta.artist,
+                album = meta.album,
+                formatBadge = meta.formatBadge,
+                isPlaying = meta.isPlaying,
+                artworkIdentityHash = artId,
+                artworkGenId = artGen,
+            )
+        }
+
+        internal fun shouldPushAndRecordFingerprint(
+            ids: IntArray,
+            meta: PlaybackNotificationMeta,
+        ): Boolean {
+            val fp = computeFingerprint(ids, meta)
+            synchronized(widgetCacheLock) {
+                if (fp == lastPushedFingerprint) {
+                    return false
+                }
+                lastPushedFingerprint = fp
+                return true
+            }
+        }
+
+        internal fun resetDedupCacheForTest() {
+            synchronized(widgetCacheLock) {
+                lastPushedFingerprint = null
+                cachedSrcArtworkRef = null
+                cachedSrcGenerationId = -1
+                cachedDownsampledArtwork = null
+            }
+        }
 
         fun pushUpdate(context: Context, meta: PlaybackNotificationMeta) {
             latestMeta = meta
@@ -66,6 +132,10 @@ class HiResPlayerAppWidget : AppWidgetProvider() {
             val component = ComponentName(appCtx, HiResPlayerAppWidget::class.java)
             val ids = runCatching { mgr.getAppWidgetIds(component) }.getOrNull() ?: return
             if (ids.isEmpty()) return
+
+            if (!shouldPushAndRecordFingerprint(ids, meta)) {
+                return
+            }
 
             for (widgetId in ids) {
                 runCatching {
@@ -168,12 +238,30 @@ class HiResPlayerAppWidget : AppWidgetProvider() {
             if (w <= MAX_WIDGET_COVER_PX && h <= MAX_WIDGET_COVER_PX) {
                 return src
             }
+            val genId = runCatching { src.generationId }.getOrDefault(0)
+            synchronized(widgetCacheLock) {
+                val cachedSrc = cachedSrcArtworkRef?.get()
+                val cachedOut = cachedDownsampledArtwork
+                if (cachedSrc === src &&
+                    cachedSrcGenerationId == genId &&
+                    cachedOut != null &&
+                    !cachedOut.isRecycled
+                ) {
+                    return cachedOut
+                }
+            }
             val scale = MAX_WIDGET_COVER_PX.toFloat() / maxOf(w, h).toFloat()
             val outW = (w * scale).toInt().coerceAtLeast(1)
             val outH = (h * scale).toInt().coerceAtLeast(1)
-            return runCatching {
+            val scaled = runCatching {
                 Bitmap.createScaledBitmap(src, outW, outH, true)
             }.getOrDefault(src)
+            synchronized(widgetCacheLock) {
+                cachedSrcArtworkRef = WeakReference(src)
+                cachedSrcGenerationId = genId
+                cachedDownsampledArtwork = scaled
+            }
+            return scaled
         }
     }
 }

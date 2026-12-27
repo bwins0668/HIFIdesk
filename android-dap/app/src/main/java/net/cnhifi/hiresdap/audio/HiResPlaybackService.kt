@@ -49,6 +49,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import net.cnhifi.hiresdap.R
 import net.cnhifi.hiresdap.core.NativeBridge
+import net.cnhifi.hiresdap.state.stripPrefixIgnoreCaseSafe
 import net.cnhifi.hiresdap.ui.components.ThumbDiskCache
 import net.cnhifi.hiresdap.ui.components.formatAudioSpecShort
 import net.cnhifi.hiresdap.widget.HiResPlayerAppWidget
@@ -139,6 +140,18 @@ private data class RouteSyncSlice(
     val isDop: Boolean,
     val routedDeviceName: String,
     val routedDeviceType: String,
+)
+
+private data class NotificationRenderFingerprint(
+    val title: String,
+    val artist: String,
+    val album: String,
+    val formatBadge: String,
+    val isPlaying: Boolean,
+    val artworkIdentityHash: Int,
+    val artworkGenId: Int,
+    val promoteForeground: Boolean,
+    val wantsDataSync: Boolean,
 )
 
 private data class Uac2RateSnapshot(
@@ -234,6 +247,9 @@ class HiResPlaybackService : Service() {
 
     @Volatile
     private var isInForeground: Boolean = false
+
+    @Volatile
+    private var lastPostedNotificationFingerprint: NotificationRenderFingerprint? = null
 
     @Volatile
     private var mediaKeysEnabled: Boolean = true
@@ -1919,16 +1935,34 @@ class HiResPlaybackService : Service() {
         updatePlaybackStateOnly(meta)
         HiResPlayerAppWidget.pushUpdate(applicationContext, meta)
 
+        val wantsDataSync = promoteForeground && hasActiveBackgroundTransfers()
+        val art = meta.artwork?.takeUnless { runCatching { it.isRecycled }.getOrDefault(false) }
+        val fp = NotificationRenderFingerprint(
+            title = meta.title,
+            artist = meta.artist,
+            album = meta.album,
+            formatBadge = meta.formatBadge,
+            isPlaying = meta.isPlaying,
+            artworkIdentityHash = if (art != null) System.identityHashCode(art) else 0,
+            artworkGenId = if (art != null) runCatching { art.generationId }.getOrDefault(0) else 0,
+            promoteForeground = promoteForeground,
+            wantsDataSync = wantsDataSync,
+        )
+        if (fp == lastPostedNotificationFingerprint && (!promoteForeground || isInForeground)) {
+            return
+        }
+
         val notification = buildNotification(meta)
         if (promoteForeground) {
             // Android 12+ / 14+ safe guard against ForegroundServiceStartNotAllowedException
             // or MissingForegroundServiceTypeException when dataSync isn't yet in manifest.
-            val wantsDataSync = hasActiveBackgroundTransfers()
             promoteForegroundSafe(notification, includeMedia = true, includeDataSync = wantsDataSync)
+            lastPostedNotificationFingerprint = fp
         } else if (isInForeground) {
             runCatching {
                 notificationManager.notify(NOTIFICATION_ID, notification)
             }
+            lastPostedNotificationFingerprint = fp
         }
     }
 
@@ -2540,8 +2574,10 @@ class HiResPlaybackService : Service() {
             return ""
         }
         val cleanArtist = artist.trim()
-        if (cleanArtist.isNotEmpty() && name.startsWith("$cleanArtist - ", ignoreCase = true)) {
-            name = name.substring(cleanArtist.length + 3).trim()
+        if (cleanArtist.isNotEmpty()) {
+            name.stripPrefixIgnoreCaseSafe("$cleanArtist - ")?.let { stripped ->
+                name = stripped.trim()
+            }
         }
         return name
     }
@@ -2681,6 +2717,7 @@ class HiResPlaybackService : Service() {
             }
             isInForeground = false
             dataSyncForegroundActive = false
+            lastPostedNotificationFingerprint = null
         }
     }
 
@@ -2700,6 +2737,7 @@ class HiResPlaybackService : Service() {
             }
             isInForeground = false
             dataSyncForegroundActive = false
+            lastPostedNotificationFingerprint = null
             if (!hasLoadedTrack) {
                 stopSelf()
             }
@@ -2758,6 +2796,7 @@ class HiResPlaybackService : Service() {
                         )
                     }
                     isInForeground = false
+                    lastPostedNotificationFingerprint = null
                     if (hasLoadedTrack) {
                         schedulePauseIdleStandby()
                     }

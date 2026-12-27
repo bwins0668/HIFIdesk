@@ -431,6 +431,12 @@ class DirectAudioTrackEngine(
         .allocateDirect(PROMOTED_BUFFER_CAPACITY_BYTES)
         .order(ByteOrder.LITTLE_ENDIAN)
 
+    // Dedicated direct buffer exclusively for `drainTrackTailAndWait` so caller-thread teardown
+    // after `thread.join()` timeout can NEVER race with `-19` thread's `promotedDirectBuffer`.
+    private val drainDirectBuffer: ByteBuffer = ByteBuffer
+        .allocateDirect(PROMOTED_BUFFER_CAPACITY_BYTES)
+        .order(ByteOrder.LITTLE_ENDIAN)
+
     private val pullScratchBytes = ByteArray(DIRECT_BUFFER_CAPACITY_BYTES)
     private val promoteScratchBytes = ByteArray(PROMOTED_BUFFER_CAPACITY_BYTES)
     private val zeroScratchBytes = ByteArray(PROMOTED_BUFFER_CAPACITY_BYTES)
@@ -1566,7 +1572,7 @@ class DirectAudioTrackEngine(
                 !abortCheck()
             ) {
                 if (!isDop) {
-                    // Zero-allocation PCM digital zero drain via pre-allocated promotedDirectBuffer
+                    // Zero-allocation PCM digital zero drain via isolated drainDirectBuffer
                     val totalSilenceFrames = ((sampleRateHz.toLong() * ANTI_POP_DRAIN_MS.toLong()) / 1000L)
                         .toInt()
                         .coerceAtLeast(2)
@@ -1574,13 +1580,13 @@ class DirectAudioTrackEngine(
                     val chunkCap = (PROMOTED_BUFFER_CAPACITY_BYTES / frameSize) * frameSize
                     while (bytesLeft > 0 && !abortCheck() && track.state == AudioTrack.STATE_INITIALIZED) {
                         val chunkBytes = minOf(bytesLeft, chunkCap)
-                        promotedDirectBuffer.clear()
-                        promotedDirectBuffer.put(zeroScratchBytes, 0, chunkBytes)
-                        promotedDirectBuffer.flip()
+                        drainDirectBuffer.clear()
+                        drainDirectBuffer.put(zeroScratchBytes, 0, chunkBytes)
+                        drainDirectBuffer.flip()
                         var rem = chunkBytes
                         while (rem > 0 && !abortCheck() && track.state == AudioTrack.STATE_INITIALIZED) {
                             val w = try {
-                                track.write(promotedDirectBuffer, rem, AudioTrack.WRITE_BLOCKING)
+                                track.write(drainDirectBuffer, rem, AudioTrack.WRITE_BLOCKING)
                             } catch (_: Throwable) {
                                 AudioTrack.ERROR_INVALID_OPERATION
                             }
@@ -1608,13 +1614,13 @@ class DirectAudioTrackEngine(
                         val chunkCap = (PROMOTED_BUFFER_CAPACITY_BYTES / frameSize) * frameSize
                         while (offset < silence.size && !abortCheck() && track.state == AudioTrack.STATE_INITIALIZED) {
                             val chunkBytes = minOf(silence.size - offset, chunkCap)
-                            promotedDirectBuffer.clear()
-                            promotedDirectBuffer.put(silence, offset, chunkBytes)
-                            promotedDirectBuffer.flip()
+                            drainDirectBuffer.clear()
+                            drainDirectBuffer.put(silence, offset, chunkBytes)
+                            drainDirectBuffer.flip()
                             var rem = chunkBytes
                             while (rem > 0 && !abortCheck() && track.state == AudioTrack.STATE_INITIALIZED) {
                                 val w = try {
-                                    track.write(promotedDirectBuffer, rem, AudioTrack.WRITE_BLOCKING)
+                                    track.write(drainDirectBuffer, rem, AudioTrack.WRITE_BLOCKING)
                                 } catch (_: Throwable) {
                                     AudioTrack.ERROR_INVALID_OPERATION
                                 }

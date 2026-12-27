@@ -25,6 +25,53 @@ use crate::error::{AppError, AppResult};
 use crate::pipeline::extractor::sanitize_windows_filename;
 
 /// Mandatory User-Agent required by Baidu Netdisk official `dlink` downloads.
+/// Maximum bytes read from an unexpected HTTP error/HTML body before truncating
+/// so a multi-GB `200 OK` binary stream (when `206 Partial Content` was expected)
+/// can never OOM a 4GB RAM Android DAP.
+pub(crate) const MAX_HTTP_ERROR_SNIPPET_BYTES: usize = 4 * 1024;
+pub(crate) const MAX_BAIDU_API_TEXT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Stream an HTTP response body into UTF-8 text capped strictly at `max_bytes`.
+pub(crate) async fn read_response_text_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, reqwest::Error> {
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
+    while let Some(chunk) = resp.chunk().await? {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Pure byte-stream truncation helper backing unit tests for bounded HTTP text caps.
+#[cfg(test)]
+pub(crate) fn collect_chunks_bounded<'a, I>(chunks: I, max_bytes: usize) -> String
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
+    for chunk in chunks {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 pub const BAIDU_DLINK_USER_AGENT: &str = "pan.baidu.com";
 
 /// Required free disk space multiplier (2.2x total download size to cover archive + extracted audio).
@@ -2317,7 +2364,9 @@ where
                 continue;
             }
             if status != StatusCode::PARTIAL_CONTENT {
-                let body_snippet = resp.text().await.unwrap_or_default();
+                let body_snippet = read_response_text_bounded(resp, MAX_HTTP_ERROR_SNIPPET_BYTES)
+                    .await
+                    .unwrap_or_default();
                 let snippet: String = body_snippet.chars().take(200).collect();
                 return Err(AppError::Network(format!(
                     "下载 {} 响应异常 (HTTP {}): {}",
@@ -3669,7 +3718,9 @@ where
         }
 
         if !status.is_success() {
-            let body_snippet = response.text().await.unwrap_or_default();
+            let body_snippet = read_response_text_bounded(response, MAX_HTTP_ERROR_SNIPPET_BYTES)
+                .await
+                .unwrap_or_default();
             let snippet: String = body_snippet.chars().take(240).collect();
             return Err(AppError::Network(format!(
                 "下载 {} 失败 (HTTP {}): {}",

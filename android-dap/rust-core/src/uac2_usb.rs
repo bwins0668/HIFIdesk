@@ -4178,34 +4178,93 @@ mod android_usbfs {
         }
 
         // When hardware disconnected, use non-blocking `USBDEVFS_REAPURBNDELAY` so a dead OTG port
-        // can NEVER block the exiting reaper thread.
-        let reap_ioctl = if fatal_disconnect_errno.is_some() || abort_flag.load(Ordering::Acquire) {
+        // can NEVER block the exiting reaper thread; still retry `EINTR` and poll bounded `EAGAIN`
+        // (up to 60ms) so kernel HCD asynchronous unlink finishes before `urbs`/`buffers` drop!
+        let nonblocking = fatal_disconnect_errno.is_some() || abort_flag.load(Ordering::Acquire);
+        let reap_ioctl = if nonblocking {
             USBDEVFS_REAPURBNDELAY
         } else {
             USBDEVFS_REAPURB
         };
-        for _ in 0..(ISO_URB_COUNT + 1) {
-            if !in_flight.iter().any(|&x| x) && !fb_in_flight {
-                break;
-            }
-            let mut reaped_ptr: *mut c_void = std::ptr::null_mut();
-            if unsafe { ioctl_ptr(fd, reap_ioctl, &mut reaped_ptr) }.is_ok()
-                && !reaped_ptr.is_null()
-            {
-                let reaped_hdr = unsafe { &*(reaped_ptr as *const UsbdevfsUrb) };
-                let ctx = reaped_hdr.usercontext as usize;
-                if ctx < ISO_URB_COUNT {
-                    in_flight[ctx] = false;
-                } else if ctx == FEEDBACK_URB_CTX {
-                    fb_in_flight = false;
+        super::reap_discarded_urbs_until_drained(
+            &mut in_flight,
+            &mut fb_in_flight,
+            nonblocking,
+            || {
+                let mut reaped_ptr: *mut c_void = std::ptr::null_mut();
+                match unsafe { ioctl_ptr(fd, reap_ioctl, &mut reaped_ptr) } {
+                    Ok(_) if !reaped_ptr.is_null() => {
+                        let reaped_hdr = unsafe { &*(reaped_ptr as *const UsbdevfsUrb) };
+                        Ok(Some(reaped_hdr.usercontext as usize))
+                    }
+                    Ok(_) => Ok(None),
+                    Err(e) => Err(e),
                 }
-            } else {
-                break;
-            }
-        }
+            },
+        );
 
         fatal_disconnect_errno
     }
+}
+
+/// Sentinel URB `usercontext` value tagging the asynchronous ISO IN feedback URB.
+pub(crate) const FEEDBACK_URB_CTX_ID: usize = usize::MAX;
+
+/// Drain discarded in-flight audio OUT + feedback IN URBs before freeing userspace DMA buffers:
+/// - Always retries `EINTR` (`ErrorKind::Interrupted`) instead of leaking active kernel URBs.
+/// - On non-blocking `USBDEVFS_REAPURBNDELAY`, polls bounded `WouldBlock` (`EAGAIN`) up to 60ms
+///   while HCD finishes asynchronous unlink, exiting immediately on terminal disconnect (`ENODEV`,
+///   `EBADF`, `ENXIO`, `ESHUTDOWN`) or once every in-flight slot has been reaped.
+pub(crate) fn reap_discarded_urbs_until_drained<F>(
+    in_flight: &mut [bool; ISO_URB_COUNT],
+    fb_in_flight: &mut bool,
+    nonblocking: bool,
+    mut try_reap_ctx: F,
+) -> usize
+where
+    F: FnMut() -> std::io::Result<Option<usize>>,
+{
+    const MAX_EAGAIN_POLLS: usize = 60;
+    const MAX_EINTR_RETRIES: usize = 64;
+    let mut reaped_count = 0usize;
+    let mut eagain_polls = 0usize;
+    let mut eintr_retries = 0usize;
+
+    while in_flight.iter().any(|&x| x) || *fb_in_flight {
+        match try_reap_ctx() {
+            Ok(Some(ctx)) => {
+                eagain_polls = 0;
+                eintr_retries = 0;
+                if ctx < ISO_URB_COUNT {
+                    if in_flight[ctx] {
+                        in_flight[ctx] = false;
+                        reaped_count += 1;
+                    }
+                } else if ctx == FEEDBACK_URB_CTX_ID && *fb_in_flight {
+                    *fb_in_flight = false;
+                    reaped_count += 1;
+                }
+            }
+            Ok(None) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                eintr_retries += 1;
+                if eintr_retries >= MAX_EINTR_RETRIES {
+                    break;
+                }
+                continue;
+            }
+            Err(e) if nonblocking && e.kind() == std::io::ErrorKind::WouldBlock => {
+                eagain_polls += 1;
+                if eagain_polls >= MAX_EAGAIN_POLLS {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+    reaped_count
 }
 
 // ============================================================================

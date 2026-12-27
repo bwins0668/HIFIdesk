@@ -1545,8 +1545,16 @@ where
                 }
                 match entry.read(&mut copy_buf) {
                     Ok(0) => break,
-                    Ok(n) => writer.write_all(&copy_buf[..n])?,
+                    Ok(n) => {
+                        if let Err(io_err) = writer.write_all(&copy_buf[..n]) {
+                            drop(writer);
+                            let _ = fs::remove_file(&dest_path);
+                            return Err(AppError::Io(io_err.to_string()));
+                        }
+                    }
                     Err(io_err) => {
+                        drop(writer);
+                        let _ = fs::remove_file(&dest_path);
                         let msg = io_err.to_string().to_ascii_lowercase();
                         if is_encrypted
                             && (io_err.kind() == std::io::ErrorKind::InvalidData
@@ -1564,7 +1572,11 @@ where
                     }
                 }
             }
-            writer.flush()?;
+            if let Err(io_err) = writer.flush() {
+                drop(writer);
+                let _ = fs::remove_file(&dest_path);
+                return Err(AppError::Io(io_err.to_string()));
+            }
         }
 
         let pct = (((i + 1) as f64) / (total as f64) * 100.0).clamp(0.0, 100.0);
@@ -1740,11 +1752,15 @@ where
                     Ok(0) => break,
                     Ok(n) => {
                         if let Err(e) = writer.write_all(&copy_buf[..n]) {
+                            drop(writer);
+                            let _ = fs::remove_file(&dest_path);
                             inner_err = Some(AppError::Io(e.to_string()));
                             return Ok(false);
                         }
                     }
                     Err(e) => {
+                        drop(writer);
+                        let _ = fs::remove_file(&dest_path);
                         let msg = e.to_string();
                         if is_sevenz_password_error(&msg, had_password && archive_has_aes_coder) {
                             inner_err = Some(AppError::WrongArchivePassword(format!(
@@ -1759,6 +1775,8 @@ where
                 }
             }
             if let Err(e) = writer.flush() {
+                drop(writer);
+                let _ = fs::remove_file(&dest_path);
                 inner_err = Some(AppError::Io(e.to_string()));
                 return Ok(false);
             }

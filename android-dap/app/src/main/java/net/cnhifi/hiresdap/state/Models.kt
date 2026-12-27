@@ -756,6 +756,108 @@ data class PlaybackMeta(
         get() = currentTrack != null || auditionTrack != null
 }
 
+/**
+ * Unicode case-folding safe prefix stripper immune to UTF-16 length-changing folds
+ * (`"İ"` <-> `"i\u0307"`, `"ß"` <-> `"SS"`, `"K"` <-> `"k"`, ligatures, and astral surrogate pairs).
+ *
+ * Uses a zero-allocation ASCII fast path for standard schemes/paths, and falls back to
+ * deterministic codepoint-level folding so callers never compute `substring(prefix.length)`
+ * against mismatched UTF-16 code unit counts.
+ */
+fun String.stripPrefixIgnoreCaseSafe(prefix: String): String? {
+    if (prefix.isEmpty()) return this
+    val pLen = prefix.length
+    val sLen = this.length
+
+    // Zero-allocation pure-ASCII fast path
+    if (sLen >= pLen) {
+        var allAscii = true
+        var asciiMatches = true
+        for (i in 0 until pLen) {
+            val sc = this[i].code
+            val pc = prefix[i].code
+            if (sc >= 0x80 || pc >= 0x80) {
+                allAscii = false
+                break
+            }
+            val sl = if (sc in 'A'.code..'Z'.code) sc + 32 else sc
+            val pl = if (pc in 'A'.code..'Z'.code) pc + 32 else pc
+            if (sl != pl) {
+                asciiMatches = false
+                break
+            }
+        }
+        if (allAscii) {
+            if (!asciiMatches) return null
+            if (pLen < sLen && this[pLen] == '\u0307' &&
+                (prefix[pLen - 1] == 'i' || prefix[pLen - 1] == 'I')
+            ) {
+                return null
+            }
+            return this.substring(pLen)
+        }
+    }
+
+    fun foldCodePoint(cp: Int): String = when (cp) {
+        0x00DF, 0x1E9E -> "ss"
+        0x0130 -> "i"
+        0x212A -> "k"
+        0x017F -> "s"
+        0xFB00 -> "ff"
+        0xFB01 -> "fi"
+        0xFB02 -> "fl"
+        0xFB03 -> "ffi"
+        0xFB04 -> "ffl"
+        else -> {
+            val folded = String(Character.toChars(cp)).lowercase(java.util.Locale.ROOT)
+            if (folded == "i\u0307") "i" else folded
+        }
+    }
+
+    fun foldSequence(str: String): String {
+        val sb = StringBuilder(str.length)
+        var idx = 0
+        while (idx < str.length) {
+            val cp = Character.codePointAt(str, idx)
+            idx += Character.charCount(cp)
+            if (cp == 0x0307 && sb.isNotEmpty() && sb[sb.length - 1] == 'i') {
+                continue
+            }
+            sb.append(foldCodePoint(cp))
+        }
+        return sb.toString()
+    }
+
+    val targetFolded = foldSequence(prefix)
+    if (targetFolded.isEmpty()) return this
+
+    val acc = StringBuilder(targetFolded.length + 4)
+    var sIdx = 0
+    while (sIdx < sLen && acc.length < targetFolded.length) {
+        val cp = Character.codePointAt(this, sIdx)
+        val charLen = Character.charCount(cp)
+        if (cp == 0x0307 && acc.isNotEmpty() && acc[acc.length - 1] == 'i') {
+            sIdx += charLen
+            continue
+        }
+        acc.append(foldCodePoint(cp))
+        sIdx += charLen
+        if (acc.length <= targetFolded.length && !targetFolded.startsWith(acc)) {
+            return null
+        }
+    }
+    if (acc.toString() != targetFolded) return null
+
+    while (sIdx < sLen && this[sIdx] == '\u0307' && targetFolded.endsWith('i')) {
+        sIdx += 1
+    }
+    if (sIdx > sLen) return null
+    return this.substring(sIdx)
+}
+
+fun String.removePrefixIgnoreCaseSafe(prefix: String): String =
+    stripPrefixIgnoreCaseSafe(prefix) ?: this
+
 private fun extractParentFolderLabel(rawPath: String?, isAudition: Boolean): String {
     val trimmed = rawPath?.trim().orEmpty()
     if (trimmed.isEmpty()) return ""
@@ -773,21 +875,21 @@ private fun extractParentFolderLabel(rawPath: String?, isAudition: Boolean): Str
 
     var hasKnownScheme = false
     var clean = when {
-        trimmed.startsWith("sacd-iso://", ignoreCase = true) -> {
+        trimmed.stripPrefixIgnoreCaseSafe("sacd-iso://") != null -> {
             hasKnownScheme = true
-            trimmed.substring("sacd-iso://".length)
+            trimmed.stripPrefixIgnoreCaseSafe("sacd-iso://")!!
         }
-        trimmed.startsWith("embedded-cue://", ignoreCase = true) -> {
+        trimmed.stripPrefixIgnoreCaseSafe("embedded-cue://") != null -> {
             hasKnownScheme = true
-            trimmed.substring("embedded-cue://".length)
+            trimmed.stripPrefixIgnoreCaseSafe("embedded-cue://")!!
         }
-        trimmed.startsWith("file://localhost/", ignoreCase = true) -> {
+        trimmed.stripPrefixIgnoreCaseSafe("file://localhost/") != null -> {
             hasKnownScheme = true
-            trimmed.substring("file://localhost".length)
+            "/" + trimmed.stripPrefixIgnoreCaseSafe("file://localhost/")!!
         }
-        trimmed.startsWith("file://", ignoreCase = true) -> {
+        trimmed.stripPrefixIgnoreCaseSafe("file://") != null -> {
             hasKnownScheme = true
-            trimmed.substring("file://".length)
+            trimmed.stripPrefixIgnoreCaseSafe("file://")!!
         }
         else -> trimmed
     }

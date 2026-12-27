@@ -45,6 +45,8 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
 import net.cnhifi.hiresdap.core.NativeBridge
+import net.cnhifi.hiresdap.state.removePrefixIgnoreCaseSafe
+import net.cnhifi.hiresdap.state.stripPrefixIgnoreCaseSafe
 import net.cnhifi.hiresdap.ui.theme.DapColors
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -237,17 +239,18 @@ object ThumbDiskCache {
      */
     fun parseAudioCoverPath(uri: String): String? {
         val trimmed = uri.trim()
-        if (!trimmed.startsWith(AUDIO_COVER_SCHEME, ignoreCase = true)) return null
-        val payload = trimmed.substring(AUDIO_COVER_SCHEME.length)
+        val payload = trimmed.stripPrefixIgnoreCaseSafe(AUDIO_COVER_SCHEME) ?: return null
         if (payload.isEmpty()) return null
 
         val queryIdx = payload.indexOf('?')
+        val queryAfter = if (queryIdx >= 0) payload.substring(queryIdx + 1) else ""
         val rawBody = when {
-            payload.startsWith("path=", ignoreCase = true) -> payload.substring(5)
-            queryIdx >= 0 && payload.substring(queryIdx + 1).startsWith("path=", ignoreCase = true) -> {
-                val queryPart = payload.substring(queryIdx + 1)
-                val ampIdx = queryPart.indexOf('&')
-                if (ampIdx >= 0) queryPart.substring(5, ampIdx) else queryPart.substring(5)
+            payload.stripPrefixIgnoreCaseSafe("path=") != null ->
+                payload.stripPrefixIgnoreCaseSafe("path=")!!
+            queryIdx >= 0 && queryAfter.stripPrefixIgnoreCaseSafe("path=") != null -> {
+                val afterPath = queryAfter.stripPrefixIgnoreCaseSafe("path=")!!
+                val ampIdx = afterPath.indexOf('&')
+                if (ampIdx >= 0) afterPath.substring(0, ampIdx) else afterPath
             }
             else -> payload
         }
@@ -556,11 +559,7 @@ object ThumbDiskCache {
     private fun normalizeSource(raw: String?): String? {
         val trimmed = raw?.trim().orEmpty()
         if (trimmed.isEmpty()) return null
-        return if (trimmed.startsWith("file://", ignoreCase = true)) {
-            trimmed.removePrefix("file://")
-        } else {
-            trimmed
-        }
+        return trimmed.removePrefixIgnoreCaseSafe("file://")
     }
 
     private fun buildMemoryKey(
@@ -1197,11 +1196,7 @@ fun AlbumThumbImage(
             bitmap = null
             return@LaunchedEffect
         }
-        val normalized = if (trimmed.startsWith("file://", ignoreCase = true)) {
-            trimmed.removePrefix("file://")
-        } else {
-            trimmed
-        }
+        val normalized = trimmed.removePrefixIgnoreCaseSafe("file://")
         val cached = ThumbDiskCache.getMemoryCached(
             pathOrUrl = pathOrUrl,
             isFullStage = isFullStage,

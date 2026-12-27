@@ -337,7 +337,47 @@ pub fn is_junk_directory_name(name: &str) -> bool {
 
 fn is_temp_partial_filename(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
-    lower.ends_with(".syncpart") || lower.ends_with(".hirespart")
+    lower.ends_with(".syncpart")
+        || lower.ends_with(".hirespart")
+        || lower.ends_with(".pcdlpart")
+        || lower.ends_with(".hiresart_tmp")
+        || lower.ends_with(".part")
+        || lower.ends_with(".tmp")
+        || lower.starts_with(".cover_tmp_")
+}
+
+#[inline]
+fn is_sweepable_orphan_temp_filename(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.starts_with(".cover_tmp_") || lower.ends_with(".hiresart_tmp")
+}
+
+/// Remove a stale internal `.cover_tmp_*` or `.hiresart_tmp` temporary file left behind
+/// by an interrupted cover writeback or cancelled scan once older than `min_age_secs`.
+pub fn sweep_stale_orphan_temp_file(path: &Path, min_age_secs: u64) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !is_sweepable_orphan_temp_filename(name) {
+        return false;
+    }
+    let Ok(md) = fs::metadata(path) else {
+        return false;
+    };
+    if !md.is_file() {
+        return false;
+    }
+    let Ok(modified) = md.modified() else {
+        return false;
+    };
+    let Ok(age) = std::time::SystemTime::now().duration_since(modified) else {
+        return false;
+    };
+    if age.as_secs() >= min_age_secs {
+        fs::remove_file(path).is_ok()
+    } else {
+        false
+    }
 }
 
 pub fn is_junk_filename(name: &str) -> bool {
@@ -350,6 +390,22 @@ pub fn is_junk_filename(name: &str) -> bool {
         lower.as_str(),
         ".ds_store" | "thumbs.db" | "desktop.ini" | "__macosx" | ".spotlight-v100" | ".trashes"
     )
+}
+
+/// Fast non-I/O gate before `File::open` AppleDouble magic sniffing on exFAT TF cards:
+/// - `._*` sidecars are already rejected by `is_junk_filename` with zero syscalls.
+/// - Normal `.cue` sheets (> 128 B) and normal audio/cover files (> 4 KiB) without `._` prefix
+///   never pay a `File::open` + `read(4)` FUSE roundtrip during directory traversal.
+#[inline]
+pub fn may_have_appledouble_header(path: &Path, known_len: Option<u64>) -> bool {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        if name.trim().starts_with("._") {
+            return true;
+        }
+    }
+    let max_stub_bytes = if is_cue_file(path) { 128 } else { 4_096 };
+    let len = known_len.or_else(|| fs::metadata(path).ok().map(|m| m.len()));
+    matches!(len, Some(sz) if (4..=max_stub_bytes).contains(&sz))
 }
 
 pub fn has_appledouble_magic(path: &Path) -> bool {
@@ -366,7 +422,7 @@ pub fn is_ignorable_junk_file(path: &Path) -> bool {
             return true;
         }
     }
-    has_appledouble_magic(path)
+    may_have_appledouble_header(path, None) && has_appledouble_magic(path)
 }
 
 /// Sanitize metadata text by removing embedded NULs and non-whitespace ASCII control chars.
@@ -2076,6 +2132,9 @@ impl LibraryService {
             cue_files: Vec<PathBuf>,
             audio_files: Vec<PathBuf>,
             sacd_iso_files: Vec<PathBuf>,
+            /// Deferred `(path, size_bytes, mtime_secs)` signatures materialized into
+            /// `discovered_file_sigs` ONLY when a directory misses `scan_dir_cache`.
+            file_sigs: Vec<(PathBuf, u64, i64)>,
             dir_mtime_secs: i64,
             dir_mtime_nanos: i64,
             file_count: i64,
@@ -2109,6 +2168,10 @@ impl LibraryService {
                     if e.file_type().is_dir() {
                         !is_junk_directory_name(name)
                     } else {
+                        if is_sweepable_orphan_temp_filename(name) {
+                            let _ = sweep_stale_orphan_temp_file(e.path(), 600);
+                            return false;
+                        }
                         !is_junk_filename(name) && !is_temp_partial_filename(name)
                     }
                 })
@@ -2122,7 +2185,11 @@ impl LibraryService {
                 if path.is_dir() {
                     if let Ok(md) = entry.metadata() {
                         if let Some((ms, mn)) = metadata_mtime_pair(&md) {
-                            let d = raw_dirs.entry(path.to_path_buf()).or_default();
+                            let d = if let Some(existing) = raw_dirs.get_mut(path) {
+                                existing
+                            } else {
+                                raw_dirs.entry(path.to_path_buf()).or_default()
+                            };
                             update_max_mtime(&mut d.dir_mtime_secs, &mut d.dir_mtime_nanos, ms, mn);
                         }
                     }
@@ -2142,10 +2209,15 @@ impl LibraryService {
                     .unwrap_or((0, 0));
 
                 if is_cue_file(path) {
-                    if f_len <= 262_144 && has_appledouble_magic(path) {
+                    if may_have_appledouble_header(path, Some(f_len)) && has_appledouble_magic(path)
+                    {
                         continue;
                     }
-                    let d = raw_dirs.entry(parent.to_path_buf()).or_default();
+                    let d = if let Some(existing) = raw_dirs.get_mut(parent) {
+                        existing
+                    } else {
+                        raw_dirs.entry(parent.to_path_buf()).or_default()
+                    };
                     d.cue_files.push(path.to_path_buf());
                     d.file_count = d.file_count.saturating_add(1);
                     d.total_bytes = d.total_bytes.saturating_add(f_len as i64);
@@ -2162,8 +2234,14 @@ impl LibraryService {
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("iso"))
                 {
                     if is_sacd_iso_file(path) {
-                        let d = raw_dirs.entry(parent.to_path_buf()).or_default();
-                        d.sacd_iso_files.push(path.to_path_buf());
+                        let d = if let Some(existing) = raw_dirs.get_mut(parent) {
+                            existing
+                        } else {
+                            raw_dirs.entry(parent.to_path_buf()).or_default()
+                        };
+                        let owned = path.to_path_buf();
+                        d.file_sigs.push((owned.clone(), f_len, f_mtime.0));
+                        d.sacd_iso_files.push(owned);
                         d.file_count = d.file_count.saturating_add(1);
                         d.total_bytes = d.total_bytes.saturating_add(f_len as i64);
                         update_max_mtime(
@@ -2172,16 +2250,21 @@ impl LibraryService {
                             f_mtime.0,
                             f_mtime.1,
                         );
-                        discovered_file_sigs
-                            .insert(normalize_path_key_lexical(path), (f_len, f_mtime.0));
                         discovered_files = discovered_files.saturating_add(1);
                     }
                 } else if is_supported_audio_file(path) {
-                    if f_len <= 262_144 && has_appledouble_magic(path) {
+                    if may_have_appledouble_header(path, Some(f_len)) && has_appledouble_magic(path)
+                    {
                         continue;
                     }
-                    let d = raw_dirs.entry(parent.to_path_buf()).or_default();
-                    d.audio_files.push(path.to_path_buf());
+                    let d = if let Some(existing) = raw_dirs.get_mut(parent) {
+                        existing
+                    } else {
+                        raw_dirs.entry(parent.to_path_buf()).or_default()
+                    };
+                    let owned = path.to_path_buf();
+                    d.file_sigs.push((owned.clone(), f_len, f_mtime.0));
+                    d.audio_files.push(owned);
                     d.file_count = d.file_count.saturating_add(1);
                     d.total_bytes = d.total_bytes.saturating_add(f_len as i64);
                     update_max_mtime(
@@ -2190,12 +2273,14 @@ impl LibraryService {
                         f_mtime.0,
                         f_mtime.1,
                     );
-                    discovered_file_sigs
-                        .insert(normalize_path_key_lexical(path), (f_len, f_mtime.0));
                     discovered_files = discovered_files.saturating_add(1);
                 } else if is_cover_image_ext(path) {
                     // Fold cover images into dir fingerprint so adding/replacing cover.jpg invalidates scan_dir_cache.
-                    let d = raw_dirs.entry(parent.to_path_buf()).or_default();
+                    let d = if let Some(existing) = raw_dirs.get_mut(parent) {
+                        existing
+                    } else {
+                        raw_dirs.entry(parent.to_path_buf()).or_default()
+                    };
                     d.file_count = d.file_count.saturating_add(1);
                     d.total_bytes = d.total_bytes.saturating_add(f_len as i64);
                     update_max_mtime(
@@ -2288,6 +2373,7 @@ impl LibraryService {
             disc_hint: Option<u32>,
             cue_files: Vec<PathBuf>,
             audio_files: Vec<PathBuf>,
+            file_sigs: Vec<(PathBuf, u64, i64)>,
         }
 
         #[derive(Default)]
@@ -2306,6 +2392,7 @@ impl LibraryService {
         struct IsoDirGroup {
             parent_dir: PathBuf,
             iso_files: Vec<PathBuf>,
+            file_sigs: Vec<(PathBuf, u64, i64)>,
             dir_mtime_secs: i64,
             dir_mtime_nanos: i64,
             file_count: i64,
@@ -2367,9 +2454,15 @@ impl LibraryService {
             entry.sacd_iso_files.sort();
 
             if has_isos {
+                let iso_sigs = if has_audio_or_cue {
+                    entry.file_sigs.clone()
+                } else {
+                    std::mem::take(&mut entry.file_sigs)
+                };
                 iso_dir_groups.push(IsoDirGroup {
                     parent_dir: dir_path.clone(),
                     iso_files: entry.sacd_iso_files,
+                    file_sigs: iso_sigs,
                     dir_mtime_secs: entry.dir_mtime_secs,
                     dir_mtime_nanos: entry.dir_mtime_nanos,
                     file_count: entry.file_count,
@@ -2444,6 +2537,7 @@ impl LibraryService {
                     disc_hint,
                     cue_files: entry.cue_files,
                     audio_files: entry.audio_files,
+                    file_sigs: entry.file_sigs,
                 });
             }
         }
@@ -2604,41 +2698,58 @@ impl LibraryService {
             });
         }
 
+        // Batch-load `scan_dir_cache` + existing album rows via the WAL read pool in 2 queries
+        // (collapses 3 x 1,947 = 5,841 per-directory SQLite queries into O(1) RAM lookups!).
+        let scan_dir_cache_map = self
+            .db
+            .load_all_scan_dir_cache_map()
+            .unwrap_or_default();
+        let all_existing_albums = self
+            .db
+            .list_local_albums(None, None, false)
+            .unwrap_or_default();
+        let mut existing_by_id: HashMap<String, LocalAlbum> =
+            HashMap::with_capacity(all_existing_albums.len());
+        let mut existing_by_folder: HashMap<String, Vec<LocalAlbum>> =
+            HashMap::with_capacity(all_existing_albums.len());
+        for alb in all_existing_albums {
+            existing_by_folder
+                .entry(alb.folder_path.clone())
+                .or_default()
+                .push(alb.clone());
+            existing_by_id.insert(alb.id.clone(), alb);
+        }
+        let mut pending_dir_cache_upserts: Vec<ScanDirCacheRow> = Vec::new();
+
         // Precompute scan_dir_cache hits for folder groups to avoid unnecessary pre-probing!
         let mut folder_cache_hits: Vec<bool> = Vec::with_capacity(ordered_folder_groups.len());
         for group in &ordered_folder_groups {
             let dir_cache_key = normalize_path_key_lexical(&group.album_dir);
             let folder_str = group.album_dir.to_string_lossy();
-            let cache_hit = self
-                .db
-                .get_scan_dir_cache(&dir_cache_key)
-                .ok()
-                .flatten()
-                .is_some_and(|row| {
-                    row.dir_mtime_secs == group.dir_mtime_secs
-                        && row.dir_mtime_nanos == epoch_tagged_dir_nanos(group.dir_mtime_nanos)
-                        && row.file_count == group.file_count
-                        && row.total_bytes == group.total_bytes
-                });
+            let cache_hit = scan_dir_cache_map.get(&dir_cache_key).is_some_and(|row| {
+                row.dir_mtime_secs == group.dir_mtime_secs
+                    && row.dir_mtime_nanos == epoch_tagged_dir_nanos(group.dir_mtime_nanos)
+                    && row.file_count == group.file_count
+                    && row.total_bytes == group.total_bytes
+            });
             if cache_hit {
                 if let Some(ref eid) = group.explicit_album_id {
-                    if self.db.get_local_album(eid).ok().flatten().is_some() {
+                    if existing_by_id.contains_key(eid) {
                         folder_cache_hits.push(true);
                         continue;
                     }
-                } else {
-                    let existing = self
-                        .db
-                        .list_local_albums_by_folder(&folder_str)
-                        .unwrap_or_default();
-                    let non_iso_existing: Vec<LocalAlbum> = existing
-                        .into_iter()
-                        .filter(|a| !a.id.starts_with("iso_"))
-                        .collect();
-                    if !non_iso_existing.is_empty() {
-                        folder_cache_hits.push(true);
-                        continue;
-                    }
+                } else if existing_by_folder
+                    .get(folder_str.as_ref())
+                    .is_some_and(|list| list.iter().any(|a| !a.id.starts_with("iso_")))
+                {
+                    folder_cache_hits.push(true);
+                    continue;
+                }
+            }
+            // Populate `discovered_file_sigs` lazily ONLY for cache-miss directories
+            for bucket in &group.buckets {
+                for (p, sz, mt) in &bucket.file_sigs {
+                    discovered_file_sigs.insert(normalize_path_key_lexical(p), (*sz, *mt));
                 }
             }
             folder_cache_hits.push(false);
@@ -2664,22 +2775,22 @@ impl LibraryService {
                 .to_string();
 
             if folder_cache_hits[grp_idx] {
-                // FAST PATH: 0 changes in scan_dir_cache -> 0 SQLite writes, 0 cover scan, 0 lofty probes!
+                // FAST PATH: 0 changes in scan_dir_cache -> 0 SQLite queries/writes, 0 cover scan, 0 lofty probes!
                 if let Some(ref eid) = group.explicit_album_id {
-                    if let Ok(Some(alb)) = self.db.get_local_album(eid) {
+                    if let Some(alb) = existing_by_id.get(eid) {
                         live_album_ids.insert(alb.id.clone());
                         albums_indexed = albums_indexed.saturating_add(1);
                         tracks_indexed = tracks_indexed.saturating_add(alb.track_count);
-                        indexed_albums.push(alb);
+                        indexed_albums.push(alb.clone());
                     }
                 } else {
                     let folder_str = group.album_dir.to_string_lossy();
-                    if let Ok(existing) = self.db.list_local_albums_by_folder(&folder_str) {
-                        for alb in existing.into_iter().filter(|a| !a.id.starts_with("iso_")) {
+                    if let Some(existing) = existing_by_folder.get(folder_str.as_ref()) {
+                        for alb in existing.iter().filter(|a| !a.id.starts_with("iso_")) {
                             live_album_ids.insert(alb.id.clone());
                             albums_indexed = albums_indexed.saturating_add(1);
                             tracks_indexed = tracks_indexed.saturating_add(alb.track_count);
-                            indexed_albums.push(alb);
+                            indexed_albums.push(alb.clone());
                         }
                     }
                 }
@@ -2815,7 +2926,11 @@ impl LibraryService {
                             last_scan_generation: scan_generation,
                             cached_sacd_json: None,
                         };
-                        let _ = self.db.put_scan_dir_cache(&cache_row);
+                        pending_dir_cache_upserts.push(cache_row);
+                        if pending_dir_cache_upserts.len() >= 64 {
+                            let batch = std::mem::take(&mut pending_dir_cache_upserts);
+                            let _ = self.db.put_scan_dir_cache_batch(&batch);
+                        }
                     }
                 }
                 Err(err) => {
@@ -2888,7 +3003,7 @@ impl LibraryService {
                     normalize_path_key_lexical(&ig.parent_dir)
                 };
                 let folder_str = ig.parent_dir.to_string_lossy();
-                let cached_row = self.db.get_scan_dir_cache(&dir_key).ok().flatten();
+                let cached_row = scan_dir_cache_map.get(&dir_key).cloned();
                 let iso_dir_cache_hit = cached_row.as_ref().is_some_and(|row| {
                     row.dir_mtime_secs == ig.dir_mtime_secs
                         && row.dir_mtime_nanos == epoch_tagged_dir_nanos(ig.dir_mtime_nanos)
@@ -2897,12 +3012,12 @@ impl LibraryService {
                 });
 
                 if iso_dir_cache_hit {
-                    let existing_isos: Vec<LocalAlbum> = self
-                        .db
-                        .list_local_albums_by_folder(&folder_str)
-                        .unwrap_or_default()
+                    let existing_isos: Vec<LocalAlbum> = existing_by_folder
+                        .get(folder_str.as_ref())
                         .into_iter()
+                        .flatten()
                         .filter(|a| a.id.starts_with("iso_"))
+                        .cloned()
                         .collect();
                     let expected_ids: HashSet<String> = ig
                         .iso_files
@@ -2925,6 +3040,11 @@ impl LibraryService {
                         files_done = files_done.saturating_add(ig.iso_files.len() as u32);
                         continue;
                     }
+                }
+
+                // Populate `discovered_file_sigs` lazily only on ISO cache miss
+                for (p, sz, mt) in &ig.file_sigs {
+                    discovered_file_sigs.insert(normalize_path_key_lexical(p), (*sz, *mt));
                 }
 
                 // Load cached SacdIsoInfo JSON map so unchanged ISOs avoid full re-parsing.
@@ -2982,13 +3102,20 @@ impl LibraryService {
                     last_scan_generation: scan_generation,
                     cached_sacd_json,
                 };
-                let _ = self.db.put_scan_dir_cache(&cache_row);
+                pending_dir_cache_upserts.push(cache_row);
+                if pending_dir_cache_upserts.len() >= 64 {
+                    let batch = std::mem::take(&mut pending_dir_cache_upserts);
+                    let _ = self.db.put_scan_dir_cache_batch(&batch);
+                }
 
                 dirs_done = dirs_done.saturating_add(1);
                 files_done = files_done.saturating_add(ig.iso_files.len() as u32);
             }
         }
 
+        if !pending_dir_cache_upserts.is_empty() {
+            let _ = self.db.put_scan_dir_cache_batch(&pending_dir_cache_upserts);
+        }
         self.flush_probe_cache_upserts(pending_cache_upserts);
 
         // Prune ghost albums under actively scanned roots on full `scan_all` (e.g. deleted dirs,
@@ -5612,7 +5739,8 @@ impl LibraryService {
                             let ep = ent.path();
                             ep.is_file()
                                 && is_supported_audio_file(&ep)
-                                && !has_appledouble_magic(&ep)
+                                && !(may_have_appledouble_header(&ep, None)
+                                    && has_appledouble_magic(&ep))
                                 && !known_audio_keys.contains(&normalize_path_key(&ep))
                         });
                 if !has_foreign_audio {
@@ -8567,7 +8695,8 @@ fn dir_contains_supported_audio(dir: &Path) -> bool {
         .any(|e| {
             e.file_type().is_file()
                 && is_supported_audio_file(e.path())
-                && !has_appledouble_magic(e.path())
+                && !(may_have_appledouble_header(e.path(), None)
+                    && has_appledouble_magic(e.path()))
         })
 }
 

@@ -499,6 +499,12 @@ struct CoordinatorInner {
     delete_fence_epoch: AtomicU64,
     telemetry_mu: Mutex<()>,
     telemetry_cv: Condvar,
+    /// Atomic Unix timestamp (seconds) for an active timer-based `GracefulStop` (`0` when off
+    /// or non-timer mode like `afterTrack`/`afterAlbum`). Lets `hires-audio-telemetry` sleep
+    /// with 0 wakeups and 0 `state.lock()` contention while paused or screen-off.
+    graceful_stop_deadline_unix: AtomicI64,
+    /// Wakeup counter for `hires-audio-telemetry` (used by unit tests to prove 0-wakeup idle/screen-off).
+    telemetry_wakeups: AtomicU64,
 
     // Lock-free real-time atomics shared with `-19` `pull_audio_bytes` & `hires-audio-telemetry`
     generation: AtomicU64,
@@ -563,6 +569,32 @@ struct CoordinatorInner {
     usb_transport: RwLock<Option<Arc<dyn ExternalUsbTransport>>>,
     /// Saved DSD/SACD FIR shift-register snapshot carried across compatible gapless transitions.
     pending_dsd_fir_mu: Mutex<Option<DsdFirStateSnapshot>>,
+}
+
+impl CoordinatorInner {
+    /// Synchronized wakeup for `hires-audio-telemetry` on non-real-time threads.
+    /// Acquiring and dropping `telemetry_mu` before `notify_all` guarantees zero missed wakeups
+    /// when `run_telemetry_loop` checks atomics under `telemetry_mu` before entering `wait()`.
+    #[inline]
+    fn wake_telemetry(&self) {
+        let _guard = self
+            .telemetry_mu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drop(_guard);
+        self.telemetry_cv.notify_all();
+    }
+
+    /// Lock-free / non-blocking wakeup for `hires-audio-telemetry` on the `-19` RT audio thread
+    /// (REDLINE #2: never blocks on a `Mutex`). Paired with `hires-audio-loader` calling
+    /// `wake_telemetry()` when draining `rt_pending_drain_event_code` so drain watchdogs never miss.
+    #[inline]
+    fn wake_telemetry_from_rt_nonblocking(&self) {
+        if let Ok(_guard) = self.telemetry_mu.try_lock() {
+            drop(_guard);
+        }
+        self.telemetry_cv.notify_all();
+    }
 }
 
 /// RAII guard marking the decoder feeder thread busy while it owns/opens any `AudioDecoder`
@@ -650,7 +682,7 @@ impl Drop for CoordinatorThreads {
         self.inner.shutdown.store(true, Ordering::SeqCst);
         self.inner.feeder_cv.notify_all();
         self.inner.feeder_idle_cv.notify_all();
-        self.inner.telemetry_cv.notify_all();
+        self.inner.wake_telemetry();
         self.inner.loader_cv.notify_all();
         self.inner.loader_idle_cv.notify_all();
 
@@ -734,6 +766,8 @@ impl AudioEngineCoordinator {
             delete_fence_epoch: AtomicU64::new(0),
             telemetry_mu: Mutex::new(()),
             telemetry_cv: Condvar::new(),
+            graceful_stop_deadline_unix: AtomicI64::new(0),
+            telemetry_wakeups: AtomicU64::new(0),
             generation: AtomicU64::new(1),
             cloud_stream_gen: AtomicU64::new(0),
             queue_revision: AtomicU64::new(0),
@@ -859,9 +893,41 @@ impl AudioEngineCoordinator {
         let was_visible = self.inner.ui_visible.swap(visible, Ordering::AcqRel);
         if !visible {
             mark_live_meter_inactive(&self.inner);
+            if was_visible {
+                self.inner.wake_telemetry();
+            }
         } else if !was_visible {
-            self.inner.telemetry_cv.notify_all();
+            self.inner.wake_telemetry();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn telemetry_wakeup_count(&self) -> u64 {
+        self.inner.telemetry_wakeups.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_test_sleep_timer_secs(&self, duration_secs: i64) {
+        let now = Utc::now().timestamp();
+        let deadline = {
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.graceful_stop.set_custom_timer_secs(duration_secs, now);
+            st.playback.graceful_stop_mode = st.graceful_stop.mode().to_string();
+            st.playback.graceful_stop_target_at = st.graceful_stop.target_at();
+            if st.graceful_stop.is_timer_mode() {
+                st.graceful_stop.target_at().unwrap_or(0)
+            } else {
+                0
+            }
+        };
+        self.inner
+            .graceful_stop_deadline_unix
+            .store(deadline, Ordering::Release);
+        self.inner.wake_telemetry();
     }
 
     #[inline]
@@ -1352,7 +1418,7 @@ impl AudioEngineCoordinator {
                 .peak_r_bits
                 .store(PEAK_FLOOR_DBFS.to_bits(), Ordering::Release);
             mark_live_meter_inactive(&self.inner);
-            self.inner.telemetry_cv.notify_all();
+            self.inner.wake_telemetry();
         }
         (was_playing, raw_usb_dsd)
     }
@@ -1669,7 +1735,7 @@ impl AudioEngineCoordinator {
                     .store(PEAK_FLOOR_DBFS.to_bits(), Ordering::Release);
                 mark_live_meter_inactive(&self.inner);
                 request_rt_drain_event_nonblocking(&self.inner, cur_gen, DRAIN_CODE_STREAM_EOS);
-                self.inner.telemetry_cv.notify_all();
+                self.inner.wake_telemetry_from_rt_nonblocking();
                 let aligned_end = align_down_to_frame(out.len(), bpf);
                 let fill_len = if aligned_end > 0 { aligned_end } else { out.len() };
                 self.fill_wire_silence(&mut out[..fill_len], fmt, bpf);
@@ -1772,7 +1838,7 @@ impl AudioEngineCoordinator {
                 .drain_graceful_stopped
                 .store(false, Ordering::Release);
             request_rt_drain_event_nonblocking(&self.inner, cur_gen, DRAIN_CODE_RATE_SWITCH);
-            self.inner.telemetry_cv.notify_all();
+            self.inner.wake_telemetry_from_rt_nonblocking();
             return true;
         }
         if self.inner.drain_waiting_reason.load(Ordering::Acquire) == DRAIN_CODE_RATE_SWITCH {
@@ -1969,7 +2035,7 @@ impl AudioEngineCoordinator {
             .peak_r_bits
             .store(PEAK_FLOOR_DBFS.to_bits(), Ordering::Release);
         mark_live_meter_inactive(&self.inner);
-        self.inner.telemetry_cv.notify_all();
+        self.inner.wake_telemetry();
 
         let live_pos = self.live_position_secs();
         let mut st = self
@@ -2041,7 +2107,7 @@ impl AudioEngineCoordinator {
 
         self.inner.is_playing.store(true, Ordering::Release);
         self.inner.feeder_cv.notify_all();
-        self.inner.telemetry_cv.notify_all();
+        self.inner.wake_telemetry();
 
         let live_pos = self.live_position_secs();
         let mut st = self
@@ -2792,6 +2858,14 @@ impl AudioEngineCoordinator {
                 st.graceful_stop.set_mode(mapped_mode, now);
                 st.playback.graceful_stop_mode = st.graceful_stop.mode().to_string();
                 st.playback.graceful_stop_target_at = st.graceful_stop.target_at();
+                let atomic_deadline = if st.graceful_stop.is_timer_mode() {
+                    st.graceful_stop.target_at().unwrap_or(0)
+                } else {
+                    0
+                };
+                self.inner
+                    .graceful_stop_deadline_unix
+                    .store(atomic_deadline, Ordering::Release);
                 st.playback.position_secs = live_pos;
                 let mode_str = st.graceful_stop.mode().to_string();
                 let a_idx = st.playback.queue_index;
@@ -2834,6 +2908,7 @@ impl AudioEngineCoordinator {
             same_album_indices.as_ref(),
             &loop_mode,
         );
+        self.inner.wake_telemetry();
 
         let slim_snap = self.get_state_slim();
         emit_state_on_inner(&self.inner, &slim_snap);
@@ -3584,6 +3659,7 @@ impl AudioEngineCoordinator {
 
             // Queue emptied (or auto-advance disabled / failed): transition cleanly to idle stopped state.
             self.inner.is_playing.store(false, Ordering::Release);
+            self.inner.wake_telemetry();
             reset_stream_position_atomics(&self.inner);
             self.inner
                 .duration_secs_bits
@@ -3754,7 +3830,7 @@ impl AudioEngineCoordinator {
             f.pending_rate_switch_index = None;
         }
         self.inner.feeder_cv.notify_all();
-        self.inner.telemetry_cv.notify_all();
+        self.inner.wake_telemetry();
     }
 
     fn load_queue_index_internal(
@@ -4165,7 +4241,7 @@ fn load_queue_index_on_inner(
 
     inner.is_playing.store(auto_play, Ordering::Release);
     inner.feeder_cv.notify_all();
-    inner.telemetry_cv.notify_all();
+    inner.wake_telemetry();
 
     if auto_play {
         if !track.album_id.is_empty() {
@@ -4330,7 +4406,7 @@ fn halt_playback_on_all_candidates_failed(
         f.pending_rate_switch_index = None;
     }
     inner.feeder_cv.notify_all();
-    inner.telemetry_cv.notify_all();
+    inner.wake_telemetry();
 
     let (cfg, snap, q_idx, q_total) = {
         let mut st = inner
@@ -5580,7 +5656,7 @@ fn finalize_hardware_drain(inner: &Arc<CoordinatorInner>, expected_code: u32) ->
                     graceful_stopped: graceful,
                 },
             );
-            inner.telemetry_cv.notify_all();
+            inner.wake_telemetry();
             true
         }
         _ => false,
@@ -6181,46 +6257,115 @@ fn audible_unix_for_feeder_cursor(
 // ============================================================================
 
 /// Lightweight `250ms` telemetry thread (`hires-audio-telemetry`) emitting `"playback:progress"`
-/// completely off the `-19` urgent audio thread, and enforcing `timer30` / `timer60`
+/// completely off the `-19` urgent audio thread, and enforcing `timer15..timer90`
 /// `GracefulStop` deadlines at the exact audible track boundary.
+///
+/// v15.0.0 Zero-Wakeup / Zero-Lock Discipline:
+/// - Idle/paused with no pending hardware drain: sleeps indefinitely on `telemetry_cv.wait()` (0 wakeups/day).
+/// - Screen-off / background playing (`!ui_visible`) with no active hardware drain or sleep timer:
+///   sleeps indefinitely on `telemetry_cv.wait()` (0 wakeups, 0 `state.lock()` contention).
+/// - Screen-off playing with an armed sleep timer: sleeps via exact `wait_timeout(deadline - now)`
+///   without touching `inner.state.lock()` until the atomic `graceful_stop_deadline_unix` actually expires,
+///   then enforces ring truncation once and returns to 0-wakeup sleep while the final track finishes.
 fn run_telemetry_loop(inner: Arc<CoordinatorInner>) {
+    let mut last_enforced_timer_sig: Option<(u64, i64)> = None;
+
     loop {
-        if inner.shutdown.load(Ordering::Acquire) {
-            break;
-        }
-
-        let wait_dur = if inner.is_playing.load(Ordering::Acquire) {
-            Duration::from_millis(PROGRESS_EMIT_INTERVAL_MS)
-        } else {
-            Duration::from_millis(500)
-        };
-
         {
             let guard = inner
                 .telemetry_mu
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let (_g, _) = inner
-                .telemetry_cv
-                .wait_timeout(guard, wait_dur)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if inner.shutdown.load(Ordering::Acquire) {
+                break;
+            }
+
+            let playing = inner.is_playing.load(Ordering::Acquire);
+            let ui_vis = inner.ui_visible.load(Ordering::Acquire);
+            let active_drain = inner.drain_waiting_reason.load(Ordering::Acquire);
+            let deadline = inner.graceful_stop_deadline_unix.load(Ordering::Acquire);
+            let cur_gen = inner.generation.load(Ordering::Acquire);
+            if deadline <= 0 {
+                last_enforced_timer_sig = None;
+            }
+
+            let wait_plan: Option<Duration> = if !playing && active_drain == DRAIN_CODE_NONE {
+                None
+            } else if playing && ui_vis {
+                Some(Duration::from_millis(PROGRESS_EMIT_INTERVAL_MS))
+            } else {
+                let drain_rem = if active_drain != DRAIN_CODE_NONE {
+                    let started = inner.drain_started_ms.load(Ordering::Acquire);
+                    let rem_ms = if started > 0 {
+                        let elapsed = now_unix_ms().saturating_sub(started);
+                        DEFAULT_HARDWARE_DRAIN_TIMEOUT_MS.saturating_sub(elapsed)
+                    } else {
+                        DEFAULT_HARDWARE_DRAIN_TIMEOUT_MS
+                    };
+                    Some(Duration::from_millis(rem_ms))
+                } else {
+                    None
+                };
+
+                let timer_rem = if playing
+                    && deadline > 0
+                    && last_enforced_timer_sig != Some((cur_gen, deadline))
+                {
+                    let now_unix = Utc::now().timestamp();
+                    if now_unix >= deadline {
+                        Some(Duration::ZERO)
+                    } else {
+                        Some(Duration::from_secs((deadline - now_unix) as u64))
+                    }
+                } else {
+                    None
+                };
+
+                match (drain_rem, timer_rem) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
+            };
+
+            match wait_plan {
+                None => {
+                    let _g = inner
+                        .telemetry_cv
+                        .wait(guard)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                Some(dur) if dur.is_zero() => {
+                    drop(guard);
+                }
+                Some(dur) => {
+                    let (_g, _) = inner
+                        .telemetry_cv
+                        .wait_timeout(guard, dur)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            }
         }
+
+        inner.telemetry_wakeups.fetch_add(1, Ordering::Relaxed);
 
         if inner.shutdown.load(Ordering::Acquire) {
             break;
-        }
-        if !inner.is_playing.load(Ordering::Acquire) {
-            continue;
         }
 
         // Hardware drain safety watchdog: auto-finalize pending drain if Kotlin ack times out.
         let active_drain = inner.drain_waiting_reason.load(Ordering::Acquire);
         if active_drain != DRAIN_CODE_NONE {
             let started = inner.drain_started_ms.load(Ordering::Acquire);
-            if started > 0 && now_unix_ms().saturating_sub(started) >= DEFAULT_HARDWARE_DRAIN_TIMEOUT_MS {
+            if started > 0
+                && now_unix_ms().saturating_sub(started) >= DEFAULT_HARDWARE_DRAIN_TIMEOUT_MS
+            {
                 warn!("Hardware drain watchdog expired (code={active_drain}); auto-finalizing");
                 let _ = finalize_hardware_drain(&inner, active_drain);
             }
+        }
+
+        if !inner.is_playing.load(Ordering::Acquire) {
+            continue;
         }
 
         // Screen-off 0 Hz silent mode: suppress 4 Hz Reverse-JNI `playback:progress` push.
@@ -6229,45 +6374,51 @@ fn run_telemetry_loop(inner: Arc<CoordinatorInner>) {
             emit_progress_on_inner(&inner, &prog);
         }
 
-        // Check if a sleep-timer `GracefulStop` (`timer30` / `timer60`) has reached its deadline
-        // at the audible playback time (`now_unix >= target_at`); if future tracks were already
-        // stitched into the 64 MiB ring buffer ahead of the audible track, truncate right at the
-        // end of the currently audible track so it finishes its final phrase and halts cleanly!
-        let timer_expired_ctx = {
-            let st = inner
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let now_unix = Utc::now().timestamp();
-            let expired = st.graceful_stop.is_timer_mode()
-                && st
-                    .graceful_stop
-                    .target_at()
-                    .is_some_and(|deadline| now_unix >= deadline);
-            if expired {
-                let a_idx = st.playback.queue_index;
-                let a_track = st.playback.queue.get(a_idx).cloned();
-                Some((
-                    a_idx,
-                    a_track,
-                    st.playback.queue.len(),
-                    st.playback.loop_mode.clone(),
-                ))
-            } else {
-                None
-            }
-        };
+        // Atomic pre-check avoids touching `inner.state.lock()` on every tick or during screen-off
+        // playback until an armed sleep timer actually reaches `deadline`.
+        let deadline = inner.graceful_stop_deadline_unix.load(Ordering::Acquire);
+        let cur_gen = inner.generation.load(Ordering::Acquire);
+        if deadline > 0
+            && last_enforced_timer_sig != Some((cur_gen, deadline))
+            && Utc::now().timestamp() >= deadline
+        {
+            let timer_expired_ctx = {
+                let st = inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let now_unix = Utc::now().timestamp();
+                let expired = st.graceful_stop.is_timer_mode()
+                    && st
+                        .graceful_stop
+                        .target_at()
+                        .is_some_and(|target| now_unix >= target);
+                if expired {
+                    let a_idx = st.playback.queue_index;
+                    let a_track = st.playback.queue.get(a_idx).cloned();
+                    Some((
+                        a_idx,
+                        a_track,
+                        st.playback.queue.len(),
+                        st.playback.loop_mode.clone(),
+                    ))
+                } else {
+                    None
+                }
+            };
 
-        if let Some((audible_idx, audible_track, queue_len, loop_mode)) = timer_expired_ctx {
-            enforce_audible_graceful_stop_on_ring(
-                &inner,
-                "afterTrack",
-                audible_idx,
-                audible_track,
-                queue_len,
-                None,
-                &loop_mode,
-            );
+            if let Some((audible_idx, audible_track, queue_len, loop_mode)) = timer_expired_ctx {
+                enforce_audible_graceful_stop_on_ring(
+                    &inner,
+                    "afterTrack",
+                    audible_idx,
+                    audible_track,
+                    queue_len,
+                    None,
+                    &loop_mode,
+                );
+                last_enforced_timer_sig = Some((cur_gen, deadline));
+            }
         }
     }
 }
@@ -6291,6 +6442,7 @@ fn run_background_loader_loop(inner: Arc<CoordinatorInner>) {
             .rt_pending_drain_event_code
             .swap(DRAIN_CODE_NONE, Ordering::AcqRel);
         if pending_drain_code != DRAIN_CODE_NONE {
+            inner.wake_telemetry();
             let ev_gen = inner.rt_pending_drain_event_gen.load(Ordering::Acquire);
             if ev_gen == inner.generation.load(Ordering::Acquire) {
                 let reason = match pending_drain_code {
@@ -6538,6 +6690,7 @@ fn run_background_loader_loop(inner: Arc<CoordinatorInner>) {
                         st.graceful_stop.clear();
                         st.playback.graceful_stop_mode = st.graceful_stop.mode().to_string();
                         st.playback.graceful_stop_target_at = st.graceful_stop.target_at();
+                        inner.graceful_stop_deadline_unix.store(0, Ordering::Release);
                     }
                     let has_err = st.playback.playback_error.is_some();
                     let deactivate_hw = has_err || graceful_stopped;

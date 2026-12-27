@@ -8528,7 +8528,7 @@ impl Database {
         if key.is_empty() {
             return Ok(None);
         }
-        let conn = self.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_lock().map_err(|e| e.to_string())?;
         conn.query_row(
             "SELECT dir_path, dir_mtime_secs, dir_mtime_nanos, file_count,
                     total_bytes, last_scan_generation, cached_sacd_json
@@ -8548,6 +8548,88 @@ impl Database {
         )
         .optional()
         .map_err(|e| e.to_string())
+    }
+
+    /// Batch-load all `scan_dir_cache` rows via the WAL read-only pool in a single query,
+    /// eliminating N+1 per-directory SQLite roundtrips on 1,947+ album hot incremental rescans.
+    pub fn load_all_scan_dir_cache_map(&self) -> Result<HashMap<String, ScanDirCacheRow>, String> {
+        let conn = self.read_lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT dir_path, dir_mtime_secs, dir_mtime_nanos, file_count,
+                        total_bytes, last_scan_generation, cached_sacd_json
+                 FROM scan_dir_cache",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ScanDirCacheRow {
+                    dir_path: row.get(0)?,
+                    dir_mtime_secs: row.get(1)?,
+                    dir_mtime_nanos: row.get(2)?,
+                    file_count: row.get(3)?,
+                    total_bytes: row.get(4)?,
+                    last_scan_generation: row.get(5)?,
+                    cached_sacd_json: row.get(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut map = HashMap::new();
+        for row in rows {
+            if let Ok(entry) = row {
+                map.insert(entry.dir_path.clone(), entry);
+            }
+        }
+        Ok(map)
+    }
+
+    /// Batch-upsert `scan_dir_cache` rows in bounded 64-row write transactions so bulk scans
+    /// amortize commit overhead without holding the SQLite write lock across long periods.
+    pub fn put_scan_dir_cache_batch(&self, rows: &[ScanDirCacheRow]) -> Result<(), String> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        for chunk in rows.chunks(64) {
+            let mut conn = self.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            {
+                let mut stmt = tx
+                    .prepare(
+                        r#"
+                        INSERT INTO scan_dir_cache (
+                            dir_path, dir_mtime_secs, dir_mtime_nanos, file_count,
+                            total_bytes, last_scan_generation, cached_sacd_json
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                        ON CONFLICT(dir_path) DO UPDATE SET
+                            dir_mtime_secs = excluded.dir_mtime_secs,
+                            dir_mtime_nanos = excluded.dir_mtime_nanos,
+                            file_count = excluded.file_count,
+                            total_bytes = excluded.total_bytes,
+                            last_scan_generation = excluded.last_scan_generation,
+                            cached_sacd_json = excluded.cached_sacd_json
+                        "#,
+                    )
+                    .map_err(|e| e.to_string())?;
+                for row in chunk {
+                    let key = row.dir_path.trim();
+                    if key.is_empty() {
+                        continue;
+                    }
+                    stmt.execute(params![
+                        key,
+                        row.dir_mtime_secs,
+                        row.dir_mtime_nanos,
+                        row.file_count,
+                        row.total_bytes,
+                        row.last_scan_generation,
+                        row.cached_sacd_json,
+                    ])
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     pub fn put_scan_dir_cache(&self, row: &ScanDirCacheRow) -> Result<(), String> {

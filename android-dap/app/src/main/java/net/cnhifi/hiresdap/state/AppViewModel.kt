@@ -322,7 +322,7 @@ class AppViewModel(
         appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + mainDispatcher)
     private val toastIdSeq = AtomicLong(1L)
-    private val nativeEventChannel = Channel<Pair<String, String>>(Channel.UNLIMITED)
+    private val nativeEventQueue = BoundedNativeEventQueue(MAX_ORDERED_NATIVE_EVENTS)
     private val nativeEventListener = NativeEventListener { topic, payloadJson ->
         onNativeEvent(topic, payloadJson)
     }
@@ -537,6 +537,10 @@ class AppViewModel(
     @Volatile
     private var lastStorageSnapshotAtMs: Long = 0L
 
+    @Volatile
+    private var lastPcAutoProbeAtMs: Long = 0L
+    private val pcAutoProbeInFlight = AtomicBoolean(false)
+
     private val catalogPageCache = object : LinkedHashMap<String, CatalogPage>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CatalogPage>?): Boolean =
             size > MAX_CATALOG_PAGE_CACHE_ENTRIES
@@ -546,14 +550,10 @@ class AppViewModel(
 
     init {
         nativeEventConsumerJob = scope.launch(Dispatchers.Default) {
-            for (first in nativeEventChannel) {
-                val batch = ArrayList<Pair<String, String>>(8)
-                batch.add(first)
-                while (true) {
-                    val next = nativeEventChannel.tryReceive().getOrNull() ?: break
-                    batch.add(next)
-                }
+            val batch = ArrayList<Pair<String, String>>(16)
+            while (nativeEventQueue.awaitAndDrain(batch)) {
                 processNativeEventBatch(batch)
+                batch.clear()
             }
         }
     }
@@ -651,7 +651,7 @@ class AppViewModel(
             eventListenerAttached = false
         }
         nativeEventConsumerJob.cancel()
-        nativeEventChannel.close()
+        nativeEventQueue.close()
         scope.cancel()
     }
 
@@ -772,12 +772,11 @@ class AppViewModel(
 
     /**
      * Entry point for events emitted by Rust `EventSink` -> `NativeBridge.onNativeEvent`.
-     * Lock-free enqueue onto [nativeEventChannel] (zero MainLooper flood on JNI threads);
-     * drained by a single serialized `Dispatchers.Default` consumer coroutine with FIFO ordering
-     * and intermediate progress coalescing.
+     * Bounded coalescing enqueue onto [nativeEventQueue] (zero MainLooper flood and strictly
+     * capped memory on JNI threads even under high-frequency scan/telemetry storms).
      */
     fun onNativeEvent(topic: String, payloadJson: String) {
-        nativeEventChannel.trySend(topic to payloadJson)
+        nativeEventQueue.offer(topic, payloadJson)
     }
 
     private suspend fun processNativeEventBatch(batch: List<Pair<String, String>>) {
@@ -6040,45 +6039,70 @@ class AppViewModel(
     // Wireless Direct PC Home Library (:28930 HTTP + :28931 UDP)
     // ========================================================================
 
-    fun autoReconnectOrDiscoverPcLibrary() {
-        if (_pcLibraryState.value.connected || _pcLibraryState.value.connecting) return
+    fun autoReconnectOrDiscoverPcLibrary(nowElapsedMs: Long = System.nanoTime() / 1_000_000L) {
+        val cur = _pcLibraryState.value
+        if (cur.connected || cur.connecting || cur.discovering) return
+        val lastProbe = lastPcAutoProbeAtMs
+        if (lastProbe > 0L && (nowElapsedMs - lastProbe) in 0L until PC_AUTO_PROBE_COOLDOWN_MS) {
+            return
+        }
+        if (!pcAutoProbeInFlight.compareAndSet(false, true)) return
+        lastPcAutoProbeAtMs = nowElapsedMs
         scope.launch {
-            _pcLibraryState.update { it.copy(discovering = true, error = null) }
-            val reconnected = invokeParsed(NativeCommands.PC_LIBRARY_AUTO_RECONNECT, JSONObject()) { elem ->
-                DapJson.parsePcLibrarySnapshot(DapJson.asJsonObject(elem), _pcLibraryState.value)
-            }.getOrNull()
-            if (reconnected != null && reconnected.connected) {
-                _pcLibraryState.value = reconnected.copy(discovering = false)
-                return@launch
+            try {
+                _pcLibraryState.update { it.copy(discovering = true, error = null) }
+                val reconnected = invokeParsed(NativeCommands.PC_LIBRARY_AUTO_RECONNECT, JSONObject()) { elem ->
+                    DapJson.parsePcLibrarySnapshot(DapJson.asJsonObject(elem), _pcLibraryState.value)
+                }.getOrNull()
+                if (reconnected != null && reconnected.connected) {
+                    _pcLibraryState.value = reconnected.copy(discovering = false)
+                    lastPcAutoProbeAtMs = nowElapsedMs
+                    return@launch
+                }
+                discoverPcLibrariesInternal(bypassInFlightCheck = true, recordedAtMs = nowElapsedMs)
+            } finally {
+                lastPcAutoProbeAtMs = nowElapsedMs
+                pcAutoProbeInFlight.set(false)
             }
-            discoverPcLibraries()
         }
     }
 
     fun discoverPcLibraries() {
+        if (_pcLibraryState.value.discovering) return
+        val nowMs = System.nanoTime() / 1_000_000L
+        lastPcAutoProbeAtMs = nowMs
         scope.launch {
-            _pcLibraryState.update { it.copy(discovering = true, error = null) }
-            invokeParsed(NativeCommands.PC_LIBRARY_DISCOVER, JSONObject().put("timeoutMs", 700)) { elem ->
-                val obj = DapJson.asJsonObject(elem)
-                val arr = obj.optJSONArray("hosts")
-                val hosts = if (arr != null) {
-                    (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(DapJson::parsePcDiscoveredHost) }
-                } else {
-                    emptyList()
-                }
-                val snapObj = obj.optJSONObject("snapshot")
-                val base = if (snapObj != null) {
-                    DapJson.parsePcLibrarySnapshot(snapObj, _pcLibraryState.value)
-                } else {
-                    _pcLibraryState.value
-                }
-                base.copy(discovering = false, discoveredHosts = hosts)
-            }.onSuccess { st ->
-                _pcLibraryState.value = st
-            }.onFailure { err ->
-                _pcLibraryState.update { it.copy(discovering = false, error = err.message) }
-            }
+            discoverPcLibrariesInternal(bypassInFlightCheck = false, recordedAtMs = nowMs)
         }
+    }
+
+    private suspend fun discoverPcLibrariesInternal(
+        bypassInFlightCheck: Boolean,
+        recordedAtMs: Long,
+    ) {
+        if (!bypassInFlightCheck && _pcLibraryState.value.discovering) return
+        _pcLibraryState.update { it.copy(discovering = true, error = null) }
+        invokeParsed(NativeCommands.PC_LIBRARY_DISCOVER, JSONObject().put("timeoutMs", 700)) { elem ->
+            val obj = DapJson.asJsonObject(elem)
+            val arr = obj.optJSONArray("hosts")
+            val hosts = if (arr != null) {
+                (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(DapJson::parsePcDiscoveredHost) }
+            } else {
+                emptyList()
+            }
+            val snapObj = obj.optJSONObject("snapshot")
+            val base = if (snapObj != null) {
+                DapJson.parsePcLibrarySnapshot(snapObj, _pcLibraryState.value)
+            } else {
+                _pcLibraryState.value
+            }
+            base.copy(discovering = false, discoveredHosts = hosts)
+        }.onSuccess { st ->
+            _pcLibraryState.value = st
+        }.onFailure { err ->
+            _pcLibraryState.update { it.copy(discovering = false, error = err.message) }
+        }
+        lastPcAutoProbeAtMs = recordedAtMs
     }
 
     fun connectPcLibrary(host: String, port: Int = 28930, pin: String, deviceName: String? = null) {
@@ -9598,15 +9622,17 @@ class AppViewModel(
         var s = rawTitle.trim()
         if (s.isEmpty()) return ""
         val art = rawArtist.trim()
-        if (art.isNotEmpty() && s.startsWith(art, ignoreCase = true)) {
-            val rest = s.substring(art.length).trimStart()
-            if (rest.startsWith("-") || rest.startsWith("–") || rest.startsWith("—") || rest.startsWith(":")) {
+        if (art.isNotEmpty()) {
+            val rest = s.stripPrefixIgnoreCaseSafe(art)?.trimStart()
+            if (rest != null &&
+                (rest.startsWith("-") || rest.startsWith("–") || rest.startsWith("—") || rest.startsWith(":"))
+            ) {
                 s = rest.drop(1).trim()
             }
         }
-        s = s.replace(Regex("\\[[^\\]]*]|【[^】]*】|\\((?:CD\\s*\\d+|Disc\\s*\\d+|SACD|DSD\\d*|FLAC[^)]*|WAV[^)]*|24[-/ ]?\\d+)\\)", RegexOption.IGNORE_CASE), " ")
+        s = s.replace(TITLE_NOISE_TAG_RE, " ")
         s = s.replace("《", "").replace("》", "")
-        return s.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
+        return s.trim().lowercase(Locale.ROOT).replace(WHITESPACE_RUN_RE, " ")
     }
 
     private fun canonicalizeAndroidStoragePath(raw: String?): String {
@@ -9625,12 +9651,14 @@ class AppViewModel(
 
     private fun stripVirtualSacdIsoUri(raw: String): String {
         var s = raw.trim()
-        if (s.startsWith("sacd-iso://", ignoreCase = true)) {
-            val queryIdx = s.indexOf("?path=", ignoreCase = true)
+        val afterScheme = s.stripPrefixIgnoreCaseSafe("sacd-iso://")
+        if (afterScheme != null) {
+            val queryIdx = afterScheme.indexOf("?path=", ignoreCase = true)
             s = if (queryIdx >= 0) {
-                s.substring(queryIdx + 6)
+                val afterQ = afterScheme.substring(queryIdx)
+                afterQ.stripPrefixIgnoreCaseSafe("?path=") ?: afterScheme
             } else {
-                "/" + s.removePrefix("sacd-iso://").removePrefix("SACD-ISO://").trimStart('/')
+                "/" + afterScheme.trimStart('/')
             }
         }
         val hashIdx = s.indexOf('#')
@@ -9773,5 +9801,123 @@ class AppViewModel(
         private const val MAX_SEARCH_HISTORY = 12
         private const val MAX_CATALOG_PAGE_CACHE_ENTRIES = 8
         private const val HARDWARE_LATENCY_UI_MIN_DELTA_NS = 500_000L
+        internal const val MAX_ORDERED_NATIVE_EVENTS = 512
+        internal const val PC_AUTO_PROBE_COOLDOWN_MS = 15_000L
+        private val TITLE_NOISE_TAG_RE = Regex(
+            "\\[[^\\]]*]|【[^】]*】|\\((?:CD\\s*\\d+|Disc\\s*\\d+|SACD|DSD\\d*|FLAC[^)]*|WAV[^)]*|24[-/ ]?\\d+)\\)",
+            RegexOption.IGNORE_CASE,
+        )
+        private val WHITESPACE_RUN_RE = Regex("\\s+")
+    }
+}
+
+/**
+ * Bounded, coalescing native event queue replacing `Channel.UNLIMITED`:
+ * - High-frequency transient telemetry/progress events overwrite O(1) latest slots in a small
+ *   `LinkedHashMap` (<= ~15 slots total, zero unbounded JSON string growth).
+ * - Ordered state/lifecycle events live in a strictly bounded FIFO `ArrayDeque` (`<= maxOrderedEvents`),
+ *   preserving terminal/error events even under extreme event floods.
+ */
+internal class BoundedNativeEventQueue(
+    private val maxOrderedEvents: Int = AppViewModel.MAX_ORDERED_NATIVE_EVENTS,
+) {
+    private val lock = Any()
+    private val ordered = ArrayDeque<Pair<String, String>>(32)
+    private val coalesced = LinkedHashMap<String, Pair<String, String>>(16)
+    private val signal = Channel<Unit>(Channel.CONFLATED)
+
+    @Volatile
+    private var closed: Boolean = false
+
+    @Volatile
+    var droppedOrderedCount: Long = 0L
+        private set
+
+    fun offer(topic: String, payloadJson: String) {
+        if (closed) return
+        val slotKey = coalescingSlotKey(topic, payloadJson)
+        synchronized(lock) {
+            if (closed) return
+            if (slotKey != null) {
+                coalesced[slotKey] = topic to payloadJson
+            } else {
+                val last = ordered.lastOrNull()
+                if (last != null && last.first == topic && last.second == payloadJson) {
+                    return
+                }
+                if (ordered.size >= maxOrderedEvents) {
+                    val evictIdx = ordered.indexOfFirst { it.first == "playback:state" }
+                    if (evictIdx >= 0) {
+                        ordered.removeAt(evictIdx)
+                    } else {
+                        ordered.removeFirst()
+                    }
+                    droppedOrderedCount += 1L
+                }
+                ordered.addLast(topic to payloadJson)
+            }
+        }
+        signal.trySend(Unit)
+    }
+
+    suspend fun awaitAndDrain(out: MutableList<Pair<String, String>>): Boolean {
+        while (true) {
+            drainInto(out)
+            if (out.isNotEmpty()) return true
+            val received = signal.receiveCatching().getOrNull()
+            if (received == null) {
+                drainInto(out)
+                return out.isNotEmpty()
+            }
+        }
+    }
+
+    fun drainInto(out: MutableList<Pair<String, String>>) {
+        synchronized(lock) {
+            if (ordered.isNotEmpty()) {
+                out.addAll(ordered)
+                ordered.clear()
+            }
+            if (coalesced.isNotEmpty()) {
+                out.addAll(coalesced.values)
+                coalesced.clear()
+            }
+        }
+    }
+
+    fun pendingCount(): Int = synchronized(lock) { ordered.size + coalesced.size }
+
+    fun close() {
+        synchronized(lock) {
+            closed = true
+        }
+        signal.close()
+    }
+
+    companion object {
+        private fun coalescingSlotKey(topic: String, payloadJson: String): String? = when (topic) {
+            "playback:progress", "player:progress" -> "playback:progress"
+            "playback:peaks" -> "playback:peaks"
+            "storage:junk-progress" -> "storage:junk-progress"
+            "storage:transfer-progress" -> "storage:transfer-progress"
+            "cue:split-progress" -> "cue:split-progress"
+            "sacd:export-progress", "sacd:extract-progress" -> "sacd:export-progress"
+            "dff:remux-progress" -> "dff:remux-progress"
+            "forensic:album-dr-progress" -> "forensic:album-dr-progress"
+            "forensic:integrity-progress" -> "forensic:integrity-progress"
+            "pc_library:upload-progress" -> "pc_library:upload-progress"
+            "updater:progress" -> "updater:progress"
+            "library:dedup-progress" -> "library:dedup-progress"
+            "library:scan-progress" -> {
+                val isRunning = payloadJson.contains("\"running\":true") ||
+                    payloadJson.contains("\"running\": true")
+                val isTerminal = payloadJson.contains("\"stage\":\"completed\"") ||
+                    payloadJson.contains("\"stage\":\"cancelled\"") ||
+                    payloadJson.contains("\"stage\": \"completed\"") ||
+                    payloadJson.contains("\"stage\": \"cancelled\"")
+                if (isRunning && !isTerminal) "library:scan-progress:running" else null
+            }
+            else -> null
+        }
     }
 }

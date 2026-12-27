@@ -1256,7 +1256,9 @@ private fun PcAlbumDetailView(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            val spec = buildPcTrackSpec(tr)
+                            val spec = remember(tr.format, tr.bitDepth, tr.sampleRate) {
+                                buildPcTrackSpec(tr)
+                            }
                             if (spec.isNotBlank()) {
                                 Text(
                                     text = spec,
@@ -1269,8 +1271,11 @@ private fun PcAlbumDetailView(
                             }
                         }
                         if (tr.durationSecs > 0.0) {
+                            val durationText = remember(tr.durationSecs) {
+                                formatDurationClock(tr.durationSecs)
+                            }
                             Text(
-                                text = formatDurationClock(tr.durationSecs),
+                                text = durationText,
                                 color = DapColors.textMuted,
                                 fontSize = 11.sp,
                                 style = DapTypography.tabularClock.copy(fontSize = 11.sp),
@@ -1764,8 +1769,11 @@ private fun PcHiResRemoteSheet(
                                         }
                                     }
                                     if (tr.durationSecs > 0.0) {
+                                        val durationText = remember(tr.durationSecs) {
+                                            formatDurationClock(tr.durationSecs)
+                                        }
                                         Text(
-                                            text = formatDurationClock(tr.durationSecs),
+                                            text = durationText,
                                             color = DapColors.textMuted,
                                             fontSize = 11.sp,
                                             style = DapTypography.tabularClock.copy(fontSize = 11.sp),

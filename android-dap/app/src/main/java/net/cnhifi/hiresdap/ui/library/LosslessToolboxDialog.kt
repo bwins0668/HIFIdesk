@@ -78,6 +78,7 @@ import net.cnhifi.hiresdap.state.DffRemuxPreview
 import net.cnhifi.hiresdap.state.DffRemuxResult
 import net.cnhifi.hiresdap.state.DffRemuxTrackItem
 import net.cnhifi.hiresdap.state.DualStorageVolume
+import net.cnhifi.hiresdap.state.stripPrefixIgnoreCaseSafe
 import net.cnhifi.hiresdap.state.LibraryUiState
 import net.cnhifi.hiresdap.state.SacdExportResult
 import net.cnhifi.hiresdap.state.SacdIsoInfo
@@ -2171,13 +2172,9 @@ private fun resolveSafeProgress(raw: Double, done: Int, total: Int): Float {
 
 private fun normalizeSacdIsoPath(rawPath: String): String {
     val trimmed = rawPath.trim()
-    return if (trimmed.startsWith("sacd-iso://", ignoreCase = true)) {
-        val withoutScheme = trimmed.removePrefix("sacd-iso://").removePrefix("SACD-ISO://")
-        val withoutFragment = withoutScheme.substringBefore('#').substringBefore('?')
-        if (withoutFragment.startsWith("/")) withoutFragment else "/$withoutFragment"
-    } else {
-        trimmed
-    }
+    val withoutScheme = trimmed.stripPrefixIgnoreCaseSafe("sacd-iso://") ?: return trimmed
+    val withoutFragment = withoutScheme.substringBefore('#').substringBefore('?')
+    return if (withoutFragment.startsWith("/")) withoutFragment else "/$withoutFragment"
 }
 
 private fun isSameOrChildPath(candidate: String, root: String): Boolean {

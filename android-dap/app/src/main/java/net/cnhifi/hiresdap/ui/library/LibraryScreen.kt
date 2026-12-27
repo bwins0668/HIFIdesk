@@ -3668,11 +3668,20 @@ private fun LocalAlbumGridCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (!compact) {
-                    val discInfo = if (album.discCount > 1) "${album.discCount}碟 · " else ""
-                    val drInfo = if (album.officialDr > 0) " · DR${album.officialDr}" else ""
-                    val playInfo = if (playCount > 0) " · ${playCount}次" else ""
+                    val cardMetaLine = remember(
+                        album.discCount,
+                        album.trackCount,
+                        album.totalDurationSecs,
+                        album.officialDr,
+                        playCount,
+                    ) {
+                        val discInfo = if (album.discCount > 1) "${album.discCount}碟 · " else ""
+                        val drInfo = if (album.officialDr > 0) " · DR${album.officialDr}" else ""
+                        val playInfo = if (playCount > 0) " · ${playCount}次" else ""
+                        "$discInfo${album.trackCount}轨 · ${formatDurationClock(album.totalDurationSecs)}$drInfo$playInfo"
+                    }
                     Text(
-                        text = "$discInfo${album.trackCount}轨 · ${formatDurationClock(album.totalDurationSecs)}$drInfo$playInfo",
+                        text = cardMetaLine,
                         color = DapColors.textMuted,
                         style = DapTypography.tabularClock.copy(fontSize = 11.sp),
                         maxLines = 1,
@@ -3900,17 +3909,25 @@ private fun HierarchicalAlbumDetailView(
                                 overflow = TextOverflow.Ellipsis,
                             )
 
-                            val heroSpecLine = buildList {
-                                add(
-                                    formatAudioSpecShort(
-                                        sampleRate = album.sampleRate,
-                                        bitDepth = album.bitDepth,
-                                        format = album.formatBadge,
-                                    ),
-                                )
-                                if (album.discCount > 1) add("${album.discCount}CD")
-                                album.releaseYear?.takeIf { it > 1900 }?.let { add(it.toString()) }
-                            }.joinToString(" · ")
+                            val heroSpecLine = remember(
+                                album.sampleRate,
+                                album.bitDepth,
+                                album.formatBadge,
+                                album.discCount,
+                                album.releaseYear,
+                            ) {
+                                buildList {
+                                    add(
+                                        formatAudioSpecShort(
+                                            sampleRate = album.sampleRate,
+                                            bitDepth = album.bitDepth,
+                                            format = album.formatBadge,
+                                        ),
+                                    )
+                                    if (album.discCount > 1) add("${album.discCount}CD")
+                                    album.releaseYear?.takeIf { it > 1900 }?.let { add(it.toString()) }
+                                }.joinToString(" · ")
+                            }
 
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -4302,12 +4319,15 @@ private fun AlternateEditionCard(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                Text(
-                    text = formatAudioSpecShort(
+                val editionSpecText = remember(edition.sampleRate, edition.bitDepth, edition.formatBadge) {
+                    formatAudioSpecShort(
                         sampleRate = edition.sampleRate,
                         bitDepth = edition.bitDepth,
                         format = edition.formatBadge,
-                    ),
+                    )
+                }
+                Text(
+                    text = editionSpecText,
                     color = DapColors.textSecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -4697,11 +4717,13 @@ private fun AlbumDetailTrackRow(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            val compactSpec = formatAudioSpecUltraCompact(
-                sampleRate = track.sampleRate,
-                bitDepth = track.bitDepth,
-                format = track.format,
-            )
+            val compactSpec = remember(track.sampleRate, track.bitDepth, track.format) {
+                formatAudioSpecUltraCompact(
+                    sampleRate = track.sampleRate,
+                    bitDepth = track.bitDepth,
+                    format = track.format,
+                )
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -5327,11 +5349,13 @@ private fun AllTracksPagedView(
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        val compactSpec = formatAudioSpecUltraCompact(
-                            sampleRate = track.sampleRate,
-                            bitDepth = track.bitDepth,
-                            format = track.format,
-                        )
+                        val compactSpec = remember(track.sampleRate, track.bitDepth, track.format) {
+                            formatAudioSpecUltraCompact(
+                                sampleRate = track.sampleRate,
+                                bitDepth = track.bitDepth,
+                                format = track.format,
+                            )
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -5906,11 +5930,13 @@ private fun HistorySubView(
                                         modifier = Modifier.weight(1f, fill = false),
                                     )
                                     if (entry.format.isNotBlank() || entry.sampleRate > 0) {
-                                        val compactSpec = formatAudioSpecUltraCompact(
-                                            sampleRate = entry.sampleRate,
-                                            bitDepth = entry.bitDepth,
-                                            format = entry.format,
-                                        )
+                                        val compactSpec = remember(entry.sampleRate, entry.bitDepth, entry.format) {
+                                            formatAudioSpecUltraCompact(
+                                                sampleRate = entry.sampleRate,
+                                                bitDepth = entry.bitDepth,
+                                                format = entry.format,
+                                            )
+                                        }
                                         Text(
                                             text = "· $compactSpec",
                                             color = DapColors.textMuted,
@@ -8012,11 +8038,13 @@ private fun LibraryOmniSearchResultsView(
                     key = { "omni_album_${it.id}" },
                     contentType = { "omni_album_row" },
                 ) { album ->
-                    val compactSpec = formatAudioSpecUltraCompact(
-                        sampleRate = album.sampleRate,
-                        bitDepth = album.bitDepth,
-                        format = album.formatBadge,
-                    )
+                    val compactSpec = remember(album.sampleRate, album.bitDepth, album.formatBadge) {
+                        formatAudioSpecUltraCompact(
+                            sampleRate = album.sampleRate,
+                            bitDepth = album.bitDepth,
+                            format = album.formatBadge,
+                        )
+                    }
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()

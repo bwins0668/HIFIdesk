@@ -143,6 +143,30 @@ const fn default_disc_one() -> u32 {
     1
 }
 
+/// RAII drop guard deleting a temporary `.pcdlpart` / `.part` file on error, disk-full, or
+/// async future cancellation unless `disarm()` is called after atomic `rename`.
+pub(crate) struct TempPartFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempPartFileGuard {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempPartFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PcRemoteAlbumDetail {
@@ -768,7 +792,8 @@ impl PcHomeLibraryClient {
 
     /// Download a complete PC album into `<target_music_root>/<Artist>/<Album>/` in `64 KiB`
     /// streaming chunks (`<= 128 KiB` RAM) with cover artwork, returning destination folder for
-    /// immediate incremental library scan.
+    /// immediate incremental library scan. Always emits a terminal progress event on failure
+    /// and cleans up any incomplete `.pcdlpart` / `.part` file via RAII drop guard.
     pub async fn download_album_to_local(
         &self,
         album_id: &str,
@@ -822,62 +847,86 @@ impl PcHomeLibraryClient {
             > 1;
 
         for (idx, tr) in detail.tracks.iter().enumerate() {
-            let track_dir = if multi_disc {
-                let d = dest_album_dir.join(format!("CD{}", tr.disc_no.max(1)));
-                fs::create_dir_all(&d).await?;
-                d
-            } else {
-                dest_album_dir.clone()
-            };
+            let track_res: AppResult<()> = async {
+                let track_dir = if multi_disc {
+                    let d = dest_album_dir.join(format!("CD{}", tr.disc_no.max(1)));
+                    fs::create_dir_all(&d).await?;
+                    d
+                } else {
+                    dest_album_dir.clone()
+                };
 
-            let raw_name = if !tr.file_name.trim().is_empty() {
-                tr.file_name.trim().to_string()
-            } else {
-                let ext = infer_ext_from_format(&tr.format);
-                format!(
-                    "{:02} {}.{}",
-                    if tr.track_no > 0 { tr.track_no } else { (idx + 1) as u32 },
-                    sanitize_fs_segment(&tr.title, "Track"),
-                    ext
-                )
-            };
-            let clean_name = sanitize_fs_segment(&raw_name, &format!("{:02}.flac", idx + 1));
-            let final_path = track_dir.join(&clean_name);
-            let tmp_path = track_dir.join(format!(".{clean_name}.pcdlpart"));
+                let raw_name = if !tr.file_name.trim().is_empty() {
+                    tr.file_name.trim().to_string()
+                } else {
+                    let ext = infer_ext_from_format(&tr.format);
+                    format!(
+                        "{:02} {}.{}",
+                        if tr.track_no > 0 { tr.track_no } else { (idx + 1) as u32 },
+                        sanitize_fs_segment(&tr.title, "Track"),
+                        ext
+                    )
+                };
+                let clean_name = sanitize_fs_segment(&raw_name, &format!("{:02}.flac", idx + 1));
+                let final_path = track_dir.join(&clean_name);
+                let tmp_path = track_dir.join(format!(".{clean_name}.pcdlpart"));
 
-            let resp = self
-                .http
-                .get(&tr.stream_url)
-                .header(LAN_PIN_HEADER, &pairing.pin)
-                .send()
-                .await
-                .map_err(|e| AppError::Network(format!("下载音轨失败 ({clean_name}): {e}")))?;
+                let resp = self
+                    .http
+                    .get(&tr.stream_url)
+                    .header(LAN_PIN_HEADER, &pairing.pin)
+                    .send()
+                    .await
+                    .map_err(|e| AppError::Network(format!("下载音轨失败 ({clean_name}): {e}")))?;
 
-            if !resp.status().is_success() {
-                return Err(AppError::Network(format!(
-                    "下载音轨失败 ({clean_name}): HTTP {}",
-                    resp.status().as_u16()
-                )));
+                if !resp.status().is_success() {
+                    return Err(AppError::Network(format!(
+                        "下载音轨失败 ({clean_name}): HTTP {}",
+                        resp.status().as_u16()
+                    )));
+                }
+
+                let mut part_guard = TempPartFileGuard::new(tmp_path.clone());
+                let file = File::create(&tmp_path).await?;
+                let mut writer = BufWriter::with_capacity(DOWNLOAD_CHUNK_BUF_BYTES, file);
+                let mut byte_stream = resp.bytes_stream();
+                while let Some(chunk_res) = byte_stream.next().await {
+                    let chunk = chunk_res.map_err(|e| {
+                        AppError::Network(format!("读取流数据中断 ({clean_name}): {e}"))
+                    })?;
+                    writer.write_all(&chunk).await?;
+                    total_written = total_written.saturating_add(chunk.len() as u64);
+                }
+                writer.flush().await?;
+                let inner = writer.into_inner();
+                inner.sync_all().await?;
+                drop(inner);
+
+                if final_path.exists() {
+                    let _ = fs::remove_file(&final_path).await;
+                }
+                fs::rename(&tmp_path, &final_path).await?;
+                part_guard.disarm();
+                Ok(())
             }
+            .await;
 
-            let file = File::create(&tmp_path).await?;
-            let mut writer = BufWriter::with_capacity(DOWNLOAD_CHUNK_BUF_BYTES, file);
-            let mut byte_stream = resp.bytes_stream();
-            while let Some(chunk_res) = byte_stream.next().await {
-                let chunk = chunk_res
-                    .map_err(|e| AppError::Network(format!("读取流数据中断 ({clean_name}): {e}")))?;
-                writer.write_all(&chunk).await?;
-                total_written = total_written.saturating_add(chunk.len() as u64);
+            if let Err(err) = track_res {
+                emit_event(
+                    self.sink.as_ref(),
+                    PC_LIBRARY_DOWNLOAD_PROGRESS_EVENT,
+                    &serde_json::json!({
+                        "albumId": detail.album.id,
+                        "albumTitle": detail.album.title,
+                        "completedTracks": completed_tracks,
+                        "totalTracks": total_tracks,
+                        "bytesDownloaded": total_written,
+                        "done": true,
+                        "error": err.to_string(),
+                    }),
+                );
+                return Err(err);
             }
-            writer.flush().await?;
-            let inner = writer.into_inner();
-            inner.sync_all().await?;
-            drop(inner);
-
-            if final_path.exists() {
-                let _ = fs::remove_file(&final_path).await;
-            }
-            fs::rename(&tmp_path, &final_path).await?;
 
             completed_tracks = completed_tracks.saturating_add(1);
             emit_event(
@@ -895,7 +944,8 @@ impl PcHomeLibraryClient {
             );
         }
 
-        // Best-effort cover artwork download (`cover.jpg` / `cover.png`)
+        // Best-effort bounded streaming cover artwork download (<= 16 MiB) with atomic rename.
+        const MAX_COVER_BYTES: usize = 16 * 1024 * 1024;
         let mut cover_saved = false;
         if let Some(ref cover_url) = detail.album.cover_url {
             if let Ok(c_resp) = self
@@ -905,7 +955,11 @@ impl PcHomeLibraryClient {
                 .send()
                 .await
             {
-                if c_resp.status().is_success() {
+                if c_resp.status().is_success()
+                    && c_resp
+                        .content_length()
+                        .is_none_or(|cl| cl > 0 && cl <= MAX_COVER_BYTES as u64)
+                {
                     let ext = c_resp
                         .headers()
                         .get(reqwest::header::CONTENT_TYPE)
@@ -920,10 +974,41 @@ impl PcHomeLibraryClient {
                             }
                         })
                         .unwrap_or("jpg");
-                    if let Ok(bytes) = c_resp.bytes().await {
-                        if !bytes.is_empty() && bytes.len() <= 16 * 1024 * 1024 {
-                            let cover_dest = dest_album_dir.join(format!("cover.{ext}"));
-                            if fs::write(&cover_dest, &bytes).await.is_ok() {
+                    let cover_dest = dest_album_dir.join(format!("cover.{ext}"));
+                    let cover_tmp = dest_album_dir.join(format!(
+                        ".cover_tmp_{}.part",
+                        uuid::Uuid::new_v4().simple()
+                    ));
+                    let mut cover_guard = TempPartFileGuard::new(cover_tmp.clone());
+                    if let Ok(cf) = File::create(&cover_tmp).await {
+                        let mut c_writer = BufWriter::with_capacity(DOWNLOAD_CHUNK_BUF_BYTES, cf);
+                        let mut c_stream = c_resp.bytes_stream();
+                        let mut c_written: usize = 0;
+                        let mut c_ok = true;
+                        while let Some(chunk_res) = c_stream.next().await {
+                            match chunk_res {
+                                Ok(chunk) => {
+                                    c_written = c_written.saturating_add(chunk.len());
+                                    if c_written > MAX_COVER_BYTES
+                                        || c_writer.write_all(&chunk).await.is_err()
+                                    {
+                                        c_ok = false;
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    c_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if c_ok && c_written > 0 && c_writer.flush().await.is_ok() {
+                            drop(c_writer);
+                            if cover_dest.exists() {
+                                let _ = fs::remove_file(&cover_dest).await;
+                            }
+                            if fs::rename(&cover_tmp, &cover_dest).await.is_ok() {
+                                cover_guard.disarm();
                                 cover_saved = true;
                             }
                         }
@@ -1902,7 +1987,12 @@ impl PcHomeLibraryClient {
                         ));
                     }
                     if !(200..300).contains(&st) {
-                        let detail = resp.text().await.unwrap_or_default();
+                        let detail = crate::pipeline::downloader::read_response_text_bounded(
+                            resp,
+                            crate::pipeline::downloader::MAX_HTTP_ERROR_SNIPPET_BYTES,
+                        )
+                        .await
+                        .unwrap_or_default();
                         return Err(AppError::Network(format!(
                             "回传文件 {file_name} 失败 (HTTP {st}): {detail}"
                         )));
@@ -2023,28 +2113,25 @@ impl PcHomeLibraryClient {
         }
 
         let tmp = dir.join(format!(".{safe_aid}_{index}_{}.part", uuid::Uuid::new_v4().simple()));
+        let mut tmp_guard = TempPartFileGuard::new(tmp.clone());
         let mut out_file = std::fs::File::create(&tmp)?;
         let mut stream = resp.bytes_stream();
         let mut written = 0u64;
         while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res.map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                AppError::Network(format!("读取画册数据流失败: {e}"))
-            })?;
+            let chunk = chunk_res.map_err(|e| AppError::Network(format!("读取画册数据流失败: {e}")))?;
             written += chunk.len() as u64;
             if written > 64 * 1024 * 1024 {
                 drop(out_file);
-                let _ = std::fs::remove_file(&tmp);
                 return Err(AppError::InvalidInput("画册文件超过 64 MiB 限制".to_string()));
             }
-            out_file.write_all(&chunk).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                AppError::Io(e.to_string())
-            })?;
+            out_file
+                .write_all(&chunk)
+                .map_err(|e| AppError::Io(e.to_string()))?;
         }
         out_file.flush()?;
         drop(out_file);
         std::fs::rename(&tmp, &dest)?;
+        tmp_guard.disarm();
 
         Ok(serde_json::json!({
             "ok": true,

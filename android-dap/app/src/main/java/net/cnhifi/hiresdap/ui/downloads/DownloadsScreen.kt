@@ -101,6 +101,7 @@ import net.cnhifi.hiresdap.state.AppViewModel
 import net.cnhifi.hiresdap.state.AuthWebViewMode
 import net.cnhifi.hiresdap.state.DapTab
 import net.cnhifi.hiresdap.state.DownloadTask
+import net.cnhifi.hiresdap.state.stripPrefixIgnoreCaseSafe
 import net.cnhifi.hiresdap.state.LocalAlbum
 import net.cnhifi.hiresdap.state.TaskStage
 import net.cnhifi.hiresdap.ui.components.AlbumThumbImage
@@ -1865,8 +1866,8 @@ private fun formatCompactStorageSummaryText(rawPath: String?): String {
     }
     val canonical = canonicalizeStorageCasePreserving(cleaned)
     val rel = when {
-        canonical.startsWith("/storage/emulated/0/", ignoreCase = true) ->
-            canonical.substring("/storage/emulated/0".length)
+        canonical.stripPrefixIgnoreCaseSafe("/storage/emulated/0/") != null ->
+            "/" + canonical.stripPrefixIgnoreCaseSafe("/storage/emulated/0/")!!
         canonical.equals("/storage/emulated/0", ignoreCase = true) ->
             "/"
         else -> canonical
@@ -1877,15 +1878,16 @@ private fun formatCompactStorageSummaryText(rawPath: String?): String {
 private fun canonicalizeStorageCasePreserving(path: String?): String {
     val raw = path.orEmpty().trim().replace('\\', '/').trimEnd('/')
     if (raw.isEmpty()) return ""
-    val lower = raw.lowercase(Locale.US)
     return when {
-        lower == "/sdcard" -> "/storage/emulated/0"
-        lower.startsWith("/sdcard/") -> "/storage/emulated/0" + raw.substring("/sdcard".length)
-        lower == "/mnt/sdcard" -> "/storage/emulated/0"
-        lower.startsWith("/mnt/sdcard/") -> "/storage/emulated/0" + raw.substring("/mnt/sdcard".length)
-        lower == "/storage/self/primary" -> "/storage/emulated/0"
-        lower.startsWith("/storage/self/primary/") ->
-            "/storage/emulated/0" + raw.substring("/storage/self/primary".length)
+        raw.equals("/sdcard", ignoreCase = true) -> "/storage/emulated/0"
+        raw.stripPrefixIgnoreCaseSafe("/sdcard/") != null ->
+            "/storage/emulated/0/" + raw.stripPrefixIgnoreCaseSafe("/sdcard/")!!
+        raw.equals("/mnt/sdcard", ignoreCase = true) -> "/storage/emulated/0"
+        raw.stripPrefixIgnoreCaseSafe("/mnt/sdcard/") != null ->
+            "/storage/emulated/0/" + raw.stripPrefixIgnoreCaseSafe("/mnt/sdcard/")!!
+        raw.equals("/storage/self/primary", ignoreCase = true) -> "/storage/emulated/0"
+        raw.stripPrefixIgnoreCaseSafe("/storage/self/primary/") != null ->
+            "/storage/emulated/0/" + raw.stripPrefixIgnoreCaseSafe("/storage/self/primary/")!!
         else -> raw
     }
 }
@@ -1899,9 +1901,11 @@ private fun stripAlbumTitleForMatch(rawTitle: String?, artistHint: String? = nul
     cur = cur.replace(LEADING_BRACKET_TAG_RE, "").trim()
 
     val artist = artistHint.orEmpty().trim()
-    if (artist.isNotEmpty() && cur.startsWith(artist, ignoreCase = true)) {
-        val afterArtist = cur.substring(artist.length).trimStart()
-        if (afterArtist.startsWith("-") || afterArtist.startsWith("—") || afterArtist.startsWith("–")) {
+    if (artist.isNotEmpty()) {
+        val afterArtist = cur.stripPrefixIgnoreCaseSafe(artist)?.trimStart()
+        if (afterArtist != null &&
+            (afterArtist.startsWith("-") || afterArtist.startsWith("—") || afterArtist.startsWith("–"))
+        ) {
             cur = afterArtist.drop(1).trim()
         }
     }

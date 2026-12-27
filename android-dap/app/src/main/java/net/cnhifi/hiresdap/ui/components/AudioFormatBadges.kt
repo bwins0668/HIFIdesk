@@ -788,15 +788,18 @@ fun AudioFormatBadge(
     ultraCompact: Boolean = false,
     darkScrim: Boolean = false,
 ) {
-    val label = if (ultraCompact) {
-        formatAudioSpecUltraCompact(sampleRate = sampleRate, bitDepth = bitDepth, format = format)
-    } else {
-        formatAudioSpecShort(sampleRate = sampleRate, bitDepth = bitDepth, format = format)
-    }
-    val tone = when {
-        isDsdAudio(sampleRate, format) -> BadgeTone.GOLD
-        isHiResAudio(sampleRate, bitDepth, format) -> BadgeTone.GOLD
-        else -> BadgeTone.CYAN
+    val (label, tone) = androidx.compose.runtime.remember(format, sampleRate, bitDepth, ultraCompact) {
+        val computedLabel = if (ultraCompact) {
+            formatAudioSpecUltraCompact(sampleRate = sampleRate, bitDepth = bitDepth, format = format)
+        } else {
+            formatAudioSpecShort(sampleRate = sampleRate, bitDepth = bitDepth, format = format)
+        }
+        val computedTone = when {
+            isDsdAudio(sampleRate, format) -> BadgeTone.GOLD
+            isHiResAudio(sampleRate, bitDepth, format) -> BadgeTone.GOLD
+            else -> BadgeTone.CYAN
+        }
+        computedLabel to computedTone
     }
     SpecBadgePill(
         text = label,

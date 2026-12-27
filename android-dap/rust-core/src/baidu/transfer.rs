@@ -24,7 +24,10 @@ use crate::baidu::oauth::{
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{BaiduAuthStatus, BaiduShareFileEntry, BaiduSharePreview};
-use crate::pipeline::downloader::{build_dlink_url, TaskControl, BAIDU_DLINK_USER_AGENT};
+use crate::pipeline::downloader::{
+    build_dlink_url, read_response_text_bounded, TaskControl, BAIDU_DLINK_USER_AGENT,
+    MAX_BAIDU_API_TEXT_BYTES,
+};
 
 const DESKTOP_CHROME_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -1207,7 +1210,7 @@ pub async fn fetch_web_user_and_quota(
     let tpl_fut = async {
         let resp = PAN_WEB_HTTP.get(tpl_url).headers(headers_tpl).send().await?;
         record_rotated_set_cookies(resp.headers(), Some(&bduss_key));
-        resp.text().await
+        read_response_text_bounded(resp, MAX_BAIDU_API_TEXT_BYTES).await
     };
     let login_fut = async {
         let resp = PAN_WEB_HTTP
@@ -1216,12 +1219,12 @@ pub async fn fetch_web_user_and_quota(
             .send()
             .await?;
         record_rotated_set_cookies(resp.headers(), Some(&bduss_key));
-        resp.text().await
+        read_response_text_bounded(resp, MAX_BAIDU_API_TEXT_BYTES).await
     };
     let vip_fut = async {
         let resp = PAN_WEB_HTTP.get(vip_url).headers(headers_vip).send().await?;
         record_rotated_set_cookies(resp.headers(), Some(&bduss_key));
-        resp.text().await
+        read_response_text_bounded(resp, MAX_BAIDU_API_TEXT_BYTES).await
     };
     let quota_fut = async {
         let resp = PAN_WEB_HTTP
@@ -1230,7 +1233,7 @@ pub async fn fetch_web_user_and_quota(
             .send()
             .await?;
         record_rotated_set_cookies(resp.headers(), Some(&bduss_key));
-        resp.text().await
+        read_response_text_bounded(resp, MAX_BAIDU_API_TEXT_BYTES).await
     };
 
     let (tpl_res, login_res, vip_res, quota_res) =
@@ -1464,7 +1467,7 @@ pub async fn create_cloud_dir_web(db: &Database, cloud_dir: &str) -> AppResult<(
             .send()
             .await?;
         record_rotated_set_cookies(resp.headers(), Some(&bduss_key));
-        let text = resp.text().await?;
+        let text = read_response_text_bounded(resp, MAX_BAIDU_API_TEXT_BYTES).await?;
         let _ = persist_rotated_cookies_to_db(db);
         let v: Value = serde_json::from_str(&text)?;
         let errno = v.get("errno").and_then(Value::as_i64).unwrap_or(-1);
@@ -1657,7 +1660,7 @@ pub(crate) async fn locate_web_filemetas_download_url(
         if let Ok(resp) = PAN_WEB_HTTP.get(&url).headers(headers).send().await {
             record_rotated_set_cookies(resp.headers(), Some(&bduss_key));
             let _ = persist_rotated_cookies_to_db(db);
-            if let Ok(text) = resp.text().await {
+            if let Ok(text) = read_response_text_bounded(resp, MAX_BAIDU_API_TEXT_BYTES).await {
                 if let Some(dlink) = extract_dlink_from_web_filemetas_json(&text) {
                     if let Some(located) = resolve_web_dlink_302_cdn_url(&dlink, &cookies).await {
                         let _ = persist_rotated_cookies_to_db(db);
@@ -1699,7 +1702,7 @@ pub async fn list_dir_page_web(
     let resp = PAN_WEB_HTTP.get(&url).headers(headers).send().await?;
     record_rotated_set_cookies(resp.headers(), Some(&bduss_key));
     let _ = persist_rotated_cookies_to_db(db);
-    let text = resp.text().await?;
+    let text = read_response_text_bounded(resp, MAX_BAIDU_API_TEXT_BYTES).await?;
     match parse_file_list_response(&text) {
         Err(AppError::BaiduAuthRequired(m)) => {
             invalidate_web_cookie_cache();
@@ -1941,7 +1944,7 @@ pub async fn delete_cloud_paths_web(db: &Database, paths: &[String]) -> AppResul
     record_rotated_set_cookies(resp.headers(), Some(&bduss_key));
     let _ = persist_rotated_cookies_to_db(db);
     let status = resp.status();
-    let text = resp.text().await?;
+    let text = read_response_text_bounded(resp, MAX_BAIDU_API_TEXT_BYTES).await?;
     match parse_web_delete_response(status, &text) {
         Err(AppError::BaiduAuthRequired(m)) => {
             invalidate_web_cookie_cache();

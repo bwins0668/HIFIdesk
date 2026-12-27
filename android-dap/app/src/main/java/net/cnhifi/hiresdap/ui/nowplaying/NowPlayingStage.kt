@@ -159,6 +159,7 @@ import net.cnhifi.hiresdap.state.LocalTrack
 import net.cnhifi.hiresdap.state.LyricLine
 import net.cnhifi.hiresdap.state.MediaAssetsUiState
 import net.cnhifi.hiresdap.state.PlaybackMeta
+import net.cnhifi.hiresdap.state.stripPrefixIgnoreCaseSafe
 import net.cnhifi.hiresdap.state.TrackBookmark
 import net.cnhifi.hiresdap.state.UsbHardwareVolumeState
 import net.cnhifi.hiresdap.ui.components.AlbumThumbImage
@@ -5312,11 +5313,9 @@ private fun formatStageAuthoritativeSpec(
 private fun extractPhysicalPathForDisplay(raw: String?): String {
     val trimmed = raw?.trim().orEmpty()
     if (trimmed.isEmpty()) return ""
-    val withoutScheme = when {
-        trimmed.startsWith("sacd-iso://", ignoreCase = true) -> trimmed.substring("sacd-iso://".length)
-        trimmed.startsWith("embedded-cue://", ignoreCase = true) -> trimmed.substring("embedded-cue://".length)
-        else -> trimmed
-    }
+    val withoutScheme = trimmed.stripPrefixIgnoreCaseSafe("sacd-iso://")
+        ?: trimmed.stripPrefixIgnoreCaseSafe("embedded-cue://")
+        ?: trimmed
     val cutHash = withoutScheme.indexOf('#')
     val cutQuery = withoutScheme.indexOf('?')
     val cutIdx = when {

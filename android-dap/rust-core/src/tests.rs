@@ -3483,8 +3483,8 @@ fn v4_enriched_albums_owned_digests_filtered_play_and_semver_updater() {
     assert!(q_ids.contains(&"tr-v4-wav-2".to_string()));
     core.audio.stop();
 
-    // 4. `updater` full 3-part SemVer "3.0.0" .. "14.0.0" formatting & CURRENT_APP_VERSION
-    assert_eq!(CURRENT_APP_VERSION, "14.0.0");
+    // 4. `updater` full 3-part SemVer "3.0.0" .. "15.0.0" formatting & CURRENT_APP_VERSION
+    assert_eq!(CURRENT_APP_VERSION, "15.0.0");
     assert_eq!(format_display_version("3.0.0"), "3.0.0");
     assert_eq!(format_display_version("v3.0"), "3.0.0");
     assert_eq!(format_display_version("dap-v3.0.0"), "3.0.0");
@@ -5742,17 +5742,17 @@ fn v7_static_redline_gate_across_android_dap() {
         "rust-core/Cargo.toml must remain locked at exactly 47 lines"
     );
 
-    // 2. `CURRENT_APP_VERSION == "14.0.0"` & `app/build.gradle.kts` `versionCode == 20` + `versionName == "14.0.0"`
-    assert_eq!(crate::ecosystem::CURRENT_APP_VERSION, "14.0.0");
+    // 2. `CURRENT_APP_VERSION == "15.0.0"` & `app/build.gradle.kts` `versionCode == 21` + `versionName == "15.0.0"`
+    assert_eq!(crate::ecosystem::CURRENT_APP_VERSION, "15.0.0");
     let gradle_kts =
         fs::read_to_string(android_dap_root.join("app").join("build.gradle.kts")).unwrap();
     assert!(
-        gradle_kts.contains("versionCode = 20"),
-        "app/build.gradle.kts must set versionCode = 20"
+        gradle_kts.contains("versionCode = 21"),
+        "app/build.gradle.kts must set versionCode = 21"
     );
     assert!(
-        gradle_kts.contains("versionName = \"14.0.0\""),
-        "app/build.gradle.kts must set versionName = \"14.0.0\""
+        gradle_kts.contains("versionName = \"15.0.0\""),
+        "app/build.gradle.kts must set versionName = \"15.0.0\""
     );
 
     // Helper: strip `//` line comments and `/* ... */` block comments before token scanning
@@ -9826,4 +9826,216 @@ fn v14_cjk_utf8_char_boundary_safety_and_nan_guards() {
     assert!(core.db.upsert_track_bookmark("trk-1", f64::INFINITY, "Bad").is_err());
     let seek_res = core.audio.seek(f64::NAN);
     assert!(seek_res.is_ok());
+}
+
+#[test]
+fn v15_telemetry_zero_wakeup_idle_screen_off_and_atomic_sleep_timer_gate() {
+    use crate::models::LocalTrack;
+    use std::time::Duration;
+
+    let dir = tempdir().unwrap();
+    let music_dir = dir.path().join("music");
+    let alb_dir = music_dir.join("Miles Davis - Zero Wakeup Test");
+    fs::create_dir_all(&alb_dir).unwrap();
+    let wav1 = alb_dir.join("01 Track One.wav");
+    let wav2 = alb_dir.join("02 Track Two.wav");
+    write_synthetic_wav_16bit_44k1(&wav1, 44_100 * 3);
+    write_synthetic_wav_16bit_44k1(&wav2, 44_100 * 3);
+
+    let sink = Arc::new(CaptureSink::new());
+    let core = AppCore::new_in_memory(
+        dir.path().join("files"),
+        dir.path().join("cache"),
+        sink.clone(),
+    )
+    .unwrap();
+
+    // 1. Idle / paused with zero active playback: telemetry thread must have 0 periodic wakeups!
+    std::thread::sleep(Duration::from_millis(180));
+    let idle_w0 = core.audio.telemetry_wakeup_count();
+    std::thread::sleep(Duration::from_millis(650));
+    let idle_w1 = core.audio.telemetry_wakeup_count();
+    assert_eq!(
+        idle_w1, idle_w0,
+        "idle/paused telemetry thread must sleep indefinitely with 0 wakeups (got delta={})",
+        idle_w1 - idle_w0
+    );
+
+    // 2. Playing while screen-off (`ui_visible = false`) with no sleep timer: 0 periodic wakeups!
+    let t1 = LocalTrack {
+        id: "v15-tr-1".to_string(),
+        album_id: "v15-alb".to_string(),
+        title: "Track One".to_string(),
+        artist: "Miles Davis".to_string(),
+        file_path: wav1.to_string_lossy().into_owned(),
+        format: "WAV".to_string(),
+        sample_rate: 44_100,
+        bit_depth: 16,
+        channels: 2,
+        duration_secs: 3.0,
+        ..Default::default()
+    };
+    let t2 = LocalTrack {
+        id: "v15-tr-2".to_string(),
+        album_id: "v15-alb".to_string(),
+        title: "Track Two".to_string(),
+        artist: "Miles Davis".to_string(),
+        file_path: wav2.to_string_lossy().into_owned(),
+        format: "WAV".to_string(),
+        sample_rate: 44_100,
+        bit_depth: 16,
+        channels: 2,
+        duration_secs: 3.0,
+        ..Default::default()
+    };
+    core.audio.play_queue(vec![t1, t2], 0).unwrap();
+    core.audio.set_ui_visible(false);
+    std::thread::sleep(Duration::from_millis(80));
+    let so_w0 = core.audio.telemetry_wakeup_count();
+    std::thread::sleep(Duration::from_millis(650));
+    let so_w1 = core.audio.telemetry_wakeup_count();
+    assert_eq!(
+        so_w1, so_w0,
+        "screen-off playing without sleep timer must have 0 telemetry wakeups (got delta={})",
+        so_w1 - so_w0
+    );
+
+    // 3. Arm a 1-second sleep timer while screen-off: wakes ONCE when deadline expires,
+    //    enforces ring truncation without busy-spinning while current track finishes!
+    core.audio.arm_test_sleep_timer_secs(1);
+    std::thread::sleep(Duration::from_millis(1_350));
+    let after_exp_w0 = core.audio.telemetry_wakeup_count();
+    std::thread::sleep(Duration::from_millis(450));
+    let after_exp_w1 = core.audio.telemetry_wakeup_count();
+    assert!(
+        after_exp_w1 - after_exp_w0 <= 1,
+        "post-deadline sleep timer must NOT busy-spin while final track plays out (delta={})",
+        after_exp_w1 - after_exp_w0
+    );
+
+    // 4. Turning UI visible resumes 4 Hz progress immediately
+    core.audio.set_ui_visible(true);
+    std::thread::sleep(Duration::from_millis(400));
+    let vis_w = core.audio.telemetry_wakeup_count();
+    assert!(
+        vis_w > after_exp_w1,
+        "screen-on must immediately wake telemetry loop for 4 Hz progress"
+    );
+    core.audio.stop();
+}
+
+#[test]
+fn v15_incremental_scan_batch_dir_cache_zero_audio_open_and_orphan_tmp_sweep() {
+    use crate::audio::scanner::{
+        is_ignorable_junk_file, may_have_appledouble_header, sweep_stale_orphan_temp_file,
+        LibraryService,
+    };
+
+    let tmp = tempdir().unwrap();
+    let music_root = tmp.path().join("Music");
+    let alb_dir = music_root.join("Glenn Gould - Goldberg Variations");
+    fs::create_dir_all(&alb_dir).unwrap();
+
+    // Normal WAV > 4 KiB and normal CUE > 128 bytes must NOT trigger AppleDouble file open!
+    let wav_path = alb_dir.join("01 Aria.wav");
+    write_synthetic_wav_16bit_44k1(&wav_path, 44_100);
+    let cue_path = alb_dir.join("Album.cue");
+    fs::write(
+        &cue_path,
+        "REM GENRE Classical\nPERFORMER \"Glenn Gould\"\nTITLE \"Goldberg Variations\"\nFILE \"01 Aria.wav\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"Aria\"\n    INDEX 01 00:00:00\n",
+    )
+    .unwrap();
+    assert!(
+        !may_have_appledouble_header(&wav_path, None),
+        "normal audio file (> 4 KiB) without ._ prefix must skip AppleDouble File::open"
+    );
+    assert!(
+        !may_have_appledouble_header(&cue_path, None),
+        "normal CUE sheet (> 128 B) without ._ prefix must skip AppleDouble File::open"
+    );
+
+    // Real ._ AppleDouble and tiny 64-byte stub MUST still be detected
+    let ad_dot = alb_dir.join("._01 Aria.wav");
+    fs::write(&ad_dot, &[0x00, 0x05, 0x16, 0x07, 0x00, 0x02]).unwrap();
+    assert!(may_have_appledouble_header(&ad_dot, None));
+    assert!(is_ignorable_junk_file(&ad_dot));
+
+    // Orphan cover temp file sweep test: fresh file kept, stale (age >= 0s) swept
+    let stale_tmp = alb_dir.join(".cover_tmp_deadbeef1234");
+    fs::write(&stale_tmp, b"partial-cover").unwrap();
+    assert!(!sweep_stale_orphan_temp_file(&stale_tmp, 600));
+    assert!(stale_tmp.exists(), "fresh .cover_tmp_* must not be deleted");
+    assert!(sweep_stale_orphan_temp_file(&stale_tmp, 0));
+    assert!(!stale_tmp.exists(), "stale .cover_tmp_* must be swept");
+
+    // Batch scan_dir_cache + hot incremental rescan preserves album cleanly
+    let db = crate::db::Database::new_in_memory().unwrap();
+    let svc = LibraryService::with_covers_dir(db.clone(), tmp.path().join("covers"));
+    let first = svc.scan_roots(&[music_root.clone()]).unwrap();
+    assert_eq!(first.albums_count, 1);
+    let albums1 = db.list_local_albums(None, None, false).unwrap();
+    assert_eq!(albums1.len(), 1);
+    let cache_map = db.load_all_scan_dir_cache_map().unwrap();
+    assert!(
+        !cache_map.is_empty(),
+        "batch scan_dir_cache load must contain indexed folder"
+    );
+    let second = svc.scan_roots(&[music_root.clone()]).unwrap();
+    assert_eq!(second.albums_count, 1);
+    let albums2 = db.list_local_albums(None, None, false).unwrap();
+    assert_eq!(albums2.len(), 1);
+    assert_eq!(albums2[0].id, albums1[0].id);
+    assert_eq!(albums2[0].track_count, albums1[0].track_count);
+}
+
+#[test]
+fn v15_uac2_urb_reap_eintr_eagain_bounded_http_text_and_cleanup_guards() {
+    use crate::ecosystem::pc_home_client::TempPartFileGuard;
+    use crate::pipeline::downloader::collect_chunks_bounded;
+    use crate::uac2_usb::reap_discarded_urbs_until_drained;
+
+    // 1. UAC2 URB discard reap must retry EINTR and poll EAGAIN until all in-flight URBs drain
+    let mut in_flight = [true, true, false, false];
+    let mut fb_in_flight = true;
+    let mut step = 0usize;
+    let reaped = reap_discarded_urbs_until_drained(&mut in_flight, &mut fb_in_flight, true, || {
+        step += 1;
+        match step {
+            1 => Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+            2 => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+            3 => Ok(Some(0)),
+            4 => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+            5 => Ok(Some(1)),
+            6 => Ok(Some(usize::MAX)), // FEEDBACK_URB_CTX
+            _ => Ok(None),
+        }
+    });
+    assert_eq!(reaped, 3);
+    assert!(in_flight.iter().all(|&x| !x));
+    assert!(!fb_in_flight);
+
+    // 2. Bounded HTTP text collector caps multi-megabyte stream cleanly at 4 KiB
+    let big_chunk = vec![b'A'; 1024 * 1024];
+    let bounded = collect_chunks_bounded([big_chunk.as_slice(), big_chunk.as_slice()], 4096);
+    assert_eq!(bounded.len(), 4096);
+
+    // 3. TempPartFileGuard removes partial `.pcdlpart` on drop unless disarmed
+    let tmp = tempdir().unwrap();
+    let orphan = tmp.path().join(".01 Track.flac.pcdlpart");
+    fs::write(&orphan, b"half-written").unwrap();
+    {
+        let _guard = TempPartFileGuard::new(orphan.clone());
+    }
+    assert!(
+        !orphan.exists(),
+        "TempPartFileGuard must delete incomplete .pcdlpart on drop/error/cancel"
+    );
+
+    let kept = tmp.path().join(".02 Track.flac.pcdlpart");
+    fs::write(&kept, b"complete").unwrap();
+    {
+        let mut guard = TempPartFileGuard::new(kept.clone());
+        guard.disarm();
+    }
+    assert!(kept.exists(), "disarmed TempPartFileGuard must keep file");
 }

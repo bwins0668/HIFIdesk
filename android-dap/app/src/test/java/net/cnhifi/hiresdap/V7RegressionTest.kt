@@ -6,8 +6,13 @@ import androidx.compose.ui.graphics.Color
 import net.cnhifi.hiresdap.audio.DirectAudioTrackEngine
 import net.cnhifi.hiresdap.audio.OutputPcmFormat
 import net.cnhifi.hiresdap.state.AppSettings
+import net.cnhifi.hiresdap.audio.PlaybackNotificationMeta
 import net.cnhifi.hiresdap.state.AppViewModel
+import net.cnhifi.hiresdap.state.BoundedNativeEventQueue
 import net.cnhifi.hiresdap.state.DapJson
+import net.cnhifi.hiresdap.state.removePrefixIgnoreCaseSafe
+import net.cnhifi.hiresdap.state.stripPrefixIgnoreCaseSafe
+import net.cnhifi.hiresdap.widget.HiResPlayerAppWidget
 import net.cnhifi.hiresdap.state.DapTab
 import net.cnhifi.hiresdap.state.HardwareAudioCapabilities
 import net.cnhifi.hiresdap.state.TaskStage
@@ -1159,6 +1164,95 @@ class V7RegressionTest {
             vm.closePurityDialog()
             assertFalse(vm.purityState.value.open)
             assertFalse(vm.purityState.value.loading)
+        } finally {
+            vm.dispose()
+        }
+    }
+
+    @Test
+    fun v15_unicode_case_fold_prefix_safety_widget_dedup_bounded_events_and_pc_probe_cooldown() {
+        // 1. Unicode case-folding safe prefix stripping (İ / ß / K / astral surrogate pairs / mixed-case schemes)
+        assertEquals("Album", "İzmir - Album".stripPrefixIgnoreCaseSafe("i\u0307zmir - "))
+        assertEquals("Album", "i\u0307zmir - Album".stripPrefixIgnoreCaseSafe("İzmir - "))
+        assertEquals("Live", "Straßburg - Live".stripPrefixIgnoreCaseSafe("STRASSBURG - "))
+        assertEquals("Live", "STRASSBURG - Live".stripPrefixIgnoreCaseSafe("Straßburg - "))
+        assertEquals("Mahler", "Karajan - Mahler".stripPrefixIgnoreCaseSafe("karajan - "))
+        assertEquals("Sym", "\uD801\uDC00 - Sym".stripPrefixIgnoreCaseSafe("\uD801\uDC28 - "))
+        assertEquals("/storage/emulated/0/cover.jpg", "FILE:///storage/emulated/0/cover.jpg".removePrefixIgnoreCaseSafe("file://"))
+        assertEquals("/mnt/sd/a.iso", "Sacd-Iso:///mnt/sd/a.iso".stripPrefixIgnoreCaseSafe("sacd-iso://"))
+        assertEquals(null, "ß".stripPrefixIgnoreCaseSafe("s"))
+        assertEquals(null, "I\u0307zmir".stripPrefixIgnoreCaseSafe("I"))
+
+        // 2. HiResPlayerAppWidget fingerprint dedup skips unchanged Binder pushes
+        HiResPlayerAppWidget.resetDedupCacheForTest()
+        val ids = intArrayOf(101, 102)
+        val metaA = PlaybackNotificationMeta(
+            title = "Adagietto",
+            artist = "Wiener Philharmoniker",
+            album = "Mahler No. 5",
+            formatBadge = "DSD64 · 源码直通",
+            isPlaying = true,
+            positionMs = 1000L,
+        )
+        assertTrue(HiResPlayerAppWidget.shouldPushAndRecordFingerprint(ids, metaA))
+        assertFalse(
+            "Position-only change must NOT re-push widget RemoteViews",
+            HiResPlayerAppWidget.shouldPushAndRecordFingerprint(ids, metaA.copy(positionMs = 9500L)),
+        )
+        assertTrue(
+            "Play/pause transition MUST push widget RemoteViews",
+            HiResPlayerAppWidget.shouldPushAndRecordFingerprint(ids, metaA.copy(isPlaying = false)),
+        )
+
+        // 3. BoundedNativeEventQueue stays O(1) bounded under 5,000-event flood while preserving terminal events
+        val q = BoundedNativeEventQueue(maxOrderedEvents = 64)
+        for (i in 0 until 5_000) {
+            q.offer("playback:progress", """{"positionSecs":$i}""")
+            q.offer("playback:peaks", """{"l":-6.0,"r":-6.0}""")
+            q.offer("library:scan-progress", """{"running":true,"stage":"indexing","filesDone":$i}""")
+        }
+        assertEquals("5,000x3 transient flood must coalesce into exactly 3 slots", 3, q.pendingCount())
+        for (i in 0 until 200) {
+            q.offer("playback:state", """{"isPlaying":true,"rev":$i}""")
+        }
+        q.offer("library:scan-progress", """{"running":false,"stage":"completed","albumsIndexed":1947}""")
+        assertTrue("Ordered + coalesced count must stay strictly bounded", q.pendingCount() <= 64 + 3)
+        val drained = ArrayList<Pair<String, String>>()
+        q.drainInto(drained)
+        assertTrue(
+            "Terminal scan completed event must survive ordered flood",
+            drained.any { it.first == "library:scan-progress" && it.second.contains("\"completed\"") },
+        )
+
+        // 4. AppViewModel autoReconnectOrDiscoverPcLibrary 15s cooldown vs manual discover bypass
+        val pcCalls = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val vm = AppViewModel(
+            context = null,
+            nativeInvoker = { cmd, _ ->
+                if (cmd == "pc_library_auto_reconnect" || cmd == "pc_library_discover") {
+                    pcCalls.add(cmd)
+                }
+                JSONObject().put("ok", true).put("data", JSONObject().put("connected", false)).toString()
+            },
+            trimMemoryBridge = {},
+            mainDispatcher = kotlinx.coroutines.Dispatchers.Default,
+        )
+        try {
+            vm.autoReconnectOrDiscoverPcLibrary(nowElapsedMs = 100_000L)
+            Thread.sleep(150)
+            val afterFirst = pcCalls.size
+            assertTrue("First auto-probe should invoke reconnect/discover", afterFirst >= 1)
+
+            // Repeated tab switches within 15s cooldown MUST be short-circuited
+            vm.autoReconnectOrDiscoverPcLibrary(nowElapsedMs = 102_000L)
+            vm.autoReconnectOrDiscoverPcLibrary(nowElapsedMs = 110_000L)
+            Thread.sleep(120)
+            assertEquals("Auto-probe inside 15s cooldown must fire 0 extra probes", afterFirst, pcCalls.size)
+
+            // Manual discover button bypasses cooldown immediately
+            vm.discoverPcLibraries()
+            Thread.sleep(150)
+            assertTrue("Manual discoverPcLibraries must bypass cooldown", pcCalls.size > afterFirst)
         } finally {
             vm.dispose()
         }
