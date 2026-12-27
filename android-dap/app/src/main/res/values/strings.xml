@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">HiResDesk</string>
+    <string name="playback_channel_name">高解析音频播放</string>
+    <string name="playback_channel_desc">保持硬件直通输出与熄屏物理按键控制</string>
+    <string name="playback_idle_title">HiResDesk 无损音频播放器</string>
+    <string name="playback_idle_subtitle">无损直通待机</string>
+    <string name="action_prev">上一曲</string>
+    <string name="action_play">播放</string>
+    <string name="action_pause">暂停</string>
+    <string name="action_next">下一曲</string>
+    <string name="action_stop">停止</string>
+    <string name="widget_description">桌面播放控制</string>
+</resources>

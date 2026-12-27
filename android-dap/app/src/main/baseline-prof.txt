@@ -1,0 +1,86 @@
+# AOSP Baseline Profile (HRF) for HiResDesk Android DAP
+# Precompiles cold-start entrypoints, Compose LazyGrid/LazyColumn scrolling,
+# NowPlayingStage, WaveformScrubberCanvas, and AudioFormatBadges for 60 FPS on Snapdragon 680.
+
+# ============================================================================
+# 1. Full App Package Precompilation & Hot Startup Path
+# ============================================================================
+Lnet/cnhifi/hiresdap/**;
+HSPLnet/cnhifi/hiresdap/**;->**(**)**
+
+# Core Application, Activity, JNI & Hardware Audio Direct Path
+Lnet/cnhifi/hiresdap/HiResDapApp;
+HSPLnet/cnhifi/hiresdap/HiResDapApp;->onCreate()V
+HSPLnet/cnhifi/hiresdap/HiResDapApp;->onTrimMemory(I)V
+Lnet/cnhifi/hiresdap/MainActivity;
+HSPLnet/cnhifi/hiresdap/MainActivity;->onCreate(Landroid/os/Bundle;)V
+Lnet/cnhifi/hiresdap/core/NativeBridge;
+HSPLnet/cnhifi/hiresdap/core/NativeBridge;->initIfNeeded(Landroid/content/Context;)Z
+HSPLnet/cnhifi/hiresdap/core/NativeBridge;->invokeSafe(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+HSPLnet/cnhifi/hiresdap/core/NativeBridge;->pullAudioBytesSafe(Ljava/nio/ByteBuffer;I)I
+HSPLnet/cnhifi/hiresdap/core/NativeBridge;->onNativeEvent(Ljava/lang/String;Ljava/lang/String;)V
+Lnet/cnhifi/hiresdap/security/AndroidKeystoreCrypto;
+Lnet/cnhifi/hiresdap/audio/DirectAudioTrackEngine;
+Lnet/cnhifi/hiresdap/audio/UsbDacHostController;
+Lnet/cnhifi/hiresdap/audio/HiResPlaybackService;
+
+# State Container, Models & Zero-Reflection JSON Deserialization
+Lnet/cnhifi/hiresdap/state/AppViewModel;
+Lnet/cnhifi/hiresdap/state/DapJson;
+Lnet/cnhifi/hiresdap/state/PlaybackMeta;
+Lnet/cnhifi/hiresdap/state/LocalAlbum;
+Lnet/cnhifi/hiresdap/state/LocalTrack;
+Lnet/cnhifi/hiresdap/state/AlbumCard;
+
+# Theme, Root Shell, Thumbnail Cache & Audio Format Badges
+Lnet/cnhifi/hiresdap/ui/RootScaffoldKt;
+Lnet/cnhifi/hiresdap/ui/theme/GraphiteThemeKt;
+Lnet/cnhifi/hiresdap/ui/theme/DapColors;
+Lnet/cnhifi/hiresdap/ui/components/ThumbDiskCache;
+Lnet/cnhifi/hiresdap/ui/components/ThumbDiskCacheKt;
+Lnet/cnhifi/hiresdap/ui/components/AudioFormatBadgesKt;
+Lnet/cnhifi/hiresdap/ui/components/AlphaIndexRailKt;
+Lnet/cnhifi/hiresdap/ui/components/PinyinAlphaIndexer;
+
+# Now Playing Flagship / Pure Black Stage, Waveform Canvas & Mini Dock
+Lnet/cnhifi/hiresdap/ui/nowplaying/NowPlayingStageKt;
+Lnet/cnhifi/hiresdap/ui/nowplaying/MiniPlayerDockKt;
+Lnet/cnhifi/hiresdap/ui/nowplaying/WaveformScrubberCanvasKt;
+Lnet/cnhifi/hiresdap/ui/nowplaying/SignalPathSheetKt;
+Lnet/cnhifi/hiresdap/ui/nowplaying/QueueSheetKt;
+
+# Primary Workspaces (Catalog, Downloads, Library, Dual Storage, Exclusive Settings)
+Lnet/cnhifi/hiresdap/ui/catalog/CatalogScreenKt;
+Lnet/cnhifi/hiresdap/ui/catalog/OnlineAlbumDetailSheetKt;
+Lnet/cnhifi/hiresdap/ui/downloads/DownloadsScreenKt;
+Lnet/cnhifi/hiresdap/ui/library/LibraryScreenKt;
+Lnet/cnhifi/hiresdap/ui/library/MasterPurityDialogKt;
+Lnet/cnhifi/hiresdap/ui/library/CoverTagEditorSheetKt;
+Lnet/cnhifi/hiresdap/ui/library/LosslessToolboxDialogKt;
+Lnet/cnhifi/hiresdap/ui/storage/DualStorageScreenKt;
+Lnet/cnhifi/hiresdap/ui/settings/ExclusiveSettingsScreenKt;
+
+# ============================================================================
+# 2. Jetpack Compose Runtime, LazyGrid, LazyColumn & Canvas Draw Hot Paths
+# ============================================================================
+Landroidx/compose/runtime/**;
+HSPLandroidx/compose/runtime/ComposerImpl;->**(**)**
+HSPLandroidx/compose/runtime/Recomposer;->**(**)**
+HSPLandroidx/compose/runtime/snapshots/**;->**(**)**
+Landroidx/compose/foundation/lazy/**;
+HSPLandroidx/compose/foundation/lazy/**;->**(**)**
+Landroidx/compose/foundation/lazy/grid/**;
+HSPLandroidx/compose/foundation/lazy/grid/**;->**(**)**
+Landroidx/compose/foundation/lazy/layout/**;
+HSPLandroidx/compose/foundation/lazy/layout/**;->**(**)**
+Landroidx/compose/foundation/pager/**;
+Landroidx/compose/ui/graphics/**;
+HSPLandroidx/compose/ui/graphics/drawscope/**;->**(**)**
+Landroidx/compose/ui/node/**;
+HSPLandroidx/compose/ui/node/LayoutNode;->**(**)**
+Landroidx/compose/ui/platform/AndroidComposeView;
+HSPLandroidx/compose/ui/platform/AndroidComposeView;->**(**)**
+Landroidx/compose/material3/ModalBottomSheetKt;
+Landroidx/compose/material3/SurfaceKt;
+Landroidx/compose/material3/TextKt;
+Landroidx/compose/material3/IconKt;

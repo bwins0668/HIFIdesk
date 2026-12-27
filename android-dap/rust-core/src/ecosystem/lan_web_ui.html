@@ -1,0 +1,1469 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>HiResDesk 局域网传歌</title>
+<style>
+  :root {
+    --bg: #0C0D10;
+    --surface: #121419;
+    --surface-2: #171A21;
+    --border: #222631;
+    --border-strong: #2F3543;
+    --gold: #D4A853;
+    --gold-dim: #9D7B3B;
+    --gold-bg: rgba(212, 168, 83, 0.10);
+    --text: #ECEEF2;
+    --muted: #8E95A3;
+    --subtle: #5E6573;
+    --ok: #5BA87A;
+    --ok-bg: rgba(91, 168, 122, 0.12);
+    --err: #C95B5B;
+    --err-bg: rgba(201, 91, 91, 0.12);
+    --skip: #737C8D;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    min-height: 100vh;
+    padding: 28px 18px 48px;
+  }
+
+  .shell {
+    max-width: 960px;
+    margin: 0 auto;
+  }
+
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding-bottom: 18px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 20px;
+  }
+
+  .brand {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+  }
+
+  .brand-title {
+    font-size: 18px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--text);
+  }
+
+  .brand-title span {
+    color: var(--gold);
+  }
+
+  .brand-sub {
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .pin-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .pin-input {
+    width: 148px;
+    height: 36px;
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    color: var(--gold);
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: 0.16em;
+    text-align: center;
+    padding: 0 10px;
+    outline: none;
+    transition: border-color 120ms ease;
+  }
+
+  .pin-input::placeholder {
+    font-family: var(--sans);
+    font-size: 12px;
+    font-weight: 400;
+    letter-spacing: 0.02em;
+    color: var(--subtle);
+  }
+
+  .pin-input:focus {
+    border-color: var(--gold);
+  }
+
+  button {
+    appearance: none;
+    height: 36px;
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    font-family: var(--sans);
+    font-size: 13px;
+    font-weight: 500;
+    padding: 0 14px;
+    cursor: pointer;
+    transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+  }
+
+  button:hover:not(:disabled) {
+    border-color: var(--gold-dim);
+    background: var(--surface-2);
+  }
+
+  button:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  button.primary {
+    background: var(--gold);
+    color: #0C0D10;
+    border-color: var(--gold);
+    font-weight: 600;
+  }
+
+  button.primary:hover:not(:disabled) {
+    background: #DFB562;
+    border-color: #DFB562;
+  }
+
+  button.connected {
+    border-color: rgba(91, 168, 122, 0.45);
+    color: var(--ok);
+    background: var(--ok-bg);
+  }
+
+  button.ghost {
+    background: transparent;
+    border-color: var(--border);
+    color: var(--muted);
+  }
+
+  button.ghost:hover:not(:disabled) {
+    color: var(--text);
+    border-color: var(--border-strong);
+  }
+
+  .status-strip {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    margin-bottom: 18px;
+    overflow: hidden;
+  }
+
+  .stat-card {
+    padding: 13px 16px;
+    border-right: 1px solid var(--border);
+    min-width: 0;
+  }
+
+  .stat-card:last-child {
+    border-right: none;
+  }
+
+  .stat-label {
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+
+  .stat-value {
+    font-size: 15px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .stat-value.num {
+    font-family: var(--mono);
+  }
+
+  .stat-value.gold { color: var(--gold); }
+  .stat-value.ok { color: var(--ok); }
+  .stat-value.err { color: var(--err); }
+  .stat-value.muted { color: var(--muted); }
+
+  .space-bar {
+    height: 3px;
+    background: rgba(255, 255, 255, 0.06);
+    border-radius: 2px;
+    overflow: hidden;
+    margin-top: 8px;
+  }
+
+  .space-fill {
+    height: 100%;
+    background: var(--gold);
+    width: 0%;
+    transition: width 220ms ease;
+  }
+
+  .notice {
+    display: none;
+    background: var(--err-bg);
+    border: 1px solid rgba(201, 91, 91, 0.45);
+    color: #E79B9B;
+    border-radius: 6px;
+    padding: 10px 14px;
+    font-size: 13px;
+    margin-bottom: 16px;
+  }
+
+  .notice.info {
+    background: var(--gold-bg);
+    border-color: rgba(212, 168, 83, 0.35);
+    color: var(--gold);
+  }
+
+  .notice.show { display: block; }
+
+  .dropzone {
+    background: var(--surface);
+    border: 1px dashed var(--border-strong);
+    border-radius: 8px;
+    padding: 34px 20px;
+    text-align: center;
+    transition: border-color 140ms ease, background 140ms ease;
+    margin-bottom: 18px;
+  }
+
+  .dropzone.dragover {
+    border-color: var(--gold);
+    background: var(--gold-bg);
+  }
+
+  .drop-title {
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--text);
+    margin-bottom: 6px;
+  }
+
+  .drop-desc {
+    font-size: 13px;
+    color: var(--muted);
+    margin-bottom: 18px;
+  }
+
+  .drop-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 10px;
+  }
+
+  input[type="file"] { display: none; }
+
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 2px 0 12px;
+  }
+
+  .toolbar-left, .toolbar-right {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .summary-text {
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+    font-size: 13px;
+    color: var(--muted);
+  }
+
+  .summary-text strong {
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .mode-select {
+    height: 36px;
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    font-family: var(--sans);
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+    font-size: 13px;
+    padding: 0 12px;
+    cursor: pointer;
+    outline: none;
+  }
+
+  .mode-select:focus {
+    border-color: var(--gold-dim);
+  }
+
+  .overall-wrap {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 16px;
+    margin-bottom: 12px;
+    display: none;
+  }
+
+  .overall-wrap.show { display: block; }
+
+  .overall-head {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 8px;
+  }
+
+  .overall-head span:first-child {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .overall-head span:last-child {
+    flex-shrink: 0;
+    font-family: var(--mono);
+  }
+
+  .bar-track {
+    height: 5px;
+    background: rgba(255, 255, 255, 0.06);
+    border-radius: 3px;
+    overflow: hidden;
+  }
+
+  .bar-fill {
+    height: 100%;
+    width: 0%;
+    background: var(--gold);
+    transition: width 120ms linear;
+  }
+
+  .bar-fill.ok { background: var(--ok); }
+  .bar-fill.err { background: var(--err); }
+  .bar-fill.skip { background: var(--skip); }
+
+  .queue {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+
+  .queue-head {
+    display: grid;
+    grid-template-columns: 1fr 88px 124px 136px;
+    gap: 12px;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-2);
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .queue-body {
+    max-height: 440px;
+    overflow-y: auto;
+  }
+
+  .queue-empty {
+    padding: 32px 16px;
+    text-align: center;
+    color: var(--subtle);
+    font-size: 13px;
+  }
+
+  .row {
+    display: grid;
+    grid-template-columns: 1fr 88px 124px 136px;
+    gap: 12px;
+    align-items: center;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+  }
+
+  .row:last-child { border-bottom: none; }
+
+  .row-path {
+    font-family: var(--mono);
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .row-err {
+    font-size: 11px;
+    color: var(--err);
+    margin-top: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .row-size {
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+    color: var(--muted);
+    text-align: right;
+  }
+
+  .badge {
+    display: inline-block;
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 2px 8px;
+    border-radius: 4px;
+    text-align: center;
+    color: var(--muted);
+    background: transparent;
+    white-space: nowrap;
+  }
+
+  .badge.uploading { color: var(--gold); background: var(--gold-bg); }
+  .badge.done { color: var(--ok); background: var(--ok-bg); }
+  .badge.skipped { color: var(--skip); }
+  .badge.error { color: var(--err); background: var(--err-bg); }
+  .badge.stopped { color: var(--muted); }
+
+  .row-prog {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .row-prog .bar-track { flex: 1; height: 4px; }
+
+  .row-pct {
+    width: 38px;
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+    font-size: 11px;
+    color: var(--muted);
+    text-align: right;
+  }
+
+  footer {
+    margin-top: 16px;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+    color: var(--subtle);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  @media (max-width: 720px) {
+    .status-strip {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .stat-card:nth-child(2) {
+      border-right: none;
+    }
+    .stat-card:nth-child(1),
+    .stat-card:nth-child(2) {
+      border-bottom: 1px solid var(--border);
+    }
+    .queue-head { display: none; }
+    .row {
+      grid-template-columns: 1fr auto;
+      grid-template-areas:
+        "path status"
+        "prog size";
+      gap: 6px 10px;
+    }
+    .row-main { grid-area: path; min-width: 0; }
+    .row-status { grid-area: status; }
+    .row-prog { grid-area: prog; }
+    .row-size { grid-area: size; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header>
+    <div class="brand">
+      <div class="brand-title"><span>HiResDesk</span> 局域网传歌</div>
+      <div class="brand-sub" id="targetDir">保存位置：--</div>
+    </div>
+    <div class="pin-bar">
+      <input id="pinInput" class="pin-input" type="text" inputmode="numeric" maxlength="4" placeholder="输入 4 位 PIN 码" aria-label="输入 4 位 PIN 码" autocomplete="off" />
+      <button id="connectBtn" type="button">连接</button>
+    </div>
+  </header>
+
+  <div class="status-strip">
+    <div class="stat-card">
+      <div class="stat-label">连接状态</div>
+      <div class="stat-value muted" id="connState">未连接</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">可用空间</div>
+      <div class="stat-value num gold" id="freeSpace">--</div>
+      <div class="space-bar"><div class="space-fill" id="spaceFill"></div></div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">传输速率</div>
+      <div class="stat-value num" id="speedReadout">0.0 MB/s</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">本次已传</div>
+      <div class="stat-value num" id="sessionReadout">0 项 / 0 B</div>
+    </div>
+  </div>
+
+  <div class="notice" id="noticeBox"></div>
+
+  <div class="dropzone" id="dropzone">
+    <div class="drop-title">拖拽专辑文件夹或音频文件到此处</div>
+    <div class="drop-desc">自动保留目录层级并跳过已存在文件</div>
+    <div class="drop-actions">
+      <button type="button" id="pickFolderBtn">选择文件夹</button>
+      <button type="button" id="pickFilesBtn">选择文件</button>
+      <input type="file" id="folderInput" webkitdirectory multiple />
+      <input type="file" id="filesInput" multiple />
+    </div>
+  </div>
+
+  <div class="toolbar">
+    <div class="toolbar-left">
+      <span class="summary-text" id="queueSummary">队列为空</span>
+    </div>
+    <div class="toolbar-right">
+      <select id="concurrencySelect" class="mode-select" aria-label="传输并发模式">
+        <option value="1" selected>单文件顺序传输（适合 TF 卡 / 大镜像）</option>
+        <option value="2">双线程并发</option>
+      </select>
+      <button type="button" class="ghost" id="clearBtn" disabled>清空</button>
+      <button type="button" id="retryBtn" disabled>重试失败项</button>
+      <button type="button" id="cancelBtn" disabled>停止</button>
+      <button type="button" class="primary" id="uploadBtn" disabled>开始上传</button>
+    </div>
+  </div>
+
+  <div class="overall-wrap" id="overallWrap">
+    <div class="overall-head">
+      <span id="overallLabel">准备上传 0 / 0</span>
+      <span id="overallBytes">0 B / 0 B</span>
+    </div>
+    <div class="bar-track"><div class="bar-fill" id="overallFill"></div></div>
+  </div>
+
+  <div class="queue">
+    <div class="queue-head">
+      <div>文件路径</div>
+      <div style="text-align:right">大小</div>
+      <div style="text-align:center">状态</div>
+      <div>进度</div>
+    </div>
+    <div class="queue-body" id="queueBody">
+      <div class="queue-empty">拖拽文件夹到上方区域，或点击“选择文件夹”添加曲目</div>
+    </div>
+  </div>
+
+  <footer>
+    <span>HiResDesk 局域网无损传歌 · 传输完成后自动刷新本地曲库</span>
+    <span>自动过滤系统临时文件（._* / .DS_Store）</span>
+  </footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  const ALLOWED_EXTS = new Set([
+    "flac", "wav", "wave", "dsf", "dff", "iso", "aif", "aiff", "ape", "wv",
+    "m4a", "alac", "mp3", "aac", "ogg", "opus",
+    "cue", "lrc", "txt", "log", "pdf",
+    "jpg", "jpeg", "png", "webp", "bmp"
+  ]);
+
+  const STATUS_LABELS = {
+    pending: "待检查",
+    queued: "等待上传",
+    skipped: "已跳过（已存在）",
+    uploading: "上传中",
+    done: "已完成",
+    error: "失败",
+    stopped: "已停止"
+  };
+
+  const JUNK_NAMES = new Set([".ds_store", "thumbs.db", "desktop.ini"]);
+  const JUNK_EXTS = new Set([".url", ".lnk", ".tmp", ".part", ".syncpart"]);
+  const DIFF_BATCH_CHUNK = 1000;
+  const EXCLUSIVE_ISO_THRESHOLD_BYTES = 128 * 1024 * 1024;
+  const PROGRESS_DOM_INTERVAL_MS = 50;
+
+  const el = {
+    pinInput: document.getElementById("pinInput"),
+    connectBtn: document.getElementById("connectBtn"),
+    connState: document.getElementById("connState"),
+    targetDir: document.getElementById("targetDir"),
+    freeSpace: document.getElementById("freeSpace"),
+    spaceFill: document.getElementById("spaceFill"),
+    speedReadout: document.getElementById("speedReadout"),
+    sessionReadout: document.getElementById("sessionReadout"),
+    noticeBox: document.getElementById("noticeBox"),
+    dropzone: document.getElementById("dropzone"),
+    pickFolderBtn: document.getElementById("pickFolderBtn"),
+    pickFilesBtn: document.getElementById("pickFilesBtn"),
+    folderInput: document.getElementById("folderInput"),
+    filesInput: document.getElementById("filesInput"),
+    queueSummary: document.getElementById("queueSummary"),
+    concurrencySelect: document.getElementById("concurrencySelect"),
+    clearBtn: document.getElementById("clearBtn"),
+    retryBtn: document.getElementById("retryBtn"),
+    cancelBtn: document.getElementById("cancelBtn"),
+    uploadBtn: document.getElementById("uploadBtn"),
+    overallWrap: document.getElementById("overallWrap"),
+    overallLabel: document.getElementById("overallLabel"),
+    overallBytes: document.getElementById("overallBytes"),
+    overallFill: document.getElementById("overallFill"),
+    queueBody: document.getElementById("queueBody")
+  };
+
+  let items = [];
+  let itemByRel = new Map();
+  let rowDomById = new Map();
+  let nextId = 1;
+  let uploading = false;
+  let cancelRequested = false;
+  let activeXhrs = new Set();
+  let connected = false;
+  let hasAttemptedConnect = false;
+  let connectedPin = "";
+  let ignoredCount = 0;
+
+  function statusText(status) {
+    return STATUS_LABELS[status] || STATUS_LABELS.pending;
+  }
+
+  function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    const exp = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+    const val = bytes / Math.pow(1024, exp);
+    return (exp === 0 ? Math.round(val) : val.toFixed(val >= 100 ? 0 : 1)) + " " + units[exp];
+  }
+
+  function formatEta(secs) {
+    if (!Number.isFinite(secs) || secs <= 0) return "";
+    const s = Math.round(secs);
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    if (m >= 60) {
+      const h = Math.floor(m / 60);
+      const rm = m % 60;
+      return " · 剩余 " + h + "h " + String(rm).padStart(2, "0") + "m";
+    }
+    if (m > 0) {
+      return " · 剩余 " + m + "m " + String(rem).padStart(2, "0") + "s";
+    }
+    return " · 剩余 " + rem + "s";
+  }
+
+  function showNotice(msg, isInfo) {
+    if (!msg) {
+      el.noticeBox.className = "notice";
+      el.noticeBox.textContent = "";
+      return;
+    }
+    el.noticeBox.className = isInfo ? "notice info show" : "notice show";
+    el.noticeBox.textContent = msg;
+  }
+
+  function getPin() {
+    return (el.pinInput.value || "").replace(/\D/g, "").slice(0, 4);
+  }
+
+  function clearStoredPin() {
+    try { sessionStorage.removeItem("hires_lan_pin"); } catch (_) {}
+  }
+
+  function applyConnectionUi(isConnected, isError) {
+    connected = isConnected;
+    if (isConnected) {
+      el.connState.textContent = "已连接";
+      el.connState.className = "stat-value ok";
+      el.connectBtn.textContent = "已连接";
+      el.connectBtn.className = "connected";
+    } else {
+      el.connState.textContent = "未连接";
+      el.connState.className = isError ? "stat-value err" : "stat-value muted";
+      el.connectBtn.textContent = hasAttemptedConnect ? "重新连接" : "连接";
+      el.connectBtn.className = "";
+    }
+  }
+
+  function handleUnauthorized(msg) {
+    hasAttemptedConnect = true;
+    connectedPin = "";
+    clearStoredPin();
+    applyConnectionUi(false, true);
+    showNotice(msg || "PIN 码校验未通过，请核对播放器屏幕上显示的 4 位数字。", false);
+    updateControls();
+  }
+
+  function authHeaders(extra, pinOverride) {
+    const headers = Object.assign({}, extra || {});
+    const pin = pinOverride !== undefined ? pinOverride : getPin();
+    if (pin.length === 4) {
+      headers["X-HiRes-Pin"] = pin;
+    }
+    return headers;
+  }
+
+  function isValidRelPath(rel) {
+    if (!rel) return false;
+    const clean = rel.replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!clean) return false;
+    const parts = clean.split("/");
+    for (let i = 0; i < parts.length; i++) {
+      const seg = parts[i];
+      if (!seg || seg === "." || seg === "..") return false;
+      const lower = seg.toLowerCase();
+      if (lower.startsWith("._") || JUNK_NAMES.has(lower)) return false;
+    }
+    const base = parts[parts.length - 1].toLowerCase();
+    for (const ext of JUNK_EXTS) {
+      if (base.endsWith(ext)) return false;
+    }
+    const dot = base.lastIndexOf(".");
+    if (dot <= 0) return false;
+    const ext = base.slice(dot + 1);
+    return ALLOWED_EXTS.has(ext);
+  }
+
+  function normalizeRel(raw) {
+    return raw.replace(/\\/g, "/").replace(/^\/+/, "").split("/").filter(Boolean).join("/");
+  }
+
+  async function fetchStatus(showFeedback, pinOverride) {
+    const pin = pinOverride !== undefined ? pinOverride : getPin();
+    if (pin.length !== 4) {
+      applyConnectionUi(false, Boolean(showFeedback));
+      if (showFeedback) showNotice("请输入播放器屏幕上显示的 4 位 PIN 码。", false);
+      return false;
+    }
+    hasAttemptedConnect = true;
+    try {
+      const resp = await fetch("/api/status", {
+        method: "GET",
+        headers: authHeaders(null, pin),
+        cache: "no-store"
+      });
+      if (resp.status === 401) {
+        handleUnauthorized("PIN 码校验未通过，请核对播放器屏幕上显示的 4 位数字。");
+        return false;
+      }
+      if (!resp.ok) {
+        throw new Error("HTTP " + resp.status);
+      }
+      const data = await resp.json();
+      try { sessionStorage.setItem("hires_lan_pin", pin); } catch (_) {}
+      connectedPin = data.running ? pin : "";
+      applyConnectionUi(Boolean(data.running), !data.running);
+      el.targetDir.textContent = "保存位置：" + (data.targetMusicDir || "--");
+      const total = Number(data.totalBytes || 0);
+      const free = Number(data.freeBytes || 0);
+      if (total > 0) {
+        el.freeSpace.textContent = formatBytes(free) + " / " + formatBytes(total);
+        const usedPct = Math.max(0, Math.min(100, ((total - free) / total) * 100));
+        el.spaceFill.style.width = usedPct.toFixed(1) + "%";
+      } else {
+        el.freeSpace.textContent = "--";
+        el.spaceFill.style.width = "0%";
+      }
+      el.sessionReadout.textContent = (data.receivedFiles || 0) + " 项 / " + formatBytes(Number(data.bytesReceived || 0));
+      if (!uploading) {
+        el.speedReadout.textContent = ((Number(data.speedBytesPerSec || 0)) / (1024 * 1024)).toFixed(1) + " MB/s";
+      }
+      if (!data.running) {
+        if (showFeedback) showNotice("播放器端局域网传歌服务已停止。", false);
+      } else if (showFeedback) {
+        showNotice("", true);
+      }
+      updateControls();
+      return Boolean(data.running);
+    } catch (err) {
+      connectedPin = "";
+      applyConnectionUi(false, true);
+      if (showFeedback) showNotice("无法连接播放器，请确认设备与电脑处于同一局域网（" + err.message + "）。", false);
+      return false;
+    }
+  }
+
+  function addCandidateFile(file, rawRel) {
+    const rel = normalizeRel(rawRel || file.webkitRelativePath || file.name);
+    if (!isValidRelPath(rel)) {
+      ignoredCount += 1;
+      return;
+    }
+    const key = rel.toLowerCase();
+    if (itemByRel.has(key)) return;
+    const rec = {
+      id: nextId++,
+      file: file,
+      rel: rel,
+      size: file.size || 0,
+      status: "pending",
+      progress: 0,
+      error: ""
+    };
+    items.push(rec);
+    itemByRel.set(key, rec);
+  }
+
+  function readAllEntries(dirReader) {
+    return new Promise((resolve, reject) => {
+      const out = [];
+      function step() {
+        dirReader.readEntries(
+          (batch) => {
+            if (!batch || batch.length === 0) {
+              resolve(out);
+            } else {
+              for (let i = 0; i < batch.length; i++) out.push(batch[i]);
+              step();
+            }
+          },
+          (err) => reject(err)
+        );
+      }
+      step();
+    });
+  }
+
+  async function traverseEntry(entry, prefix) {
+    if (!entry) return;
+    if (entry.isFile) {
+      await new Promise((resolve) => {
+        entry.file(
+          (file) => {
+            const rel = prefix ? prefix + "/" + file.name : file.name;
+            addCandidateFile(file, rel);
+            resolve();
+          },
+          () => resolve()
+        );
+      });
+    } else if (entry.isDirectory) {
+      const nextPrefix = prefix ? prefix + "/" + entry.name : entry.name;
+      const lower = entry.name.toLowerCase();
+      if (lower.startsWith("._")) return;
+      try {
+        const entries = await readAllEntries(entry.createReader());
+        for (let i = 0; i < entries.length; i++) {
+          await traverseEntry(entries[i], nextPrefix);
+        }
+      } catch (_) {}
+    }
+  }
+
+  async function handleFileList(fileList) {
+    ignoredCount = 0;
+    for (let i = 0; i < fileList.length; i++) {
+      const f = fileList[i];
+      addCandidateFile(f, f.webkitRelativePath || f.name);
+    }
+    sortAndRender();
+    if (ignoredCount > 0) {
+      showNotice("已自动过滤 " + ignoredCount + " 个非音频或系统临时文件。", true);
+    }
+  }
+
+  async function handleDataTransfer(dt) {
+    ignoredCount = 0;
+    const dtItems = dt.items;
+    if (dtItems && dtItems.length > 0 && typeof dtItems[0].webkitGetAsEntry === "function") {
+      const roots = [];
+      for (let i = 0; i < dtItems.length; i++) {
+        const entry = dtItems[i].webkitGetAsEntry();
+        if (entry) roots.push(entry);
+      }
+      for (let i = 0; i < roots.length; i++) {
+        await traverseEntry(roots[i], "");
+      }
+    } else if (dt.files && dt.files.length > 0) {
+      for (let i = 0; i < dt.files.length; i++) {
+        const f = dt.files[i];
+        addCandidateFile(f, f.webkitRelativePath || f.name);
+      }
+    }
+    sortAndRender();
+    if (ignoredCount > 0) {
+      showNotice("已自动过滤 " + ignoredCount + " 个非音频或系统临时文件。", true);
+    }
+  }
+
+  function sortAndRender() {
+    items.sort((a, b) => a.rel.localeCompare(b.rel));
+    renderQueue();
+    updateControls();
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" })[c];
+    });
+  }
+
+  function renderQueue() {
+    rowDomById.clear();
+    if (items.length === 0) {
+      el.queueBody.innerHTML = '<div class="queue-empty">拖拽文件夹到上方区域，或点击“选择文件夹”添加曲目</div>';
+      el.queueSummary.textContent = "队列为空";
+      return;
+    }
+
+    let totalBytes = 0;
+    let pending = 0, queued = 0, uploadingCount = 0, done = 0, skipped = 0, failed = 0, stopped = 0;
+    const html = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      totalBytes += it.size;
+      if (it.status === "pending") pending++;
+      else if (it.status === "queued") queued++;
+      else if (it.status === "uploading") uploadingCount++;
+      else if (it.status === "done") done++;
+      else if (it.status === "skipped") skipped++;
+      else if (it.status === "error") failed++;
+      else if (it.status === "stopped") stopped++;
+
+      const pct = Math.max(0, Math.min(100, Math.round(it.progress)));
+      const fillClass = it.status === "done" ? "bar-fill ok" :
+                        it.status === "error" ? "bar-fill err" :
+                        it.status === "skipped" ? "bar-fill skip" : "bar-fill";
+      const badgeClass = "badge " + it.status;
+      html.push(
+        '<div class="row" data-id="' + it.id + '">' +
+          '<div class="row-main" style="min-width:0">' +
+            '<div class="row-path" title="' + escapeHtml(it.rel) + '">' + escapeHtml(it.rel) + '</div>' +
+            (it.error ? '<div class="row-err" title="' + escapeHtml(it.error) + '">' + escapeHtml(it.error) + '</div>' : '') +
+          '</div>' +
+          '<div class="row-size">' + formatBytes(it.size) + '</div>' +
+          '<div class="row-status" style="text-align:center"><span class="' + badgeClass + '">' + statusText(it.status) + '</span></div>' +
+          '<div class="row-prog"><div class="bar-track"><div class="' + fillClass + '" style="width:' + pct + '%"></div></div><div class="row-pct">' + pct + '%</div></div>' +
+        '</div>'
+      );
+    }
+    el.queueBody.innerHTML = html.join("");
+    const rows = el.queueBody.querySelectorAll(".row");
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r];
+      const id = Number(row.getAttribute("data-id"));
+      if (id > 0) {
+        rowDomById.set(id, {
+          row: row,
+          main: row.querySelector(".row-main"),
+          badge: row.querySelector(".badge"),
+          fill: row.querySelector(".bar-fill"),
+          pct: row.querySelector(".row-pct")
+        });
+      }
+    }
+    const waitingTotal = pending + queued + uploadingCount;
+    el.queueSummary.innerHTML =
+      "共 <strong>" + items.length + "</strong> 项（" + formatBytes(totalBytes) + "） · " +
+      "待传 " + waitingTotal + " · 已完成 " + done + " · 已跳过 " + skipped +
+      (stopped > 0 ? " · 已停止 " + stopped : "") +
+      (failed > 0 ? " · <span style='color:var(--err)'>失败 " + failed + "</span>" : "");
+  }
+
+  function updateRowDom(it) {
+    let refs = rowDomById.get(it.id);
+    if (!refs) {
+      const row = el.queueBody.querySelector('.row[data-id="' + it.id + '"]');
+      if (!row) return;
+      refs = {
+        row: row,
+        main: row.querySelector(".row-main"),
+        badge: row.querySelector(".badge"),
+        fill: row.querySelector(".bar-fill"),
+        pct: row.querySelector(".row-pct")
+      };
+      rowDomById.set(it.id, refs);
+    }
+    const pct = Math.max(0, Math.min(100, Math.round(it.progress)));
+    if (refs.badge) {
+      refs.badge.className = "badge " + it.status;
+      refs.badge.textContent = statusText(it.status);
+    }
+    if (refs.fill) {
+      refs.fill.className = it.status === "done" ? "bar-fill ok" :
+                            it.status === "error" ? "bar-fill err" :
+                            it.status === "skipped" ? "bar-fill skip" : "bar-fill";
+      refs.fill.style.width = pct + "%";
+    }
+    if (refs.pct) refs.pct.textContent = pct + "%";
+    let errEl = refs.row.querySelector(".row-err");
+    if (it.error) {
+      if (!errEl && refs.main) {
+        errEl = document.createElement("div");
+        errEl.className = "row-err";
+        refs.main.appendChild(errEl);
+      }
+      if (errEl) {
+        errEl.textContent = it.error;
+        errEl.title = it.error;
+      }
+    } else if (errEl) {
+      errEl.remove();
+    }
+  }
+
+  function updateControls() {
+    const hasPending = items.some((it) => it.status === "pending" || it.status === "queued" || it.status === "stopped");
+    const hasFailed = items.some((it) => it.status === "error");
+    el.uploadBtn.disabled = uploading || !hasPending;
+    el.retryBtn.disabled = uploading || !hasFailed;
+    el.clearBtn.disabled = uploading || items.length === 0;
+    el.cancelBtn.disabled = !uploading;
+    el.pickFolderBtn.disabled = uploading;
+    el.pickFilesBtn.disabled = uploading;
+    if (el.concurrencySelect) el.concurrencySelect.disabled = uploading;
+  }
+
+  function uploadSingleFile(it, pin, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      activeXhrs.add(xhr);
+      const encodedRel = encodeURIComponent(it.rel);
+      const url = encodedRel.length <= 2048 ? "/api/upload?rel=" + encodedRel : "/api/upload";
+      xhr.open("PUT", url, true);
+      xhr.timeout = 0;
+      if (pin && pin.length === 4) {
+        xhr.setRequestHeader("X-HiRes-Pin", pin);
+      }
+      xhr.setRequestHeader("X-HiRes-Rel", encodedRel);
+      xhr.setRequestHeader("Content-Type", "application/octet-stream");
+
+      xhr.upload.onprogress = function (ev) {
+        if (ev.lengthComputable && ev.total > 0) {
+          onProgress(ev.loaded, ev.total);
+        }
+      };
+
+      xhr.onload = function () {
+        activeXhrs.delete(xhr);
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve();
+        } else {
+          let msg = "HTTP " + xhr.status;
+          try {
+            const parsed = JSON.parse(xhr.responseText);
+            if (parsed && parsed.message) msg = parsed.message;
+          } catch (_) {}
+          if (xhr.status === 401) {
+            clearStoredPin();
+          }
+          const err = new Error(msg);
+          err.status = xhr.status;
+          reject(err);
+        }
+      };
+
+      xhr.onerror = function () {
+        activeXhrs.delete(xhr);
+        reject(new Error("网络传输中断"));
+      };
+
+      xhr.onabort = function () {
+        activeXhrs.delete(xhr);
+        const err = new Error("已停止");
+        err.aborted = true;
+        reject(err);
+      };
+
+      xhr.send(it.file);
+    });
+  }
+
+  function isLargeExclusiveItem(it) {
+    return it.size >= EXCLUSIVE_ISO_THRESHOLD_BYTES || it.rel.toLowerCase().endsWith(".iso");
+  }
+
+  async function runUpload() {
+    if (uploading) return;
+    const latchedPin = getPin();
+    const ok = await fetchStatus(true, latchedPin);
+    if (!ok) return;
+
+    const candidates = items.filter((it) => it.status === "pending" || it.status === "queued" || it.status === "stopped");
+    if (candidates.length === 0) return;
+
+    uploading = true;
+    cancelRequested = false;
+    for (let i = 0; i < candidates.length; i++) {
+      candidates[i].status = "pending";
+      candidates[i].progress = 0;
+      candidates[i].error = "";
+      updateRowDom(candidates[i]);
+    }
+    updateControls();
+    showNotice("", true);
+
+    const missingSet = new Set();
+    const invalidSet = new Set();
+    try {
+      for (let start = 0; start < candidates.length; start += DIFF_BATCH_CHUNK) {
+        const slice = candidates.slice(start, start + DIFF_BATCH_CHUNK);
+        const diffResp = await fetch("/api/diff", {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }, latchedPin),
+          body: JSON.stringify({
+            albums: [],
+            files: slice.map((c) => ({ rel: c.rel, size: c.size }))
+          })
+        });
+        if (diffResp.status === 401) {
+          uploading = false;
+          handleUnauthorized("PIN 码校验未通过，请核对播放器屏幕上显示的 4 位数字。");
+          return;
+        }
+        if (!diffResp.ok) {
+          let msg = "HTTP " + diffResp.status;
+          try {
+            const j = await diffResp.json();
+            if (j && j.message) msg = j.message;
+          } catch (_) {}
+          throw new Error(msg);
+        }
+        const diffData = await diffResp.json();
+        const mf = diffData.missingFiles || [];
+        const inf = diffData.invalidFiles || [];
+        for (let m = 0; m < mf.length; m++) missingSet.add(mf[m].toLowerCase());
+        for (let iv = 0; iv < inf.length; iv++) invalidSet.add(inf[iv].toLowerCase());
+      }
+    } catch (err) {
+      uploading = false;
+      updateControls();
+      showNotice("检查已存在文件失败：" + err.message, false);
+      return;
+    }
+
+    const toUpload = [];
+    let rejectedCount = 0;
+    for (let i = 0; i < candidates.length; i++) {
+      const it = candidates[i];
+      const key = it.rel.toLowerCase();
+      if (invalidSet.has(key)) {
+        it.status = "error";
+        it.progress = 0;
+        it.error = "路径无效或文件类型不受支持";
+        rejectedCount += 1;
+        updateRowDom(it);
+      } else if (!missingSet.has(key)) {
+        it.status = "skipped";
+        it.progress = 100;
+        updateRowDom(it);
+      } else {
+        it.status = "queued";
+        it.progress = 0;
+        updateRowDom(it);
+        toUpload.push(it);
+      }
+    }
+
+    if (toUpload.length === 0) {
+      uploading = false;
+      renderQueue();
+      updateControls();
+      if (rejectedCount > 0) {
+        showNotice(rejectedCount + " 个文件被拒绝，其余文件均已存在于播放器中。", false);
+      } else {
+        showNotice("所选文件均已存在于播放器中，无需重复上传。", true);
+      }
+      return;
+    }
+
+    const maxConcurrency = Math.max(1, Math.min(2, Number((el.concurrencySelect && el.concurrencySelect.value) || 1)));
+    const totalBatchBytes = toUpload.reduce((acc, it) => acc + it.size, 0);
+    let completedBytes = 0;
+    let completedCount = 0;
+    const inFlightBytes = new Map();
+    const startedAt = performance.now();
+    let lastOverallDomAt = 0;
+
+    el.overallWrap.className = "overall-wrap show";
+    el.overallFill.style.width = "0%";
+    el.overallBytes.textContent = "0 B / " + formatBytes(totalBatchBytes);
+
+    function refreshOverallReadout(activeRel, force) {
+      const now = performance.now();
+      if (!force && now - lastOverallDomAt < PROGRESS_DOM_INTERVAL_MS) return;
+      lastOverallDomAt = now;
+      let partial = 0;
+      inFlightBytes.forEach(function (v) { partial += v; });
+      const sent = Math.min(totalBatchBytes, completedBytes + partial);
+      const pct = totalBatchBytes > 0 ? Math.min(100, (sent / totalBatchBytes) * 100) : 0;
+      el.overallFill.style.width = pct.toFixed(1) + "%";
+      const elapsedSec = Math.max(0.1, (now - startedAt) / 1000);
+      const bps = sent / elapsedSec;
+      const remSec = bps > 1024 ? Math.max(0, (totalBatchBytes - sent) / bps) : 0;
+      el.overallBytes.textContent = formatBytes(sent) + " / " + formatBytes(totalBatchBytes) + formatEta(remSec);
+      el.speedReadout.textContent = (bps / (1024 * 1024)).toFixed(1) + " MB/s";
+      if (activeRel) {
+        el.overallLabel.textContent =
+          "上传中 " + Math.min(toUpload.length, completedCount + inFlightBytes.size) +
+          " / " + toUpload.length + " · " + activeRel;
+      }
+    }
+
+    let authFailed = false;
+    let cursor = 0;
+
+    async function uploadOneItem(it) {
+      it.status = "uploading";
+      it.progress = 0;
+      it.error = "";
+      inFlightBytes.set(it.id, 0);
+      updateRowDom(it);
+      refreshOverallReadout(it.rel, true);
+
+      let lastRowDomAt = 0;
+      try {
+        await uploadSingleFile(it, latchedPin, function (loaded, total) {
+          it.progress = (loaded / total) * 100;
+          inFlightBytes.set(it.id, Math.min(it.size, loaded));
+          const now = performance.now();
+          if (now - lastRowDomAt >= PROGRESS_DOM_INTERVAL_MS || loaded >= total) {
+            lastRowDomAt = now;
+            updateRowDom(it);
+          }
+          refreshOverallReadout(it.rel, false);
+        });
+        inFlightBytes.delete(it.id);
+        it.status = "done";
+        it.progress = 100;
+        completedBytes += it.size;
+        completedCount += 1;
+        updateRowDom(it);
+        refreshOverallReadout(it.rel, true);
+      } catch (err) {
+        inFlightBytes.delete(it.id);
+        if ((err && err.aborted) || (cancelRequested && !authFailed)) {
+          it.status = "stopped";
+          it.error = "";
+        } else {
+          it.status = "error";
+          it.error = (err && err.message) || "上传失败";
+        }
+        updateRowDom(it);
+        if (err && err.status === 401) {
+          authFailed = true;
+          cancelRequested = true;
+          activeXhrs.forEach(function (x) {
+            try { x.abort(); } catch (_) {}
+          });
+        }
+      }
+    }
+
+    while (cursor < toUpload.length && !cancelRequested && !authFailed) {
+      const first = toUpload[cursor];
+      if (maxConcurrency <= 1 || isLargeExclusiveItem(first)) {
+        cursor += 1;
+        await uploadOneItem(first);
+      } else {
+        const batch = [first];
+        cursor += 1;
+        while (
+          batch.length < maxConcurrency &&
+          cursor < toUpload.length &&
+          !isLargeExclusiveItem(toUpload[cursor])
+        ) {
+          batch.push(toUpload[cursor]);
+          cursor += 1;
+        }
+        await Promise.all(batch.map(uploadOneItem));
+      }
+    }
+
+    if (cancelRequested && !authFailed) {
+      for (let r = cursor; r < toUpload.length; r++) {
+        if (toUpload[r].status === "queued" || toUpload[r].status === "pending") {
+          toUpload[r].status = "stopped";
+          toUpload[r].progress = 0;
+        }
+      }
+    }
+
+    uploading = false;
+    activeXhrs.clear();
+    el.overallLabel.textContent = authFailed ? "PIN 码校验未通过" : (cancelRequested ? "已停止" : "全部上传完成");
+    el.overallBytes.textContent = formatBytes(completedBytes) + " / " + formatBytes(totalBatchBytes);
+    renderQueue();
+    updateControls();
+    if (authFailed) {
+      handleUnauthorized("PIN 码校验未通过，请核对播放器屏幕上显示的 4 位数字。");
+    } else {
+      await fetchStatus(false, latchedPin);
+    }
+  }
+
+  el.connectBtn.addEventListener("click", function () {
+    fetchStatus(true);
+  });
+
+  el.pinInput.addEventListener("input", function () {
+    el.pinInput.value = getPin();
+    if (connected && el.pinInput.value !== connectedPin) {
+      el.connectBtn.textContent = "重新连接";
+      el.connectBtn.className = "";
+    }
+  });
+
+  el.pinInput.addEventListener("keydown", function (ev) {
+    if (ev.key === "Enter") fetchStatus(true);
+  });
+
+  el.pickFolderBtn.addEventListener("click", function () {
+    el.folderInput.value = "";
+    el.folderInput.click();
+  });
+
+  el.pickFilesBtn.addEventListener("click", function () {
+    el.filesInput.value = "";
+    el.filesInput.click();
+  });
+
+  el.folderInput.addEventListener("change", function () {
+    if (el.folderInput.files && el.folderInput.files.length > 0) {
+      handleFileList(el.folderInput.files);
+    }
+  });
+
+  el.filesInput.addEventListener("change", function () {
+    if (el.filesInput.files && el.filesInput.files.length > 0) {
+      handleFileList(el.filesInput.files);
+    }
+  });
+
+  ["dragenter", "dragover"].forEach(function (evtName) {
+    el.dropzone.addEventListener(evtName, function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (!uploading) el.dropzone.classList.add("dragover");
+    });
+  });
+
+  ["dragleave", "drop"].forEach(function (evtName) {
+    el.dropzone.addEventListener(evtName, function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      el.dropzone.classList.remove("dragover");
+    });
+  });
+
+  el.dropzone.addEventListener("drop", function (ev) {
+    if (uploading || !ev.dataTransfer) return;
+    handleDataTransfer(ev.dataTransfer);
+  });
+
+  el.uploadBtn.addEventListener("click", function () {
+    runUpload();
+  });
+
+  el.retryBtn.addEventListener("click", function () {
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].status === "error") {
+        items[i].status = "pending";
+        items[i].progress = 0;
+        items[i].error = "";
+      }
+    }
+    renderQueue();
+    runUpload();
+  });
+
+  el.cancelBtn.addEventListener("click", function () {
+    cancelRequested = true;
+    activeXhrs.forEach(function (x) {
+      try { x.abort(); } catch (_) {}
+    });
+  });
+
+  el.clearBtn.addEventListener("click", function () {
+    if (uploading) return;
+    items = [];
+    itemByRel.clear();
+    rowDomById.clear();
+    el.overallWrap.className = "overall-wrap";
+    showNotice("", true);
+    renderQueue();
+    updateControls();
+  });
+
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const urlPin = (params.get("pin") || "").replace(/\D/g, "").slice(0, 4);
+    const savedPin = (sessionStorage.getItem("hires_lan_pin") || "").replace(/\D/g, "").slice(0, 4);
+    const initial = urlPin.length === 4 ? urlPin : savedPin;
+    if (initial.length === 4) {
+      el.pinInput.value = initial;
+      fetchStatus(false);
+    }
+  } catch (_) {}
+})();
+</script>
+</body>
+</html>

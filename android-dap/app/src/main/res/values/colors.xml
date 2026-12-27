@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="graphite_bg">#FF0C0D10</color>
+    <color name="graphite_surface">#FF121419</color>
+    <color name="champagne_gold">#FFD4A853</color>
+    <color name="pure_black">#FF000000</color>
+</resources>
