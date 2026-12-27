@@ -44,14 +44,15 @@ const ALBUM_ENRICHED_SELECT_COLUMNS: &str =
      la.cover_path, la.cover_updated_at, la.folder_path, la.track_count, la.total_duration_secs, \
      la.is_favorite, la.added_at, \
      la.disc_count, la.release_year, la.edition, la.work_key, la.album_artist, \
-     la.source_type, la.res_tier, la.container, la.composer, la.label, la.catalog_no";
+     la.source_type, la.res_tier, la.container, la.composer, la.label, la.catalog_no, \
+     la.official_dr";
 
 const ALBUM_BRIEF_SELECT_COLUMNS: &str =
     "la.id, la.title, la.artist, la.album_artist, la.format_badge, la.sample_rate, la.bit_depth, \
      la.cover_path, la.cover_updated_at, la.folder_path, la.track_count, la.total_duration_secs, \
      la.is_favorite, la.added_at, la.edition, la.release_year, la.disc_count, la.source_type, \
      la.work_key, la.res_tier, la.container, la.title_alpha_bucket, la.artist_alpha_bucket, \
-     la.composer, la.label, la.catalog_no";
+     la.composer, la.label, la.catalog_no, la.official_dr";
 
 const TRACK_SELECT_COLUMNS: &str =
     "lt.id, lt.album_id, lt.disc_no, lt.track_no, lt.title, lt.artist, \
@@ -92,6 +93,8 @@ pub struct LocalAlbumBriefRow {
     pub label: String,
     #[serde(default)]
     pub catalog_no: String,
+    #[serde(default)]
+    pub official_dr: u8,
 }
 
 /// Aggregated artist row (Schema v3) for paginated artist directory.
@@ -155,6 +158,7 @@ pub struct JournalMergeOps {
     pub track_play_stats: Vec<TrackPlayStat>,
     pub album_play_stats: Vec<AlbumPlayStat>,
     pub lyric_offsets: Vec<(String, i64, i64)>,
+    pub album_official_drs: Vec<(String, u8)>,
 }
 
 /// Optional Schema v3 metadata sidecar for album upserts without requiring `models.rs` changes.
@@ -954,6 +958,7 @@ impl Database {
                     composer_alpha_bucket TEXT NOT NULL DEFAULT '#',
                     label_sort_key TEXT NOT NULL DEFAULT '',
                     label_alpha_bucket TEXT NOT NULL DEFAULT '#',
+                    official_dr INTEGER NOT NULL DEFAULT 0,
                     scan_generation INTEGER NOT NULL DEFAULT 0
                 );
 
@@ -1458,6 +1463,32 @@ impl Database {
                 "#,
             )?;
             conn.pragma_update(None, "user_version", 7)?;
+        }
+
+        if user_ver < 8 {
+            let mut album_cols = Self::table_columns(&conn, "local_albums")?;
+            Self::ensure_column(
+                &conn,
+                "local_albums",
+                "official_dr",
+                "INTEGER NOT NULL DEFAULT 0",
+                &mut album_cols,
+            )?;
+
+            conn.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS smart_playlists (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    rules_json TEXT NOT NULL,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_local_albums_official_dr ON local_albums(official_dr);
+                "#,
+            )?;
+            conn.pragma_update(None, "user_version", 8)?;
         }
 
         Ok(())
@@ -2157,6 +2188,7 @@ impl Database {
         let album = Self::row_to_album(row)?;
         let disc_count: i64 = row.get(13)?;
         let release_year: Option<i64> = row.get(14)?;
+        let official_dr: i64 = row.get(24)?;
         Ok(EnrichedLocalAlbum {
             album,
             disc_count: disc_count.max(1) as u32,
@@ -2170,6 +2202,7 @@ impl Database {
             composer: row.get(21)?,
             label: row.get(22)?,
             catalog_no: row.get(23)?,
+            official_dr: official_dr.clamp(0, 30) as u8,
         })
     }
 
@@ -2180,6 +2213,7 @@ impl Database {
         let fav: i64 = row.get(12)?;
         let year: Option<i64> = row.get(15)?;
         let disc_count: i64 = row.get(16)?;
+        let official_dr: i64 = row.get(26)?;
         Ok(LocalAlbumBriefRow {
             id: row.get(0)?,
             title: row.get(1)?,
@@ -2207,6 +2241,7 @@ impl Database {
             composer: row.get(23)?,
             label: row.get(24)?,
             catalog_no: row.get(25)?,
+            official_dr: official_dr.clamp(0, 30) as u8,
         })
     }
 
@@ -6341,6 +6376,18 @@ impl Database {
             merged_lyric_offsets += changed;
         }
 
+        let mut merged_album_drs = 0usize;
+        for (album_id, dr) in &ops.album_official_drs {
+            let clamped_dr = (*dr).clamp(1, 30) as i64;
+            let changed = tx
+                .execute(
+                    "UPDATE local_albums SET official_dr = ?2 WHERE id = ?1 AND official_dr != ?2",
+                    params![album_id, clamped_dr],
+                )
+                .map_err(|e| e.to_string())?;
+            merged_album_drs += changed;
+        }
+
         tx.commit().map_err(|e| e.to_string())?;
         Ok(crate::ecosystem::journal_sync::JournalMergeSummary {
             merged_favorites: merged_fav_tracks + merged_fav_albums,
@@ -6351,8 +6398,430 @@ impl Database {
             merged_play_stats,
             merged_album_stats,
             merged_lyric_offsets,
+            merged_album_drs,
             unmatched_count: 0,
         })
+    }
+
+    /// Persist measured or synced official DR value (`1..=30`) on a local album.
+    pub fn set_album_official_dr(&self, album_id: &str, official_dr: u8) -> Result<(), String> {
+        let id = album_id.trim();
+        if id.is_empty() || official_dr == 0 {
+            return Ok(());
+        }
+        let clamped = official_dr.clamp(1, 30) as i64;
+        let conn = self.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE local_albums SET official_dr = ?2 WHERE id = ?1",
+            params![id, clamped],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Load all persisted non-zero official DR values keyed by `album_id`.
+    pub fn list_album_official_drs(&self) -> Result<HashMap<String, u8>, String> {
+        let conn = self.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT id, official_dr FROM local_albums WHERE official_dr > 0")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                let id: String = r.get(0)?;
+                let dr: i64 = r.get(1)?;
+                Ok((id, dr.clamp(1, 30) as u8))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id, dr) = row.map_err(|e| e.to_string())?;
+            out.insert(id, dr);
+        }
+        Ok(out)
+    }
+
+    /// Built-in audiophile dynamic smart collection definitions.
+    fn builtin_smart_collections() -> Vec<(String, String, String, crate::models::SmartCollectionRule)> {
+        use crate::models::SmartCollectionRule;
+        vec![
+            (
+                "preset:high_dr".to_string(),
+                "高动态典藏 (DR12+)".to_string(),
+                "已测量官方 DR >= 12 的高动态母带专辑".to_string(),
+                SmartCollectionRule {
+                    preset_key: Some("high_dr".to_string()),
+                    min_dr: 12,
+                    sort_by: "dr_desc".to_string(),
+                    limit_albums: 200,
+                    ..Default::default()
+                },
+            ),
+            (
+                "preset:hires_master".to_string(),
+                "母带高解析 (96kHz+ & DSD)".to_string(),
+                "88.2kHz / 96kHz 以上高解析 PCM 与 DSD64/128/256 专辑".to_string(),
+                SmartCollectionRule {
+                    preset_key: Some("hires_master".to_string()),
+                    min_sample_rate: 88_200,
+                    include_dsd: true,
+                    sort_by: "spec_desc".to_string(),
+                    limit_albums: 200,
+                    ..Default::default()
+                },
+            ),
+            (
+                "preset:unplayed_gems".to_string(),
+                "尘封未听".to_string(),
+                "尚未播放过的入库专辑，按入库先后顺序整理".to_string(),
+                SmartCollectionRule {
+                    preset_key: Some("unplayed_gems".to_string()),
+                    unplayed_only: true,
+                    sort_by: "added_asc".to_string(),
+                    limit_albums: 200,
+                    ..Default::default()
+                },
+            ),
+            (
+                "preset:recent_heavy".to_string(),
+                "近期常听".to_string(),
+                "按最近播放时间与播放频次自动聚合".to_string(),
+                SmartCollectionRule {
+                    preset_key: Some("recent_heavy".to_string()),
+                    sort_by: "recent_played".to_string(),
+                    limit_albums: 120,
+                    ..Default::default()
+                },
+            ),
+        ]
+    }
+
+    fn build_smart_collection_where(
+        rule: &crate::models::SmartCollectionRule,
+    ) -> (String, Vec<rusqlite::types::Value>, &'static str) {
+        let mut clauses: Vec<String> = Vec::new();
+        let mut params: Vec<rusqlite::types::Value> = Vec::new();
+
+        match rule.preset_key.as_deref() {
+            Some("recent_heavy") => {
+                clauses.push("COALESCE(aps.play_count, 0) > 0".to_string());
+            }
+            Some("hires_master") => {
+                clauses.push(
+                    "(la.sample_rate >= 88200 OR la.bit_depth = 1 OR LOWER(la.res_tier) LIKE 'dsd%' OR LOWER(la.format_badge) LIKE '%dsd%' OR LOWER(la.format_badge) LIKE '%sacd%')".to_string(),
+                );
+            }
+            _ => {
+                if rule.min_sample_rate > 0 {
+                    if rule.include_dsd {
+                        params.push(rusqlite::types::Value::Integer(rule.min_sample_rate as i64));
+                        let idx = params.len();
+                        clauses.push(format!(
+                            "(la.sample_rate >= ?{idx} OR la.bit_depth = 1 OR LOWER(la.res_tier) LIKE 'dsd%' OR LOWER(la.format_badge) LIKE '%dsd%')"
+                        ));
+                    } else {
+                        params.push(rusqlite::types::Value::Integer(rule.min_sample_rate as i64));
+                        let idx = params.len();
+                        clauses.push(format!("la.sample_rate >= ?{idx}"));
+                    }
+                } else if rule.include_dsd && rule.containers.is_empty() && rule.min_dr == 0 && !rule.favorites_only && !rule.unplayed_only && rule.composer_keyword.trim().is_empty() && rule.label_keyword.trim().is_empty() && rule.year_min.is_none() && rule.year_max.is_none() {
+                    clauses.push("(la.bit_depth = 1 OR LOWER(la.res_tier) LIKE 'dsd%' OR LOWER(la.format_badge) LIKE '%dsd%' OR LOWER(la.format_badge) LIKE '%sacd%')".to_string());
+                }
+            }
+        }
+
+        if !rule.containers.is_empty() {
+            let mut ors = Vec::new();
+            for raw_c in &rule.containers {
+                let c = raw_c.trim().to_ascii_lowercase();
+                if c.is_empty() {
+                    continue;
+                }
+                params.push(rusqlite::types::Value::Text(c.clone()));
+                let idx = params.len();
+                if c == "dsd" || c == "dsf_dff" {
+                    ors.push(format!("(LOWER(la.container) = ?{idx} OR LOWER(la.container) = 'dsf_dff' OR LOWER(la.container) = 'sacd_iso' OR LOWER(la.format_badge) LIKE '%dsd%')"));
+                } else if c == "wav" || c == "wav_aiff" {
+                    ors.push(format!("(LOWER(la.container) = ?{idx} OR LOWER(la.container) = 'wav_aiff' OR LOWER(la.format_badge) LIKE '%wav%' OR LOWER(la.format_badge) LIKE '%aiff%')"));
+                } else {
+                    params.push(rusqlite::types::Value::Text(format!("%{c}%")));
+                    let lidx = params.len();
+                    ors.push(format!("(LOWER(la.container) = ?{idx} OR LOWER(la.format_badge) LIKE ?{lidx})"));
+                }
+            }
+            if !ors.is_empty() {
+                clauses.push(format!("({})", ors.join(" OR ")));
+            }
+        }
+
+        if rule.min_dr > 0 {
+            params.push(rusqlite::types::Value::Integer(rule.min_dr as i64));
+            let idx = params.len();
+            clauses.push(format!("la.official_dr >= ?{idx}"));
+        }
+
+        let comp_kw = rule.composer_keyword.trim();
+        if !comp_kw.is_empty() {
+            params.push(rusqlite::types::Value::Text(format!("%{}%", comp_kw.to_lowercase())));
+            let idx = params.len();
+            clauses.push(format!("(LOWER(la.composer) LIKE ?{idx} OR LOWER(la.artist) LIKE ?{idx})"));
+        }
+
+        let lbl_kw = rule.label_keyword.trim();
+        if !lbl_kw.is_empty() {
+            params.push(rusqlite::types::Value::Text(format!("%{}%", lbl_kw.to_lowercase())));
+            let idx = params.len();
+            clauses.push(format!("(LOWER(la.label) LIKE ?{idx} OR LOWER(la.catalog_no) LIKE ?{idx})"));
+        }
+
+        if let Some(ymin) = rule.year_min {
+            params.push(rusqlite::types::Value::Integer(ymin as i64));
+            let idx = params.len();
+            clauses.push(format!("la.release_year >= ?{idx}"));
+        }
+        if let Some(ymax) = rule.year_max {
+            params.push(rusqlite::types::Value::Integer(ymax as i64));
+            let idx = params.len();
+            clauses.push(format!("la.release_year <= ?{idx}"));
+        }
+        if rule.favorites_only {
+            clauses.push("la.is_favorite = 1".to_string());
+        }
+        if rule.unplayed_only {
+            clauses.push("COALESCE(aps.play_count, 0) = 0".to_string());
+        }
+
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
+        };
+        let order_sql = match rule.sort_by.trim().to_ascii_lowercase().as_str() {
+            "dr_desc" => "la.official_dr DESC, la.sample_rate DESC, la.title_sort_key COLLATE NOCASE ASC",
+            "spec_desc" => "CASE WHEN la.bit_depth = 1 THEN 1 ELSE 0 END DESC, la.sample_rate DESC, la.bit_depth DESC, la.title_sort_key COLLATE NOCASE ASC",
+            "recent_played" => "COALESCE(aps.last_played_at, 0) DESC, COALESCE(aps.play_count, 0) DESC, la.title_sort_key COLLATE NOCASE ASC",
+            "most_played" => "COALESCE(aps.play_count, 0) DESC, COALESCE(aps.last_played_at, 0) DESC, la.title_sort_key COLLATE NOCASE ASC",
+            "added_asc" => "la.added_at ASC, la.id ASC",
+            _ => "la.added_at DESC, la.title_sort_key COLLATE NOCASE ASC",
+        };
+        (where_sql, params, order_sql)
+    }
+
+    /// List the 4 built-in audiophile smart collections plus all user-saved custom smart collections
+    /// with live SQLite-indexed album & track counts.
+    pub fn list_smart_collections(&self) -> Result<Vec<crate::models::SmartCollectionSummary>, String> {
+        let conn = self.lock().map_err(|e| e.to_string())?;
+        let mut defs: Vec<(String, String, String, bool, crate::models::SmartCollectionRule, i64)> =
+            Self::builtin_smart_collections()
+                .into_iter()
+                .map(|(id, name, sub, rule)| (id, name, sub, true, rule, 0))
+                .collect();
+
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, name, rules_json, updated_at FROM smart_playlists
+                     ORDER BY sort_order ASC, updated_at DESC, name COLLATE NOCASE ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (id, name, rules_json, updated_at) = row.map_err(|e| e.to_string())?;
+                let rule: crate::models::SmartCollectionRule =
+                    serde_json::from_str(&rules_json).unwrap_or_default();
+                let mut parts: Vec<String> = Vec::new();
+                if rule.min_dr > 0 {
+                    parts.push(format!("DR{}+", rule.min_dr));
+                }
+                if rule.min_sample_rate > 0 {
+                    parts.push(format!("{}kHz+", rule.min_sample_rate / 1000));
+                }
+                if rule.include_dsd {
+                    parts.push("DSD".to_string());
+                }
+                if !rule.containers.is_empty() {
+                    parts.push(rule.containers.join("/").to_uppercase());
+                }
+                if !rule.composer_keyword.trim().is_empty() {
+                    parts.push(format!("作曲:{}", rule.composer_keyword.trim()));
+                }
+                if !rule.label_keyword.trim().is_empty() {
+                    parts.push(format!("厂牌:{}", rule.label_keyword.trim()));
+                }
+                if rule.favorites_only {
+                    parts.push("仅收藏".to_string());
+                }
+                if rule.unplayed_only {
+                    parts.push("未播放".to_string());
+                }
+                let subtitle = if parts.is_empty() {
+                    "自定义智能专题".to_string()
+                } else {
+                    parts.join(" · ")
+                };
+                defs.push((id, name, subtitle, false, rule, updated_at));
+            }
+        }
+
+        let mut out = Vec::with_capacity(defs.len());
+        for (id, name, subtitle, built_in, rule, updated_at) in defs {
+            let (where_sql, bind_params, _order_sql) = Self::build_smart_collection_where(&rule);
+            let sql = format!(
+                "SELECT COUNT(1), COALESCE(SUM(la.track_count), 0)
+                 FROM local_albums la
+                 LEFT JOIN album_play_stats aps ON aps.album_id = la.id{where_sql}"
+            );
+            let refs: Vec<&dyn rusqlite::ToSql> = bind_params
+                .iter()
+                .map(|v| v as &dyn rusqlite::ToSql)
+                .collect();
+            let (alb_cnt, tr_cnt): (i64, i64) = conn
+                .query_row(&sql, refs.as_slice(), |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap_or((0, 0));
+            out.push(crate::models::SmartCollectionSummary {
+                id,
+                name,
+                subtitle,
+                built_in,
+                rules: rule,
+                matching_albums: alb_cnt.max(0) as u32,
+                matching_tracks: tr_cnt.max(0) as u32,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Resolve a smart collection by ID (`preset:*` or custom `smart_playlists.id`) or ad-hoc rule,
+    /// returning `(matching_albums, matching_tracks)` ready for browsing or 1-tap continuous playback.
+    pub fn query_smart_collection(
+        &self,
+        collection_id: Option<&str>,
+        adhoc_rule: Option<&crate::models::SmartCollectionRule>,
+    ) -> Result<(Vec<EnrichedLocalAlbum>, Vec<LocalTrack>), String> {
+        let rule: crate::models::SmartCollectionRule = if let Some(r) = adhoc_rule {
+            r.clone()
+        } else if let Some(cid) = collection_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((_, _, _, builtin_rule)) = Self::builtin_smart_collections()
+                .into_iter()
+                .find(|(id, _, _, _)| id == cid)
+            {
+                builtin_rule
+            } else {
+                let conn = self.lock().map_err(|e| e.to_string())?;
+                let json: Option<String> = conn
+                    .query_row(
+                        "SELECT rules_json FROM smart_playlists WHERE id = ?1",
+                        params![cid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                let Some(raw) = json else {
+                    return Err(format!("智能专题不存在: {cid}"));
+                };
+                serde_json::from_str(&raw).map_err(|e| format!("解析智能专题规则失败: {e}"))?
+            }
+        } else {
+            return Err("缺少智能专题 ID 或规则".to_string());
+        };
+
+        let limit = if rule.limit_albums == 0 {
+            200
+        } else {
+            rule.limit_albums.min(500)
+        };
+        let (where_sql, mut bind_params, order_sql) = Self::build_smart_collection_where(&rule);
+        bind_params.push(rusqlite::types::Value::Integer(limit as i64));
+        let limit_idx = bind_params.len();
+
+        let albums: Vec<EnrichedLocalAlbum> = {
+            let conn = self.lock().map_err(|e| e.to_string())?;
+            let sql = format!(
+                "SELECT {ALBUM_ENRICHED_SELECT_COLUMNS}
+                 FROM local_albums la
+                 LEFT JOIN album_play_stats aps ON aps.album_id = la.id{where_sql}
+                 ORDER BY {order_sql}
+                 LIMIT ?{limit_idx}"
+            );
+            let refs: Vec<&dyn rusqlite::ToSql> = bind_params
+                .iter()
+                .map(|v| v as &dyn rusqlite::ToSql)
+                .collect();
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(refs.as_slice(), Self::row_to_enriched_album)
+                .map_err(|e| e.to_string())?;
+            let mut list = Vec::new();
+            for r in rows {
+                list.push(r.map_err(|e| e.to_string())?);
+            }
+            list
+        };
+
+        let mut tracks = Vec::new();
+        for alb in &albums {
+            if tracks.len() >= 1_500 {
+                break;
+            }
+            if let Ok(mut alb_tracks) = self.get_album_tracks(&alb.album.id) {
+                tracks.append(&mut alb_tracks);
+            }
+        }
+        Ok((albums, tracks))
+    }
+
+    /// Create or update a custom smart collection in `smart_playlists`.
+    pub fn save_smart_collection(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        rules: &crate::models::SmartCollectionRule,
+    ) -> Result<String, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("专题名称不能为空".to_string());
+        }
+        let now = Utc::now().timestamp();
+        let target_id = id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("preset:"))
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("smart-{}", uuid::Uuid::new_v4().simple()));
+        let rules_json = serde_json::to_string(rules).map_err(|e| e.to_string())?;
+        let conn = self.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO smart_playlists (id, name, rules_json, sort_order, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 100, ?4, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                rules_json = excluded.rules_json,
+                updated_at = excluded.updated_at",
+            params![target_id, trimmed, rules_json, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(target_id)
+    }
+
+    /// Delete a user-saved custom smart collection by ID (built-in `preset:*` collections cannot be deleted).
+    pub fn delete_smart_collection(&self, id: &str) -> Result<bool, String> {
+        let trimmed = id.trim();
+        if trimmed.is_empty() || trimmed.starts_with("preset:") {
+            return Ok(false);
+        }
+        let conn = self.lock().map_err(|e| e.to_string())?;
+        let changed = conn
+            .execute("DELETE FROM smart_playlists WHERE id = ?1", params![trimmed])
+            .map_err(|e| e.to_string())?;
+        Ok(changed > 0)
     }
 
     /// Retrieve persisted per-track synced lyrics timeline calibration offset in milliseconds.
@@ -6489,6 +6958,7 @@ impl Database {
                         composer: brief.composer,
                         label: brief.label,
                         catalog_no: brief.catalog_no,
+                        official_dr: brief.official_dr,
                     });
                     albums_total = albums_total.saturating_add(1);
                 }
@@ -9405,9 +9875,9 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 7);
+        assert_eq!(ver, 8);
 
-        // Insert a raw row with blank `res_tier` AFTER user_version == 7 and re-open:
+        // Insert a raw row with blank `res_tier` AFTER user_version == 8 and re-open:
         // the cold-start gate MUST skip `backfill_v3_sort_and_spec_columns`.
         db.lock()
             .unwrap()

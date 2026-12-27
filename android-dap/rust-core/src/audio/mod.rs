@@ -448,7 +448,9 @@ struct CoordinatorInner {
     peak_r_bits: AtomicU32,
     /// 60 FPS lock-free packed live level meter word (see `pack_live_meter_u64`).
     live_meter_packed: AtomicU64,
-    /// `true` while the active stream is DSD decoded to PCM via FIR (meter-only +6.02 dB display offset).
+    /// 60 FPS lock-free packed stereo telemetry word (see `pack_live_stereo_telemetry_u64`).
+    live_stereo_telemetry_packed: AtomicU64,
+    /// `true` while the active stream is DSD decoded to PCM via FIR (meter-only +3.00 dB display offset).
     active_is_dsd_pcm: AtomicBool,
     position_secs_bits: AtomicU64,
     duration_secs_bits: AtomicU64,
@@ -471,6 +473,9 @@ struct CoordinatorInner {
     rate_switch_loading_gen: AtomicU64,
     /// Screen-off / background UI visibility toggle (`false` => 0 Hz telemetry & zero `-19` peak log10).
     ui_visible: AtomicBool,
+    /// Foreground stage gate (`true` ONLY when `NowPlayingStage` or `SignalPathSheet` is visible;
+    /// `false` on library/catalog/settings lists or background => 0 CPU bypass meter overhead).
+    meter_stage_visible: AtomicBool,
     /// Audible DAC pipeline latency (nanoseconds) reported by Android `AudioTrack.getTimestamp()`.
     hardware_latency_ns: AtomicI64,
     /// Atomic seek barrier preventing stale pre-seek ring bytes from leaking into `AudioTrack`.
@@ -675,6 +680,7 @@ impl AudioEngineCoordinator {
             peak_l_bits: AtomicU32::new(PEAK_FLOOR_DBFS.to_bits()),
             peak_r_bits: AtomicU32::new(PEAK_FLOOR_DBFS.to_bits()),
             live_meter_packed: AtomicU64::new(0),
+            live_stereo_telemetry_packed: AtomicU64::new(0),
             active_is_dsd_pcm: AtomicBool::new(false),
             position_secs_bits: AtomicU64::new(0.0f64.to_bits()),
             duration_secs_bits: AtomicU64::new(0.0f64.to_bits()),
@@ -693,6 +699,7 @@ impl AudioEngineCoordinator {
             pending_rate_switch_packed: AtomicU64::new(0),
             rate_switch_loading_gen: AtomicU64::new(0),
             ui_visible: AtomicBool::new(true),
+            meter_stage_visible: AtomicBool::new(true),
             hardware_latency_ns: AtomicI64::new(0),
             seek_barrier: AtomicBool::new(false),
             drain_waiting_reason: AtomicU32::new(DRAIN_CODE_NONE),
@@ -814,6 +821,32 @@ impl AudioEngineCoordinator {
     #[inline]
     pub fn read_live_level_meter_packed(&self) -> u64 {
         self.inner.live_meter_packed.load(Ordering::Acquire)
+    }
+
+    /// Lock-free 60 FPS live stereo phase correlation & crest headroom snapshot
+    /// (layout documented on `pack_live_stereo_telemetry_u64`).
+    #[inline]
+    pub fn read_live_stereo_telemetry_packed(&self) -> u64 {
+        self.inner
+            .live_stereo_telemetry_packed
+            .load(Ordering::Acquire)
+    }
+
+    /// Foreground stage gate for bypass read-only meter/phase/crest telemetry:
+    /// `true` ONLY while `NowPlayingStage` or `SignalPathSheet` is open; `false` => 0 CPU overhead.
+    #[inline]
+    pub fn set_meter_stage_visible(&self, visible: bool) {
+        self.inner
+            .meter_stage_visible
+            .store(visible, Ordering::Release);
+        if !visible {
+            mark_live_meter_inactive(&self.inner);
+        }
+    }
+
+    #[inline]
+    pub fn is_meter_stage_visible(&self) -> bool {
+        self.inner.meter_stage_visible.load(Ordering::Acquire)
     }
 
     /// Record the currently staged cloud file path on `PlaybackState` for Now Playing / forensic access.
@@ -1429,20 +1462,27 @@ impl AudioEngineCoordinator {
                 wake_loader_from_rt_nonblocking(&self.inner);
             }
 
-            // Compute real-time audible dBFS peaks strictly read-only ONLY when UI is visible
-            // (Screen-off 0 Hz mode skips `-19` thread `log10()` peak scanning).
-            if self.inner.ui_visible.load(Ordering::Acquire) {
+            // Compute real-time audible dBFS peaks, crest headroom & stereo phase correlation
+            // strictly read-only ONLY when UI is foreground AND NowPlaying/SignalPath stage is visible
+            // (0 CPU overhead on list screens, background, or screen-off).
+            if self.inner.ui_visible.load(Ordering::Acquire)
+                && self.inner.meter_stage_visible.load(Ordering::Acquire)
+            {
                 let ch = self.inner.active_channels.load(Ordering::Acquire).max(1) as usize;
                 let is_dsd_pcm = self.inner.active_is_dsd_pcm.load(Ordering::Acquire);
                 // Immutable re-borrow of the exact bytes just written: meter never mutates audio.
                 let written: &[u8] = &out[..n];
-                let (pl, pr, rl, rr) =
-                    compute_audible_meter_dbfs_readonly(written, fmt, ch, is_dsd_pcm);
+                let (pl, pr, rl, rr, phase_corr, crest_db) =
+                    compute_audible_meter_and_stereo_readonly(written, fmt, ch, is_dsd_pcm);
                 self.inner.peak_l_bits.store(pl.to_bits(), Ordering::Release);
                 self.inner.peak_r_bits.store(pr.to_bits(), Ordering::Release);
                 self.inner
                     .live_meter_packed
                     .store(pack_live_meter_u64(true, pl, pr, rl, rr), Ordering::Release);
+                self.inner.live_stereo_telemetry_packed.store(
+                    pack_live_stereo_telemetry_u64(true, phase_corr, crest_db),
+                    Ordering::Release,
+                );
             } else {
                 mark_live_meter_inactive(&self.inner);
             }
@@ -4397,9 +4437,9 @@ const LIVE_METER_RMS_STRIDE_THRESHOLD_FRAMES: usize = 4096;
 /// (preserves +3.1 dB SACD dynamic headroom above 0 dB SACD nominal without saturating at 0 dBFS;
 /// never mutates audio bytes).
 const DSD_PCM_METER_OFFSET_DB: f32 = 3.00;
-/// Per-channel 1-bit density integration window in payload bytes (`2048` DSD bits, ~0.72 ms @ DSD64),
-/// low-pass filtering ultrasonic Sigma-Delta noise-shaping bursts while tracking 60 FPS envelopes.
-const DSD_DENSITY_WINDOW_BYTES: u32 = 256;
+/// Per-channel 1-bit density integration window in payload bytes (`256` DSD bits, ~90.7 µs @ DSD64),
+/// cancelling ultrasonic 16-byte Sigma-Delta bursts while tracking audible 20 Hz - 10 kHz envelopes & polarity.
+const DSD_DENSITY_WINDOW_BYTES: u32 = 32;
 /// Scarlet Book ~70.7% (+3.0 dB SACD) maximum modulation ratio (`0.5 * 0.7071` of total bits).
 const DSD_SCARLET_MAX_DEV_RATIO: f32 = 0.35355;
 
@@ -4436,12 +4476,52 @@ pub fn unpack_live_meter_u64(packed: u64) -> (bool, f32, f32, f32, f32) {
     )
 }
 
-/// Clear only the `active` bit of the live meter word (last levels are kept; UI decays them).
+/// Pack stereo phase correlation (`-1.00 .. +1.00`) and transient crest headroom (`0.0 .. 48.0 dB`)
+/// into one lock-free `u64`:
+/// - bits `0..16`: `phase_milli = round((clamp(phase, -1.0, 1.0) + 1.0) * 1000)` (`0` = `-1.00`, `1000` = `0.00`, `2000` = `+1.00`)
+/// - bits `16..32`: `crest_centi = round(clamp(crest_db, 0.0, 48.0) * 100)` (`0..=4800`, `0.01 dB` units)
+/// - bit `63`: `LIVE_METER_ACTIVE_BIT`
+#[inline]
+pub fn pack_live_stereo_telemetry_u64(active: bool, phase_corr: f32, crest_db: f32) -> u64 {
+    let phase = if phase_corr.is_finite() {
+        phase_corr.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let crest = if crest_db.is_finite() {
+        crest_db.clamp(0.0, 48.0)
+    } else {
+        0.0
+    };
+    let phase_milli = (((phase + 1.0) * 1000.0).round() as u64).min(2000);
+    let crest_centi = ((crest * 100.0).round() as u64).min(4800);
+    (phase_milli & 0xFFFF)
+        | ((crest_centi & 0xFFFF) << 16)
+        | if active { LIVE_METER_ACTIVE_BIT } else { 0 }
+}
+
+/// Inverse of `pack_live_stereo_telemetry_u64`: `(active, phase_corr, crest_db)`.
+#[inline]
+pub fn unpack_live_stereo_telemetry_u64(packed: u64) -> (bool, f32, f32) {
+    let active = (packed & LIVE_METER_ACTIVE_BIT) != 0;
+    let phase_milli = (packed & 0xFFFF).min(2000) as f32;
+    let crest_centi = ((packed >> 16) & 0xFFFF).min(4800) as f32;
+    let phase = (phase_milli / 1000.0 - 1.0).clamp(-1.0, 1.0);
+    let crest = (crest_centi / 100.0).clamp(0.0, 48.0);
+    (active, phase, crest)
+}
+
+/// Clear only the `active` bit of the live meter & stereo telemetry words (UI decays cleanly).
 #[inline]
 fn mark_live_meter_inactive(inner: &CoordinatorInner) {
     if inner.live_meter_packed.load(Ordering::Relaxed) & LIVE_METER_ACTIVE_BIT != 0 {
         inner
             .live_meter_packed
+            .fetch_and(!LIVE_METER_ACTIVE_BIT, Ordering::AcqRel);
+    }
+    if inner.live_stereo_telemetry_packed.load(Ordering::Relaxed) & LIVE_METER_ACTIVE_BIT != 0 {
+        inner
+            .live_stereo_telemetry_packed
             .fetch_and(!LIVE_METER_ACTIVE_BIT, Ordering::AcqRel);
     }
 }
@@ -4453,7 +4533,7 @@ fn meter_pcm_generic<F: Fn(&[u8]) -> i32>(
     bps: usize,
     full_scale: f64,
     decode: F,
-) -> (f32, f32, f32, f32) {
+) -> (f32, f32, f32, f32, f32) {
     let frame_bytes = ch * bps;
     let frames = data.len() / frame_bytes;
     let stride_mask: usize = if frames > LIVE_METER_RMS_STRIDE_THRESHOLD_FRAMES { 1 } else { 0 };
@@ -4461,6 +4541,7 @@ fn meter_pcm_generic<F: Fn(&[u8]) -> i32>(
     let mut max_r: u32 = 0;
     let mut sq_l: f64 = 0.0;
     let mut sq_r: f64 = 0.0;
+    let mut cross_lr: f64 = 0.0;
     let mut n_rms: u64 = 0;
     for (i, frame) in data.chunks_exact(frame_bytes).enumerate() {
         let l = decode(&frame[..bps]);
@@ -4478,6 +4559,7 @@ fn meter_pcm_generic<F: Fn(&[u8]) -> i32>(
             let rf = r as f64;
             sq_l += lf * lf;
             sq_r += rf * rf;
+            cross_lr += lf * rf;
             n_rms += 1;
         }
     }
@@ -4495,11 +4577,22 @@ fn meter_pcm_generic<F: Fn(&[u8]) -> i32>(
             to_db((sq / n_rms as f64).sqrt())
         }
     };
+    let phase_corr = if ch < 2 {
+        if sq_l > 0.0 { 1.0 } else { 0.0 }
+    } else {
+        let denom = (sq_l * sq_r).sqrt();
+        if denom > 1.0 {
+            ((cross_lr / denom) as f32).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    };
     (
         to_db(max_l as f64),
         to_db(max_r as f64),
         rms_db(sq_l),
         rms_db(sq_r),
+        phase_corr,
     )
 }
 
@@ -4514,14 +4607,15 @@ struct DsdDensityAcc {
 
 impl DsdDensityAcc {
     #[inline]
-    fn flush(&mut self) {
+    fn flush_signed(&mut self) -> Option<f32> {
         if self.bytes == 0 {
-            return;
+            return None;
         }
         let bits = (self.bytes * 8) as i64;
-        let dev = (self.ones as i64 - bits / 2).unsigned_abs() as f32;
+        let signed_dev = (self.ones as i64 - bits / 2) as f32;
         let denom = (bits as f32 * DSD_SCARLET_MAX_DEV_RATIO).max(1.0);
-        let amp = (dev / denom).clamp(0.0, 1.0);
+        let signed_amp = (signed_dev / denom).clamp(-1.0, 1.0);
+        let amp = signed_amp.abs();
         if amp > self.peak {
             self.peak = amp;
         }
@@ -4529,6 +4623,7 @@ impl DsdDensityAcc {
         self.windows += 1;
         self.ones = 0;
         self.bytes = 0;
+        Some(signed_amp)
     }
 
     #[inline]
@@ -4541,13 +4636,14 @@ impl DsdDensityAcc {
     }
 }
 
-/// Per-channel 1-bit density meter for DoP / native DSD wire bytes (read-only).
-/// `amp = (|ones - 64| / 32).clamp(0, 1)` over 16-byte (128-bit) windows; peak = max, RMS = sqrt(mean amp^2).
+/// Per-channel 1-bit density meter & stereo phase correlator for DoP / native DSD wire bytes (read-only).
+/// Uses 32-byte (256-bit) low-pass sub-windows: rejects ultrasonic 16-byte bursts while tracking audible
+/// L/R envelopes and instantaneous signed polarity for phase correlation.
 fn meter_dsd_density_readonly(
     data: &[u8],
     fmt: OutputSampleFormat,
     ch: usize,
-) -> (f32, f32, f32, f32) {
+) -> (f32, f32, f32, f32, f32) {
     let bps = fmt.bytes_per_sample();
     let frame_bytes = ch * bps;
     let (payload_off, payload_len, marker_off): (usize, usize, Option<usize>) = match fmt {
@@ -4557,7 +4653,12 @@ fn meter_dsd_density_readonly(
     };
     let mut acc = [DsdDensityAcc::default(); 2];
     let used_ch = ch.min(2);
+    let mut sq_l: f64 = 0.0;
+    let mut sq_r: f64 = 0.0;
+    let mut cross_lr: f64 = 0.0;
+
     for frame in data.chunks_exact(frame_bytes) {
+        let mut flushed_pair = [None; 2];
         for (c, a) in acc.iter_mut().enumerate().take(used_ch) {
             let s = &frame[c * bps..(c + 1) * bps];
             if let Some(mo) = marker_off {
@@ -4571,41 +4672,76 @@ fn meter_dsd_density_readonly(
             }
             a.bytes += payload_len as u32;
             if a.bytes >= DSD_DENSITY_WINDOW_BYTES {
-                a.flush();
+                flushed_pair[c] = a.flush_signed();
             }
         }
-    }
-    for a in acc.iter_mut() {
-        // Trailing partial window counts when it holds at least 128 DSD bits (16 bytes).
-        if a.bytes >= 16 {
-            a.flush();
+        if let Some(xl) = flushed_pair[0] {
+            let xr = if ch >= 2 {
+                flushed_pair[1].unwrap_or(0.0)
+            } else {
+                xl
+            };
+            let xl_f = xl as f64;
+            let xr_f = xr as f64;
+            sq_l += xl_f * xl_f;
+            sq_r += xr_f * xr_f;
+            cross_lr += xl_f * xr_f;
         }
     }
+    let mut tail_pair = [None; 2];
+    for (c, a) in acc.iter_mut().enumerate().take(used_ch) {
+        // Trailing partial window counts when it holds at least 128 DSD bits (16 bytes).
+        if a.bytes >= 16 {
+            tail_pair[c] = a.flush_signed();
+        }
+    }
+    if let Some(xl) = tail_pair[0] {
+        let xr = if ch >= 2 { tail_pair[1].unwrap_or(0.0) } else { xl };
+        let xl_f = xl as f64;
+        let xr_f = xr as f64;
+        sq_l += xl_f * xl_f;
+        sq_r += xr_f * xr_f;
+        cross_lr += xl_f * xr_f;
+    }
+
     let (pl, rl) = acc[0].result_dbfs();
     let (pr, rr) = if ch >= 2 { acc[1].result_dbfs() } else { (pl, rl) };
-    (pl, pr, rl, rr)
+    let phase_corr = if ch < 2 {
+        if sq_l > 1e-9 { 1.0 } else { 0.0 }
+    } else {
+        let denom = (sq_l * sq_r).sqrt();
+        if denom > 1e-9 {
+            ((cross_lr / denom) as f32).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    (pl, pr, rl, rr, phase_corr)
 }
 
-/// Pure read-only full-scale meter over the exact wire bytes written to the sink:
-/// returns `(peak_l, peak_r, rms_l, rms_r)` in dBFS clamped to `[-96, 0]`.
-///
-/// PCM16 / PCM24 packed / PCM32 use true integer peak (`>= (FS-1)/FS` is exactly `0.0 dBFS`)
-/// and RMS (RMS strides every 2nd frame above 4096 frames). When `is_dsd_pcm` (DSD->PCM FIR),
-/// meter values ONLY get +6.02 dB (clamped to 0). DoP / native DSD use 1-bit density windows.
-/// Takes `&[u8]`: compile-time proof of zero audio sample mutation.
-pub(crate) fn compute_audible_meter_dbfs_readonly(
+/// Pure read-only full-scale meter + stereo phase correlation + crest headroom over exact wire bytes:
+/// returns `(peak_l, peak_r, rms_l, rms_r, phase_corr, crest_db)`.
+/// Takes `&[u8]`: compile-time proof of ZERO audio sample mutation.
+pub(crate) fn compute_audible_meter_and_stereo_readonly(
     data: &[u8],
     fmt: OutputSampleFormat,
     channels: usize,
     is_dsd_pcm: bool,
-) -> (f32, f32, f32, f32) {
+) -> (f32, f32, f32, f32, f32, f32) {
     let ch = channels.max(1);
     let bps = fmt.bytes_per_sample();
     let frame_bytes = ch.saturating_mul(bps);
     if frame_bytes == 0 || data.len() < frame_bytes {
-        return (PEAK_FLOOR_DBFS, PEAK_FLOOR_DBFS, PEAK_FLOOR_DBFS, PEAK_FLOOR_DBFS);
+        return (
+            PEAK_FLOOR_DBFS,
+            PEAK_FLOOR_DBFS,
+            PEAK_FLOOR_DBFS,
+            PEAK_FLOOR_DBFS,
+            0.0,
+            0.0,
+        );
     }
-    let (pl, pr, rl, rr) = match fmt {
+    let (pl, pr, rl, rr, phase_corr) = match fmt {
         OutputSampleFormat::Pcm16Le => meter_pcm_generic(data, ch, 2, 32_768.0, |s| {
             i16::from_le_bytes([s[0], s[1]]) as i32
         }),
@@ -4620,10 +4756,18 @@ pub(crate) fn compute_audible_meter_dbfs_readonly(
         OutputSampleFormat::Dop24PackedLe
         | OutputSampleFormat::Dop32Le
         | OutputSampleFormat::DsdNativeUac32 => {
-            return meter_dsd_density_readonly(data, fmt, ch);
+            let (pl, pr, rl, rr, phase) = meter_dsd_density_readonly(data, fmt, ch);
+            let max_pk = pl.max(pr);
+            let max_rms = rl.max(rr);
+            let crest = if max_rms > PEAK_FLOOR_DBFS + 0.5 {
+                (max_pk - max_rms).clamp(0.0, 48.0)
+            } else {
+                0.0
+            };
+            return (pl, pr, rl, rr, phase, crest);
         }
     };
-    if is_dsd_pcm {
+    let (fpl, fpr, frl, frr) = if is_dsd_pcm {
         let comp = |v: f32| {
             if v > PEAK_FLOOR_DBFS {
                 (v + DSD_PCM_METER_OFFSET_DB).min(0.0)
@@ -4634,7 +4778,28 @@ pub(crate) fn compute_audible_meter_dbfs_readonly(
         (comp(pl), comp(pr), comp(rl), comp(rr))
     } else {
         (pl, pr, rl, rr)
-    }
+    };
+    let max_pk = fpl.max(fpr);
+    let max_rms = frl.max(frr);
+    let crest_db = if max_rms > PEAK_FLOOR_DBFS + 0.5 {
+        (max_pk - max_rms).clamp(0.0, 48.0)
+    } else {
+        0.0
+    };
+    (fpl, fpr, frl, frr, phase_corr, crest_db)
+}
+
+/// Pure read-only full-scale meter over the exact wire bytes written to the sink:
+/// returns `(peak_l, peak_r, rms_l, rms_r)` in dBFS clamped to `[-96, 0]`.
+pub(crate) fn compute_audible_meter_dbfs_readonly(
+    data: &[u8],
+    fmt: OutputSampleFormat,
+    channels: usize,
+    is_dsd_pcm: bool,
+) -> (f32, f32, f32, f32) {
+    let (pl, pr, rl, rr, _, _) =
+        compute_audible_meter_and_stereo_readonly(data, fmt, channels, is_dsd_pcm);
+    (pl, pr, rl, rr)
 }
 
 #[cfg(test)]

@@ -887,4 +887,147 @@ class V7RegressionTest {
         assertTrue(normPreview.items[0].willChange)
         assertTrue(!normPreview.items[1].skippedReason.isNullOrBlank())
     }
+
+    @Test
+    fun v12_integrity_smart_collections_remote_v2_and_stereo_telemetry_contracts() {
+        // 1. Track & Album Integrity Verifier parsers
+        val trackInt = DapJson.parseTrackIntegrityReport(
+            JSONObject(
+                """
+                {
+                    "trackId": "trk-flac-1",
+                    "trackNo": 1,
+                    "title": "01 Opening",
+                    "filePath": "/sdcard/Music/01.flac",
+                    "container": "FLAC",
+                    "status": "md5_match",
+                    "verdict": "FLAC 流 MD5 校验通过",
+                    "sampleRate": 96000,
+                    "bitDepth": 24,
+                    "channels": 2,
+                    "declaredFrames": 480000,
+                    "decodedFrames": 480000,
+                    "corruptPackets": 0,
+                    "embeddedMd5": "d41d8cd98f00b204e9800998ecf8427e",
+                    "computedMd5": "d41d8cd98f00b204e9800998ecf8427e",
+                    "computedCrc32": "ABCDEF01",
+                    "computedCrc32NoNulls": "12345678",
+                    "expectedRipCrc": "ABCDEF01",
+                    "ripCrcStatus": "match",
+                    "ripCrcLabel": "EAC/XLD 抓轨 CRC 吻合"
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertEquals("md5_match", trackInt.status)
+        assertEquals("ABCDEF01", trackInt.computedCrc32)
+        assertEquals("match", trackInt.ripCrcStatus)
+
+        val albInt = DapJson.parseAlbumIntegrityReport(
+            JSONObject(
+                """
+                {
+                    "albumId": "alb-1",
+                    "albumTitle": "Test Master",
+                    "totalTracks": 1,
+                    "verifiedCount": 1,
+                    "cleanDecodeCount": 0,
+                    "ripCrcMatchedCount": 1,
+                    "failedCount": 0,
+                    "cancelled": false,
+                    "tracks": [
+                        { "trackId": "trk-flac-1", "status": "md5_match", "container": "FLAC" }
+                    ]
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertEquals(1, albInt.verifiedCount)
+        assertEquals(0, albInt.failedCount)
+        assertEquals(1, albInt.tracks.size)
+
+        // 2. Persistent LocalAlbum.officialDr + Smart Collection rule roundtrip
+        val drAlbum = DapJson.parseLocalAlbum(
+            JSONObject("""{"id":"a-dr","title":"Audiophile Jazz","officialDr":14}"""),
+        )
+        assertEquals(14, drAlbum.officialDr)
+
+        val smart = DapJson.parseSmartCollectionSummary(
+            JSONObject(
+                """
+                {
+                    "id": "preset:high_dr",
+                    "name": "高动态典藏 (DR12+)",
+                    "subtitle": "已测官方 DR >= 12",
+                    "builtIn": true,
+                    "matchingAlbums": 12,
+                    "matchingTracks": 108,
+                    "rules": {
+                        "presetKey": "high_dr",
+                        "minDr": 12,
+                        "minSampleRate": 96000,
+                        "includeDsd": true,
+                        "sortBy": "dr_desc"
+                    }
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertTrue(smart.builtIn)
+        assertEquals(12, smart.rules.minDr)
+        assertEquals(12, smart.matchingAlbums)
+        assertEquals(12, smart.rules.toJson().getInt("minDr"))
+
+        // 3. HiRes Remote v2 Lyrics & Booklet Manifest parsers
+        val lyrics = DapJson.parsePcRemoteLyrics(
+            JSONObject(
+                """
+                {
+                    "trackId": "pc-trk-1",
+                    "hasLyrics": true,
+                    "lyricSource": "embedded",
+                    "lyricOffsetMs": -500,
+                    "syncedLyrics": [
+                        { "timeSecs": 12.5, "text": "Hello World\n你好世界" }
+                    ]
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertTrue(lyrics.hasLyrics)
+        assertEquals(-500L, lyrics.lyricOffsetMs)
+        assertEquals(1, lyrics.syncedLyrics.size)
+        assertTrue(lyrics.syncedLyrics[0].text.contains("你好世界"))
+
+        val booklet = DapJson.parsePcRemoteBookletManifest(
+            JSONObject(
+                """
+                {
+                    "albumId": "pc-alb-1",
+                    "booklets": [
+                        { "index": 0, "fileName": "Booklet.pdf", "kind": "pdf", "mimeType": "application/pdf", "sizeBytes": 1048576 }
+                    ],
+                    "ripLogs": [
+                        { "fileName": "EAC.log", "ripper": "Exact Audio Copy", "content": "TOC of the extracted CD" }
+                    ]
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertEquals(1, booklet.booklets.size)
+        assertEquals("Booklet.pdf", booklet.booklets[0].fileName)
+        assertEquals(1, booklet.ripLogs.size)
+
+        // 4. Lock-free stereo telemetry bit-packing roundtrip (bit63=active, bits16..31=crest*100, bits0..15=(phase+1)*1000)
+        val packedActive = (1L shl 63) or (1450L shl 16) or 1850L // active=true, crest=14.50dB, phase=+0.85
+        val (active, phase, crest) = DapJson.unpackLiveStereoTelemetry(packedActive)
+        assertTrue(active)
+        assertEquals(0.85f, phase, 0.002f)
+        assertEquals(14.5f, crest, 0.02f)
+
+        val (inactive, negPhase, zeroCrest) = DapJson.unpackLiveStereoTelemetry(0L)
+        assertFalse(inactive)
+        assertEquals(-1.0f, negPhase, 0.002f)
+        assertEquals(0.0f, zeroCrest, 0.02f)
+    }
 }

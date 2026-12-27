@@ -1580,6 +1580,9 @@ private class ReferenceMeterAnimState {
     val holdR = mutableFloatStateOf(REF_METER_FLOOR_DB)
     val clipLit = mutableStateOf(false)
     val maxReadout = mutableFloatStateOf(REF_METER_FLOOR_DB)
+    val phaseReadout = mutableFloatStateOf(0f)
+    val crestReadout = mutableFloatStateOf(0f)
+    val stereoActive = mutableStateOf(false)
 
     fun resetToFloor() {
         peakL.floatValue = REF_METER_FLOOR_DB
@@ -1590,6 +1593,9 @@ private class ReferenceMeterAnimState {
         holdR.floatValue = REF_METER_FLOOR_DB
         clipLit.value = false
         maxReadout.floatValue = REF_METER_FLOOR_DB
+        phaseReadout.floatValue = 0f
+        crestReadout.floatValue = 0f
+        stereoActive.value = false
     }
 }
 
@@ -1620,6 +1626,9 @@ private fun ReferenceLevelMeter60Fps(
         var clipUntil = 0L
         var clipFrameStreak = 0
         var lastReadoutNanos = 0L
+        var smoothPhase = 0f
+        var smoothCrest = 0f
+        var hasStereo = false
         while (true) {
             val now = withFrameNanos { it }
             val dt = if (lastNanos == 0L) 0f else ((now - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.1f)
@@ -1642,6 +1651,23 @@ private fun ReferenceLevelMeter60Fps(
                     inRmsL = sanitizeMeterDb(-((packed ushr 32) and 0xFFFFL).toFloat() / 100f)
                     inRmsR = sanitizeMeterDb(-((packed ushr 48) and 0x7FFFL).toFloat() / 100f)
                 }
+                val stereoPacked = NativeBridge.readLiveStereoTelemetryPackedSafe()
+                val (stAct, inPhase, inCrest) = net.cnhifi.hiresdap.state.DapJson.unpackLiveStereoTelemetry(stereoPacked)
+                if (stAct) {
+                    if (!hasStereo) {
+                        smoothPhase = inPhase
+                        smoothCrest = inCrest
+                        hasStereo = true
+                    } else {
+                        smoothPhase += (inPhase - smoothPhase) * 0.25f
+                        smoothCrest += (inCrest - smoothCrest) * 0.25f
+                    }
+                } else if (maxOf(inPkL, inPkR) > REF_METER_SETTLED_DB) {
+                    val estCrest = (maxOf(inPkL, inPkR) - maxOf(inRmsL, inRmsR)).coerceIn(0f, 48f)
+                    smoothCrest += (estCrest - smoothCrest) * 0.25f
+                }
+            } else {
+                hasStereo = false
             }
 
             val pkL = meterBallistic(anim.peakL.floatValue, inPkL, REF_METER_PEAK_DECAY_DB_PER_SEC * dt)
@@ -1698,6 +1724,11 @@ private fun ReferenceLevelMeter60Fps(
                 lastReadoutNanos = now
                 val rounded = (maxOf(hL, hR) * 10f).roundToInt() / 10f
                 if (anim.maxReadout.floatValue != rounded) anim.maxReadout.floatValue = rounded
+                val roundedPhase = (smoothPhase * 100f).roundToInt() / 100f
+                val roundedCrest = (smoothCrest * 10f).roundToInt() / 10f
+                if (anim.phaseReadout.floatValue != roundedPhase) anim.phaseReadout.floatValue = roundedPhase
+                if (anim.crestReadout.floatValue != roundedCrest) anim.crestReadout.floatValue = roundedCrest
+                if (anim.stereoActive.value != hasStereo) anim.stereoActive.value = hasStereo
             }
 
             if (!isPlaying && !clip &&
@@ -1729,8 +1760,10 @@ private fun ReferenceLevelMeter60Fps(
                 .fillMaxWidth()
                 .heightIn(min = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            ReferenceMeterMaxReadoutLeaf(anim = anim, modifier = Modifier.weight(1f))
+            ReferenceMeterMaxReadoutLeaf(anim = anim)
+            ReferenceMeterStereoReadoutLeaf(anim = anim, modifier = Modifier.weight(1f))
             ReferenceMeterClipLatchLeaf(anim = anim)
         }
 
@@ -1885,6 +1918,40 @@ private fun ReferenceMeterMaxReadoutLeaf(
     Text(
         text = text,
         color = if (maxDb >= REF_METER_CLIP_DB) colors.danger else colors.textSecondary,
+        fontSize = 8.sp,
+        lineHeight = 10.sp,
+        fontFamily = FontFamily.Monospace,
+        fontWeight = FontWeight.Medium,
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Ellipsis,
+        style = TextStyle(
+            fontFeatureSettings = TABULAR_NUMS_FEATURE,
+            platformStyle = PlatformTextStyle(includeFontPadding = false),
+        ),
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun ReferenceMeterStereoReadoutLeaf(
+    anim: ReferenceMeterAnimState,
+    modifier: Modifier = Modifier,
+) {
+    val colors = DapColors.current
+    val active = anim.stereoActive.value
+    val maxDb = anim.maxReadout.floatValue
+    val phase = anim.phaseReadout.floatValue
+    val crest = anim.crestReadout.floatValue
+    val text = if (!active || maxDb <= REF_METER_SETTLED_DB) {
+        "CREST --.- dB · PHASE  -.--"
+    } else {
+        val sign = if (phase >= 0f) "+" else ""
+        String.format(Locale.US, "CREST %4.1f dB · PHASE %s%.2f", crest, sign, phase)
+    }
+    Text(
+        text = text,
+        color = if (active && phase < -0.15f) colors.amber else colors.textMuted,
         fontSize = 8.sp,
         lineHeight = 10.sp,
         fontFamily = FontFamily.Monospace,

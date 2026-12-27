@@ -1,9 +1,12 @@
 package net.cnhifi.hiresdap.ui.library
 
+import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,10 +28,15 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
@@ -58,9 +66,11 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -68,8 +78,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -78,6 +95,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
+import net.cnhifi.hiresdap.core.PdfBookletController
 import net.cnhifi.hiresdap.state.AppViewModel
 import net.cnhifi.hiresdap.state.PcDiscoveredHost
 import net.cnhifi.hiresdap.state.PcLibraryUiState
@@ -89,7 +107,10 @@ import net.cnhifi.hiresdap.ui.components.AlbumThumbImage
 import net.cnhifi.hiresdap.ui.components.formatDurationClock
 import net.cnhifi.hiresdap.ui.theme.DapColors
 import net.cnhifi.hiresdap.ui.theme.DapTypography
+import net.cnhifi.hiresdap.ui.theme.TABULAR_NUMS_FEATURE
+import java.io.File
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun PcHomeLibrarySubView(
@@ -178,6 +199,9 @@ fun PcHomeLibrarySubView(
                 viewModel.closePcRemoteSheet()
                 viewModel.handoffPlaybackFromPc()
             },
+            onFetchLyrics = viewModel::fetchPcRemoteLyrics,
+            onFetchBooklet = viewModel::fetchPcRemoteBooklet,
+            onDownloadBookletFile = viewModel::fetchPcRemoteBookletFile,
             onDismiss = viewModel::closePcRemoteSheet,
         )
     }
@@ -1189,6 +1213,9 @@ private fun PcHiResRemoteSheet(
     onRefresh: () -> Unit,
     onTransport: (action: String, positionSecs: Double?, queueIndex: Int?, loopMode: String?) -> Unit,
     onHandoffFromPc: () -> Unit,
+    onFetchLyrics: (String) -> Unit,
+    onFetchBooklet: (String) -> Unit,
+    onDownloadBookletFile: (albumId: String, index: Int, fileName: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     // Poll PC playback every 1.5s strictly while this sheet is visible; cancelled on dismiss.
@@ -1205,6 +1232,22 @@ private fun PcHiResRemoteSheet(
     var dragging by remember { mutableStateOf(false) }
     var dragPos by remember { mutableFloatStateOf(0f) }
     val displayPos = if (dragging) dragPos.toDouble() else (remote?.positionSecs ?: 0.0)
+    var activeTab by rememberSaveable { mutableStateOf("control") }
+
+    // Lazy-fetch PC lyrics & booklet manifest strictly when the user opens those companion tabs.
+    LaunchedEffect(activeTab, current?.id) {
+        val tid = current?.id?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        if (activeTab == "lyrics" && pcState.remoteLyrics?.trackId != tid && !pcState.remoteLyricsLoading) {
+            onFetchLyrics(tid)
+        }
+    }
+    LaunchedEffect(activeTab, current?.albumId) {
+        val aid = current?.albumId?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        if (activeTab == "booklet" && pcState.remoteBooklet?.albumId != aid && !pcState.remoteBookletLoading) {
+            onFetchBooklet(aid)
+        }
+    }
+    val maxDialogHeight = (LocalConfiguration.current.screenHeightDp.dp * 0.88f).coerceIn(420.dp, 680.dp)
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -1213,7 +1256,7 @@ private fun PcHiResRemoteSheet(
         Surface(
             modifier = Modifier
                 .fillMaxWidth(0.94f)
-                .heightIn(max = 580.dp),
+                .heightIn(max = maxDialogHeight),
             shape = RoundedCornerShape(14.dp),
             color = DapColors.surface,
             border = BorderStroke(1.dp, DapColors.border),
@@ -1279,6 +1322,42 @@ private fun PcHiResRemoteSheet(
                     }
                 }
 
+                // 3-Segment Couch Companion Switcher: 播控与队列 | 实时歌词 | 画册与日志
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(
+                        "control" to "播控与队列",
+                        "lyrics" to "实时歌词",
+                        "booklet" to "画册与日志",
+                    ).forEach { (key, label) ->
+                        val selected = activeTab == key
+                        Surface(
+                            onClick = { activeTab = key },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 38.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (selected) DapColors.goldMuted else DapColors.bg,
+                            border = BorderStroke(
+                                0.75.dp,
+                                if (selected) DapColors.gold.copy(alpha = 0.55f) else DapColors.border,
+                            ),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = label,
+                                    color = if (selected) DapColors.gold else DapColors.textSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+
                 HorizontalDivider(thickness = 0.5.dp, color = DapColors.borderSubtle)
 
                 if (pcState.remoteLoading && remote == null) {
@@ -1314,6 +1393,21 @@ private fun PcHiResRemoteSheet(
                             fontSize = 11.sp,
                         )
                     }
+                } else if (activeTab == "lyrics") {
+                    PcRemoteLyricsPane(
+                        pcState = pcState,
+                        currentTrack = current,
+                        displayPosSecs = displayPos,
+                        onSeekPc = { secs -> onTransport("seek", secs, null, null) },
+                        onRetry = { if (current.id.isNotBlank()) onFetchLyrics(current.id) },
+                    )
+                } else if (activeTab == "booklet") {
+                    PcRemoteBookletPane(
+                        pcState = pcState,
+                        albumId = current.albumId,
+                        onDownloadBookletFile = onDownloadBookletFile,
+                        onRetry = { if (current.albumId.isNotBlank()) onFetchBooklet(current.albumId) },
+                    )
                 } else {
                     // Now Playing Card
                     Row(
@@ -1599,6 +1693,558 @@ private fun PcHiResRemoteSheet(
                         fontSize = 11.sp,
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PcRemoteLyricsPane(
+    pcState: PcLibraryUiState,
+    currentTrack: PcRemoteTrack,
+    displayPosSecs: Double,
+    onSeekPc: (Double) -> Unit,
+    onRetry: () -> Unit,
+) {
+    val lyrics = pcState.remoteLyrics
+    val listState = rememberLazyListState()
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 240.dp, max = 420.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = currentTrack.title.ifBlank { currentTrack.fileName },
+                    color = DapColors.textPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = listOf(currentTrack.artist, formatDurationClock(displayPosSecs))
+                        .filter { it.isNotBlank() }
+                        .joinToString(" · "),
+                    color = DapColors.textSecondary,
+                    style = DapTypography.tabularClock.copy(fontSize = 11.sp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (!lyrics?.lyricSource.isNullOrBlank()) {
+                Text(
+                    text = lyrics?.lyricSource.orEmpty(),
+                    color = DapColors.textMuted,
+                    fontSize = 11.sp,
+                )
+            }
+        }
+
+        when {
+            pcState.remoteLyricsLoading && lyrics == null -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(220.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(24.dp),
+                        color = DapColors.gold,
+                        strokeWidth = 2.dp,
+                    )
+                }
+            }
+
+            lyrics != null && lyrics.syncedLyrics.isNotEmpty() -> {
+                val effectivePos = displayPosSecs + (lyrics.lyricOffsetMs / 1000.0)
+                val activeIdx = remember(lyrics.syncedLyrics, effectivePos) {
+                    var found = 0
+                    for (i in lyrics.syncedLyrics.indices) {
+                        if (lyrics.syncedLyrics[i].timeSecs <= effectivePos + 0.15) {
+                            found = i
+                        } else {
+                            break
+                        }
+                    }
+                    found
+                }
+                LaunchedEffect(activeIdx) {
+                    val target = (activeIdx - 2).coerceAtLeast(0)
+                    runCatching { listState.animateScrollToItem(target) }
+                }
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp),
+                    contentPadding = PaddingValues(vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    itemsIndexed(
+                        items = lyrics.syncedLyrics,
+                        key = { idx, line -> "pc_lrc_${idx}_${line.timeSecs}" },
+                    ) { idx, line ->
+                        val isActive = idx == activeIdx
+                        val parts = remember(line.text) {
+                            line.text.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+                        }
+                        val primary = parts.firstOrNull().orEmpty()
+                        val secondary = parts.drop(1).joinToString(" / ")
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (isActive) DapColors.goldMuted else DapColors.surface)
+                                .clickable { onSeekPc(line.timeSecs) }
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = primary.ifBlank { line.text },
+                                color = if (isActive) DapColors.gold else DapColors.textPrimary,
+                                fontSize = if (isActive) 13.sp else 12.sp,
+                                fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                                lineHeight = 18.sp,
+                            )
+                            if (secondary.isNotBlank()) {
+                                Text(
+                                    text = secondary,
+                                    color = if (isActive) DapColors.gold.copy(alpha = 0.85f) else DapColors.textSecondary,
+                                    fontSize = 11.sp,
+                                    lineHeight = 16.sp,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            !lyrics?.plainLyrics.isNullOrBlank() -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(vertical = 6.dp),
+                ) {
+                    Text(
+                        text = lyrics?.plainLyrics.orEmpty(),
+                        color = DapColors.textPrimary,
+                        fontSize = 12.sp,
+                        lineHeight = 20.sp,
+                    )
+                }
+            }
+
+            else -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 32.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "电脑端该曲目暂无同步或内嵌歌词",
+                        color = DapColors.textSecondary,
+                        fontSize = 12.sp,
+                    )
+                    Surface(
+                        onClick = onRetry,
+                        modifier = Modifier.heightIn(min = 38.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        color = DapColors.elevated,
+                        border = BorderStroke(0.75.dp, DapColors.border),
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("重新拉取", color = DapColors.textPrimary, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PcRemoteBookletPane(
+    pcState: PcLibraryUiState,
+    albumId: String,
+    onDownloadBookletFile: (albumId: String, index: Int, fileName: String) -> Unit,
+    onRetry: () -> Unit,
+) {
+    val manifest = pcState.remoteBooklet
+    var section by rememberSaveable(albumId) { mutableStateOf("pdf") }
+    var selectedBookletIdx by rememberSaveable(albumId) { mutableIntStateOf(0) }
+    var selectedLogIdx by rememberSaveable(albumId) { mutableIntStateOf(0) }
+
+    val booklets = manifest?.booklets.orEmpty()
+    val ripLogs = manifest?.ripLogs.orEmpty()
+
+    LaunchedEffect(manifest?.albumId, booklets.size, ripLogs.size) {
+        if (booklets.isEmpty() && ripLogs.isNotEmpty()) {
+            section = "log"
+        }
+        val first = booklets.getOrNull(selectedBookletIdx) ?: booklets.firstOrNull()
+        if (first != null &&
+            manifest != null &&
+            pcState.remoteBookletLocalPdfPath == null &&
+            !pcState.remoteBookletPdfDownloading
+        ) {
+            onDownloadBookletFile(manifest.albumId, first.index, first.fileName)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 240.dp, max = 440.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (pcState.remoteBookletLoading && manifest == null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(220.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(24.dp),
+                    color = DapColors.gold,
+                    strokeWidth = 2.dp,
+                )
+            }
+            return
+        }
+
+        if (booklets.isEmpty() && ripLogs.isEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 32.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "电脑端该专辑未附带数字画册或抓轨日志",
+                    color = DapColors.textSecondary,
+                    fontSize = 12.sp,
+                )
+                Surface(
+                    onClick = onRetry,
+                    modifier = Modifier.heightIn(min = 38.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    color = DapColors.elevated,
+                    border = BorderStroke(0.75.dp, DapColors.border),
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("重新扫描", color = DapColors.textPrimary, fontSize = 12.sp)
+                    }
+                }
+            }
+            return
+        }
+
+        if (booklets.isNotEmpty() && ripLogs.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                listOf(
+                    "pdf" to "数字画册 (${booklets.size})",
+                    "log" to "抓轨日志 (${ripLogs.size})",
+                ).forEach { (k, label) ->
+                    val active = section == k
+                    Surface(
+                        onClick = { section = k },
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 36.dp),
+                        shape = RoundedCornerShape(7.dp),
+                        color = if (active) DapColors.goldMuted else DapColors.bg,
+                        border = BorderStroke(0.75.dp, if (active) DapColors.gold else DapColors.border),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = label,
+                                color = if (active) DapColors.gold else DapColors.textSecondary,
+                                fontSize = 11.sp,
+                                style = DapTypography.tabularClock.copy(fontSize = 11.sp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (section == "log" && ripLogs.isNotEmpty()) {
+            if (ripLogs.size > 1) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    ripLogs.forEachIndexed { idx, log ->
+                        val active = idx == selectedLogIdx
+                        Surface(
+                            onClick = { selectedLogIdx = idx },
+                            shape = RoundedCornerShape(7.dp),
+                            color = if (active) DapColors.goldMuted else DapColors.bg,
+                            border = BorderStroke(0.75.dp, if (active) DapColors.gold else DapColors.border),
+                        ) {
+                            Text(
+                                text = log.fileName,
+                                color = if (active) DapColors.gold else DapColors.textSecondary,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            )
+                        }
+                    }
+                }
+            }
+            val activeLog = ripLogs.getOrNull(selectedLogIdx) ?: ripLogs.first()
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 350.dp),
+                shape = RoundedCornerShape(8.dp),
+                color = DapColors.bg,
+                border = BorderStroke(0.75.dp, DapColors.border),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "${activeLog.fileName} · ${activeLog.ripper}",
+                        color = DapColors.gold,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = activeLog.content,
+                        color = DapColors.textSecondary,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        style = TextStyle(fontFeatureSettings = TABULAR_NUMS_FEATURE),
+                        lineHeight = 16.sp,
+                    )
+                }
+            }
+        } else if (booklets.isNotEmpty()) {
+            if (booklets.size > 1) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    booklets.forEachIndexed { idx, bk ->
+                        val active = idx == selectedBookletIdx
+                        Surface(
+                            onClick = {
+                                selectedBookletIdx = idx
+                                if (manifest != null) {
+                                    onDownloadBookletFile(manifest.albumId, bk.index, bk.fileName)
+                                }
+                            },
+                            shape = RoundedCornerShape(7.dp),
+                            color = if (active) DapColors.goldMuted else DapColors.bg,
+                            border = BorderStroke(0.75.dp, if (active) DapColors.gold else DapColors.border),
+                        ) {
+                            Text(
+                                text = bk.fileName,
+                                color = if (active) DapColors.gold else DapColors.textSecondary,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            val localPath = pcState.remoteBookletLocalPdfPath
+            if (pcState.remoteBookletPdfDownloading) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(220.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(24.dp),
+                            color = DapColors.gold,
+                            strokeWidth = 2.dp,
+                        )
+                        Text(
+                            text = "正在流式缓存电脑端数字画册...",
+                            color = DapColors.textSecondary,
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+            } else if (!localPath.isNullOrBlank()) {
+                PcStreamedPdfPreview(localPdfPath = localPath)
+            } else {
+                val activeBk = booklets.getOrNull(selectedBookletIdx) ?: booklets.first()
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(160.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Surface(
+                        onClick = {
+                            if (manifest != null) {
+                                onDownloadBookletFile(manifest.albumId, activeBk.index, activeBk.fileName)
+                            }
+                        },
+                        modifier = Modifier.heightIn(min = 44.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        color = DapColors.gold,
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "加载 ${activeBk.fileName}",
+                                color = DapColors.onGold,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PcStreamedPdfPreview(
+    localPdfPath: String,
+) {
+    val controller = remember(localPdfPath) { PdfBookletController(File(localPdfPath)) }
+    var pageCount by remember(localPdfPath) { mutableIntStateOf(0) }
+    var pageIndex by remember(localPdfPath) { mutableIntStateOf(0) }
+    var renderedBitmap by remember(localPdfPath) { mutableStateOf<Bitmap?>(null) }
+    val density = LocalDensity.current
+    val targetWidthPx = with(density) {
+        (LocalConfiguration.current.screenWidthDp.dp * 0.88f).toPx().roundToInt().coerceIn(540, 1440)
+    }
+
+    DisposableEffect(controller) {
+        onDispose { controller.close() }
+    }
+    LaunchedEffect(controller) {
+        pageCount = controller.open()
+    }
+    LaunchedEffect(controller, pageCount, pageIndex) {
+        if (pageCount > 0) {
+            renderedBitmap = controller.renderPage(pageIndex.coerceIn(0, pageCount - 1), targetWidthPx)
+        }
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Surface(
+                onClick = { if (pageIndex > 0) pageIndex -= 1 },
+                enabled = pageIndex > 0,
+                modifier = Modifier.size(38.dp),
+                shape = RoundedCornerShape(8.dp),
+                color = DapColors.elevated,
+                border = BorderStroke(0.75.dp, DapColors.border),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                        contentDescription = "上一页",
+                        tint = if (pageIndex > 0) DapColors.textPrimary else DapColors.textMuted,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+            Text(
+                text = if (pageCount > 0) "第 ${pageIndex + 1} / $pageCount 页" else "读取 PDF 中...",
+                color = DapColors.textSecondary,
+                style = DapTypography.tabularClock.copy(fontSize = 11.sp),
+                textAlign = TextAlign.Center,
+            )
+            Surface(
+                onClick = { if (pageIndex + 1 < pageCount) pageIndex += 1 },
+                enabled = pageIndex + 1 < pageCount,
+                modifier = Modifier.size(38.dp),
+                shape = RoundedCornerShape(8.dp),
+                color = DapColors.elevated,
+                border = BorderStroke(0.75.dp, DapColors.border),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        contentDescription = "下一页",
+                        tint = if (pageIndex + 1 < pageCount) DapColors.textPrimary else DapColors.textMuted,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        }
+
+        val bmp = renderedBitmap
+        if (bmp != null && !bmp.isRecycled) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = "数字画册第 ${pageIndex + 1} 页",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 200.dp, max = 330.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(DapColors.bg),
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(220.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(DapColors.bg),
+                contentAlignment = Alignment.Center,
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(22.dp),
+                    color = DapColors.gold,
+                    strokeWidth = 2.dp,
+                )
             }
         }
     }

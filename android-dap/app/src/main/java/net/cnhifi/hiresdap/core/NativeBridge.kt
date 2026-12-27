@@ -62,6 +62,12 @@ object NativeBridge {
     /** Lock-free packed live level meter snapshot; see [readLiveLevelMeterPackedSafe]. */
     external fun nativeReadLiveLevelMeterPacked(): Long
 
+    /** Lock-free packed live stereo phase correlation & crest headroom snapshot. */
+    external fun nativeReadLiveStereoTelemetryPacked(): Long
+
+    /** Foreground-only stage gate (`true` only while NowPlayingStage / SignalPathSheet is visible). */
+    external fun nativeSetMeterStageVisible(visible: Boolean)
+
     @JvmStatic
     fun onNativeEvent(topic: String, payloadJson: String) {
         for (listener in listeners) {
@@ -162,6 +168,27 @@ object NativeBridge {
             nativeReadLiveLevelMeterPacked()
         } catch (_: Throwable) {
             0L
+        }
+    }
+
+    /**
+     * Allocation-free read of live bypass stereo phase correlation (`-1.00..+1.00`) & crest headroom (`0..48 dB`).
+     * Bit 63: active; bits 0..15: `(phase + 1.0) * 1000`; bits 16..31: `crest_db * 100`.
+     */
+    fun readLiveStereoTelemetryPackedSafe(): Long {
+        if (!libraryLoaded || !initialized.get()) return 0L
+        return try {
+            nativeReadLiveStereoTelemetryPacked()
+        } catch (_: Throwable) {
+            0L
+        }
+    }
+
+    fun setMeterStageVisibleSafe(visible: Boolean) {
+        if (!libraryLoaded || !initialized.get()) return
+        try {
+            nativeSetMeterStageVisible(visible)
+        } catch (_: Throwable) {
         }
     }
 

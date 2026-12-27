@@ -371,6 +371,7 @@ data class LocalAlbum(
     val composer: String = "",
     val label: String = "",
     val catalogNo: String = "",
+    val officialDr: Int = 0,
     val lastPlayedAt: Long = 0L,
 )
 
@@ -1512,10 +1513,141 @@ data class RipLogEntry(
 )
 
 @Immutable
+data class TrackIntegrityReport(
+    val trackId: String = "",
+    val trackNo: Int = 0,
+    val title: String = "",
+    val filePath: String = "",
+    val container: String = "",
+    val status: String = "",
+    val verdict: String = "",
+    val sampleRate: Int = 0,
+    val bitDepth: Int = 0,
+    val channels: Int = 2,
+    val declaredFrames: Long = 0L,
+    val decodedFrames: Long = 0L,
+    val corruptPackets: Int = 0,
+    val embeddedMd5: String? = null,
+    val computedMd5: String? = null,
+    val computedCrc32: String = "",
+    val computedCrc32NoNulls: String = "",
+    val expectedRipCrc: String? = null,
+    val ripCrcStatus: String = "none",
+    val ripCrcLabel: String = "",
+    val detail: String = "",
+)
+
+@Immutable
+data class IntegrityProgressEvent(
+    val albumId: String = "",
+    val done: Int = 0,
+    val total: Int = 0,
+    val currentTrack: String = "",
+    val running: Boolean = false,
+)
+
+@Immutable
+data class AlbumIntegrityReport(
+    val albumId: String = "",
+    val albumTitle: String = "",
+    val totalTracks: Int = 0,
+    val verifiedCount: Int = 0,
+    val cleanDecodeCount: Int = 0,
+    val ripCrcMatchedCount: Int = 0,
+    val failedCount: Int = 0,
+    val cancelled: Boolean = false,
+    val tracks: List<TrackIntegrityReport> = emptyList(),
+)
+
+@Immutable
+data class SmartCollectionRule(
+    val presetKey: String? = null,
+    val containers: List<String> = emptyList(),
+    val minSampleRate: Int = 0,
+    val includeDsd: Boolean = false,
+    val minDr: Int = 0,
+    val composerKeyword: String = "",
+    val labelKeyword: String = "",
+    val yearMin: Int? = null,
+    val yearMax: Int? = null,
+    val favoritesOnly: Boolean = false,
+    val unplayedOnly: Boolean = false,
+    val sortBy: String = "added_desc",
+    val limitAlbums: Int = 200,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        presetKey?.takeIf { it.isNotBlank() }?.let { put("presetKey", it) }
+        put("containers", JSONArray(containers))
+        put("minSampleRate", minSampleRate)
+        put("includeDsd", includeDsd)
+        put("minDr", minDr)
+        put("composerKeyword", composerKeyword)
+        put("labelKeyword", labelKeyword)
+        yearMin?.let { put("yearMin", it) }
+        yearMax?.let { put("yearMax", it) }
+        put("favoritesOnly", favoritesOnly)
+        put("unplayedOnly", unplayedOnly)
+        put("sortBy", sortBy)
+        put("limitAlbums", limitAlbums)
+    }
+}
+
+@Immutable
+data class SmartCollectionSummary(
+    val id: String = "",
+    val name: String = "",
+    val subtitle: String = "",
+    val builtIn: Boolean = false,
+    val rules: SmartCollectionRule = SmartCollectionRule(),
+    val matchingAlbums: Int = 0,
+    val matchingTracks: Int = 0,
+    val updatedAt: Long = 0L,
+)
+
+@Immutable
+data class SmartCollectionsUiState(
+    val loading: Boolean = false,
+    val items: List<SmartCollectionSummary> = emptyList(),
+    val selectedCollection: SmartCollectionSummary? = null,
+    val selectedAlbums: List<LocalAlbum> = emptyList(),
+    val selectedTracks: List<LocalTrack> = emptyList(),
+    val detailLoading: Boolean = false,
+    val saving: Boolean = false,
+    val error: String? = null,
+)
+
+@Immutable
+data class PcRemoteLyrics(
+    val trackId: String = "",
+    val hasLyrics: Boolean = false,
+    val lyricSource: String? = null,
+    val lyricOffsetMs: Long = 0L,
+    val syncedLyrics: List<LyricLine> = emptyList(),
+    val plainLyrics: String? = null,
+)
+
+@Immutable
+data class PcRemoteBookletItem(
+    val index: Int = 0,
+    val fileName: String = "",
+    val kind: String = "pdf",
+    val mimeType: String = "application/pdf",
+    val sizeBytes: Long = 0L,
+)
+
+@Immutable
+data class PcRemoteBookletManifest(
+    val albumId: String = "",
+    val booklets: List<PcRemoteBookletItem> = emptyList(),
+    val ripLogs: List<RipLogEntry> = emptyList(),
+)
+
+@Immutable
 data class PurityUiState(
     val open: Boolean = false,
     val loading: Boolean = false,
     val trackTitle: String = "",
+    val trackNo: Int = 0,
     val filePath: String = "",
     val folderPath: String = "",
     val albumId: String = "",
@@ -1529,6 +1661,12 @@ data class PurityUiState(
     val albumDrReport: AlbumDrReport? = null,
     val albumDrError: String? = null,
     val albumDrExportedPath: String? = null,
+    val trackIntegrityLoading: Boolean = false,
+    val trackIntegrityReport: TrackIntegrityReport? = null,
+    val albumIntegrityLoading: Boolean = false,
+    val albumIntegrityProgress: IntegrityProgressEvent = IntegrityProgressEvent(),
+    val albumIntegrityReport: AlbumIntegrityReport? = null,
+    val integrityError: String? = null,
 )
 
 @Immutable
@@ -1628,6 +1766,13 @@ data class PcLibraryUiState(
     val remoteSending: Boolean = false,
     val remoteNowPlaying: PcRemoteNowPlaying? = null,
     val remoteError: String? = null,
+    val remoteLyricsLoading: Boolean = false,
+    val remoteLyrics: PcRemoteLyrics? = null,
+    val remoteBookletLoading: Boolean = false,
+    val remoteBooklet: PcRemoteBookletManifest? = null,
+    val remoteBookletPdfDownloading: Boolean = false,
+    val remoteBookletLocalPdfPath: String? = null,
+    val remoteBookletLocalMime: String? = null,
     val discoveredHosts: List<PcDiscoveredHost> = emptyList(),
     val albums: List<PcRemoteAlbum> = emptyList(),
     val playlists: List<PcRemotePlaylist> = emptyList(),
@@ -2248,6 +2393,7 @@ object DapJson {
             composer = obj.optString("composer", ""),
             label = obj.optString("label", ""),
             catalogNo = obj.optString("catalogNo", ""),
+            officialDr = obj.optInt("officialDr", 0),
             lastPlayedAt = obj.optLong("lastPlayedAt", 0L),
         )
     }
@@ -3826,4 +3972,142 @@ object DapJson {
     }
 
     fun toJson(request: DedupCleanupRequest): JSONObject = request.toJson()
+
+    fun parseTrackIntegrityReport(obj: JSONObject): TrackIntegrityReport = TrackIntegrityReport(
+        trackId = obj.optString("trackId", ""),
+        trackNo = obj.optInt("trackNo", 0),
+        title = obj.optString("title", ""),
+        filePath = obj.optString("filePath", ""),
+        container = obj.optString("container", ""),
+        status = obj.optString("status", ""),
+        verdict = obj.optString("verdict", ""),
+        sampleRate = obj.optInt("sampleRate", 0),
+        bitDepth = obj.optInt("bitDepth", 0),
+        channels = obj.optInt("channels", 2),
+        declaredFrames = obj.optLong("declaredFrames", 0L),
+        decodedFrames = obj.optLong("decodedFrames", 0L),
+        corruptPackets = obj.optInt("corruptPackets", 0),
+        embeddedMd5 = obj.optStringOrNull("embeddedMd5"),
+        computedMd5 = obj.optStringOrNull("computedMd5"),
+        computedCrc32 = obj.optString("computedCrc32", ""),
+        computedCrc32NoNulls = obj.optString("computedCrc32NoNulls", ""),
+        expectedRipCrc = obj.optStringOrNull("expectedRipCrc"),
+        ripCrcStatus = obj.optString("ripCrcStatus", "none"),
+        ripCrcLabel = obj.optString("ripCrcLabel", ""),
+        detail = obj.optString("detail", ""),
+    )
+
+    fun parseIntegrityProgress(obj: JSONObject): IntegrityProgressEvent = IntegrityProgressEvent(
+        albumId = obj.optString("albumId", ""),
+        done = obj.optInt("done", 0),
+        total = obj.optInt("total", 0),
+        currentTrack = obj.optString("currentTrack", ""),
+        running = obj.optBoolean("running", false),
+    )
+
+    fun parseAlbumIntegrityReport(obj: JSONObject): AlbumIntegrityReport = AlbumIntegrityReport(
+        albumId = obj.optString("albumId", ""),
+        albumTitle = obj.optString("albumTitle", ""),
+        totalTracks = obj.optInt("totalTracks", 0),
+        verifiedCount = obj.optInt("verifiedCount", 0),
+        cleanDecodeCount = obj.optInt("cleanDecodeCount", 0),
+        ripCrcMatchedCount = obj.optInt("ripCrcMatchedCount", 0),
+        failedCount = obj.optInt("failedCount", 0),
+        cancelled = obj.optBoolean("cancelled", false),
+        tracks = obj.optObjectList("tracks") { parseTrackIntegrityReport(it) },
+    )
+
+    fun parseSmartCollectionRule(obj: JSONObject): SmartCollectionRule = SmartCollectionRule(
+        presetKey = obj.optStringOrNull("presetKey"),
+        containers = obj.optStringList("containers"),
+        minSampleRate = obj.optInt("minSampleRate", 0),
+        includeDsd = obj.optBoolean("includeDsd", false),
+        minDr = obj.optInt("minDr", 0),
+        composerKeyword = obj.optString("composerKeyword", ""),
+        labelKeyword = obj.optString("labelKeyword", ""),
+        yearMin = obj.optIntOrNull("yearMin"),
+        yearMax = obj.optIntOrNull("yearMax"),
+        favoritesOnly = obj.optBoolean("favoritesOnly", false),
+        unplayedOnly = obj.optBoolean("unplayedOnly", false),
+        sortBy = obj.optString("sortBy", "added_desc"),
+        limitAlbums = obj.optInt("limitAlbums", 200),
+    )
+
+    fun parseSmartCollectionSummary(obj: JSONObject): SmartCollectionSummary = SmartCollectionSummary(
+        id = obj.optString("id", ""),
+        name = obj.optString("name", ""),
+        subtitle = obj.optString("subtitle", ""),
+        builtIn = obj.optBoolean("builtIn", false),
+        rules = obj.optJSONObject("rules")?.let(::parseSmartCollectionRule) ?: SmartCollectionRule(),
+        matchingAlbums = obj.optInt("matchingAlbums", 0),
+        matchingTracks = obj.optInt("matchingTracks", 0),
+        updatedAt = obj.optLong("updatedAt", 0L),
+    )
+
+    fun parseSmartCollectionList(arr: JSONArray): List<SmartCollectionSummary> =
+        (0 until arr.length()).mapNotNull { i ->
+            arr.optJSONObject(i)?.let(::parseSmartCollectionSummary)
+        }
+
+    fun parsePcRemoteLyrics(obj: JSONObject): PcRemoteLyrics {
+        val syncedArr = obj.optJSONArray("syncedLyrics")
+        val synced = if (syncedArr != null) {
+            (0 until syncedArr.length()).mapNotNull { i ->
+                syncedArr.optJSONObject(i)?.let { l ->
+                    LyricLine(
+                        timeSecs = l.optFiniteDouble("timeSecs"),
+                        text = l.optString("text", ""),
+                    )
+                }
+            }
+        } else {
+            emptyList()
+        }
+        return PcRemoteLyrics(
+            trackId = obj.optString("trackId", ""),
+            hasLyrics = obj.optBoolean("hasLyrics", synced.isNotEmpty() || !obj.optStringOrNull("plainLyrics").isNullOrBlank()),
+            lyricSource = obj.optStringOrNull("lyricSource"),
+            lyricOffsetMs = obj.optLong("lyricOffsetMs", 0L),
+            syncedLyrics = synced,
+            plainLyrics = obj.optStringOrNull("plainLyrics"),
+        )
+    }
+
+    fun parsePcRemoteBookletManifest(obj: JSONObject): PcRemoteBookletManifest {
+        val bkArr = obj.optJSONArray("booklets")
+        val booklets = if (bkArr != null) {
+            (0 until bkArr.length()).mapNotNull { i ->
+                bkArr.optJSONObject(i)?.let { b ->
+                    PcRemoteBookletItem(
+                        index = b.optInt("index", i),
+                        fileName = b.optString("fileName", "booklet_$i.pdf"),
+                        kind = b.optString("kind", "pdf"),
+                        mimeType = b.optString("mimeType", "application/pdf"),
+                        sizeBytes = b.optLong("sizeBytes", 0L),
+                    )
+                }
+            }
+        } else {
+            emptyList()
+        }
+        val logsArr = obj.optJSONArray("ripLogs")
+        val logs = if (logsArr != null) parseRipLogList(logsArr) else emptyList()
+        return PcRemoteBookletManifest(
+            albumId = obj.optString("albumId", ""),
+            booklets = booklets,
+            ripLogs = logs,
+        )
+    }
+
+    /**
+     * Unpack lock-free `live_stereo_telemetry_packed` (`Long`) into `(active, phaseCorr, crestDb)`.
+     */
+    fun unpackLiveStereoTelemetry(packed: Long): Triple<Boolean, Float, Float> {
+        val active = (packed ushr 63) != 0L
+        val phaseMilli = (packed and 0xFFFFL).coerceIn(0L, 2000L).toFloat()
+        val crestCenti = ((packed ushr 16) and 0xFFFFL).coerceIn(0L, 4800L).toFloat()
+        val phase = ((phaseMilli / 1000f) - 1f).coerceIn(-1f, 1f)
+        val crest = (crestCenti / 100f).coerceIn(0f, 48f)
+        return Triple(active, phase, crest)
+    }
 }

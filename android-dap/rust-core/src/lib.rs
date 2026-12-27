@@ -109,6 +109,7 @@ pub struct AppCore {
     pub sacd_extract_control: SacdExtractControl,
     pub dff_remux_control: DffRemuxControl,
     pub album_dr_control: AlbumDrControl,
+    pub integrity_cancel: Arc<std::sync::atomic::AtomicBool>,
     pub dedup_cancel: crate::audio::full_dedup::DedupScanCancelToken,
 }
 
@@ -353,6 +354,7 @@ impl AppCore {
             sacd_extract_control: SacdExtractControl::new(),
             dff_remux_control: DffRemuxControl::new(),
             album_dr_control: AlbumDrControl::new(),
+            integrity_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             dedup_cancel: crate::audio::full_dedup::DedupScanCancelToken::new(),
         })
     }
@@ -1653,6 +1655,74 @@ impl AppCore {
                 self.runtime
                     .block_on(self.pc_home.sync_journal_with_pc(&dev_name))
             }
+            "pc_home_get_lyrics" => {
+                let track_id = req_str(&args, &["trackId", "id"])?;
+                self.runtime
+                    .block_on(self.pc_home.fetch_remote_lyrics(&track_id))
+            }
+            "pc_home_get_booklet" => {
+                let album_id = req_str(&args, &["albumId", "id"])?;
+                self.runtime
+                    .block_on(self.pc_home.fetch_remote_booklet_manifest(&album_id))
+            }
+            "pc_home_fetch_booklet_file" => {
+                let album_id = req_str(&args, &["albumId", "id"])?;
+                let index = opt_u64(&args, &["index"]).unwrap_or(0) as usize;
+                let file_name = opt_str(&args, &["fileName", "name"])
+                    .unwrap_or_else(|| format!("booklet_{index}.pdf"));
+                self.runtime.block_on(self.pc_home.download_remote_booklet_file(
+                    &album_id,
+                    index,
+                    &file_name,
+                    &self.cache_dir,
+                ))
+            }
+            "library_list_smart_collections" => {
+                let items = self
+                    .db
+                    .list_smart_collections()
+                    .map_err(AppError::Database)?;
+                to_json(items)
+            }
+            "library_query_smart_collection" => {
+                let id = opt_str(&args, &["id", "collectionId"]);
+                let rules: Option<crate::models::SmartCollectionRule> = args
+                    .get("rules")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok());
+                let (albums, tracks) = self
+                    .db
+                    .query_smart_collection(id.as_deref(), rules.as_ref())
+                    .map_err(AppError::Database)?;
+                Ok(json!({
+                    "albums": albums,
+                    "tracks": tracks,
+                }))
+            }
+            "library_save_smart_collection" => {
+                let id = opt_str(&args, &["id", "collectionId"]);
+                let name = req_str(&args, &["name"])?;
+                let rules: crate::models::SmartCollectionRule = args
+                    .get("rules")
+                    .cloned()
+                    .ok_or_else(|| AppError::InvalidInput("缺少 rules 参数".to_string()))
+                    .and_then(|v| {
+                        serde_json::from_value(v)
+                            .map_err(|e| AppError::InvalidInput(format!("无效专题规则: {e}")))
+                    })?;
+                let saved_id = self
+                    .db
+                    .save_smart_collection(id.as_deref(), &name, &rules)
+                    .map_err(AppError::Database)?;
+                Ok(json!({ "ok": true, "id": saved_id }))
+            }
+            "library_delete_smart_collection" => {
+                let id = req_str(&args, &["id", "collectionId"])?;
+                let deleted = self
+                    .db
+                    .delete_smart_collection(&id)
+                    .map_err(AppError::Database)?;
+                Ok(json!({ "ok": true, "deleted": deleted }))
+            }
 
             // ================================================================
             // 8. Offline Read-Only Forensic Analysis (`forensic_*`)
@@ -1712,7 +1782,57 @@ impl AppCore {
                 let report = measure_album_dr(&album, &tracks, &self.album_dr_control, move |evt| {
                     emit_event(sink.as_ref(), ALBUM_DR_PROGRESS_EVENT, &evt);
                 })?;
+                if report.official_album_dr > 0 {
+                    let _ = self
+                        .db
+                        .set_album_official_dr(&album.id, report.official_album_dr);
+                }
                 to_json(report)
+            }
+            "forensic_verify_track_integrity" => {
+                let file_path = req_str(&args, &["filePath", "path"])?;
+                let track_no = opt_u64(&args, &["trackNo"]).map(|n| n as u32);
+                let album_folder = opt_str(&args, &["albumFolder", "folderPath"]);
+                self.integrity_cancel
+                    .store(false, std::sync::atomic::Ordering::Release);
+                let report = crate::forensic::verify_track_integrity(
+                    &file_path,
+                    track_no,
+                    album_folder.as_deref(),
+                    &self.integrity_cancel,
+                )?;
+                to_json(report)
+            }
+            "forensic_verify_album_integrity" => {
+                let album_id = req_str(&args, &["albumId", "id"])?;
+                self.integrity_cancel
+                    .store(false, std::sync::atomic::Ordering::Release);
+                let sink = Arc::clone(&self.event_sink);
+                let aid_for_evt = album_id.clone();
+                let report = crate::forensic::verify_album_integrity(
+                    &self.db,
+                    &album_id,
+                    &self.integrity_cancel,
+                    move |done, total, current_track| {
+                        emit_event(
+                            sink.as_ref(),
+                            crate::forensic::FORENSIC_INTEGRITY_PROGRESS_EVENT,
+                            &json!({
+                                "albumId": aid_for_evt,
+                                "done": done,
+                                "total": total,
+                                "currentTrack": current_track,
+                                "running": done < total,
+                            }),
+                        );
+                    },
+                )?;
+                to_json(report)
+            }
+            "forensic_cancel_integrity" => {
+                self.integrity_cancel
+                    .store(true, std::sync::atomic::Ordering::Release);
+                Ok(json!({ "cancelled": true }))
             }
             "forensic_cancel_album_dr" => {
                 self.album_dr_control.cancel();
@@ -1852,6 +1972,43 @@ impl AppCore {
                         assets.plain_lyrics = plain;
                         assets.lyric_source = Some("onlineCache".to_string());
                         assets.can_save_lrc_to_album = album_folder.is_some();
+                    } else if file_path.starts_with("http://")
+                        || file_path.starts_with("https://")
+                        || track_id.starts_with("pc:")
+                    {
+                        let remote_tid = track_id
+                            .strip_prefix("pc:")
+                            .map(str::to_string)
+                            .or_else(|| {
+                                file_path.split('?').nth(1).and_then(|q| {
+                                    q.split('&').find_map(|kv| {
+                                        let (k, v) = kv.split_once('=')?;
+                                        if k == "trackId" || k == "id" {
+                                            urlencoding::decode(v).ok().map(|c| c.into_owned())
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                })
+                            });
+                        if let Some(rtid) = remote_tid.filter(|s| !s.trim().is_empty()) {
+                            if let Ok(val) = self.runtime.block_on(self.pc_home.fetch_remote_lyrics(&rtid)) {
+                                if let Some(arr) = val.get("syncedLyrics").cloned() {
+                                    if let Ok(lines) = serde_json::from_value::<Vec<crate::models::LyricLine>>(arr) {
+                                        if !lines.is_empty() {
+                                            assets.synced_lyrics = lines;
+                                            assets.lyric_source = Some("pcRemote".to_string());
+                                        }
+                                    }
+                                }
+                                if assets.synced_lyrics.is_empty() {
+                                    if let Some(plain) = val.get("plainLyrics").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                                        assets.plain_lyrics = Some(plain.to_string());
+                                        assets.lyric_source = Some("pcRemote".to_string());
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 let offset_key = if !track_id.is_empty() {
@@ -5966,7 +6123,7 @@ mod wave2_hub_tests {
         .unwrap();
 
         let core = AppCore::new_in_memory(files_dir, cache_dir, Arc::new(NoopEventSink)).unwrap();
-        assert_eq!(crate::ecosystem::updater::CURRENT_APP_VERSION, "11.0.0");
+        assert_eq!(crate::ecosystem::updater::CURRENT_APP_VERSION, "12.0.0");
 
         let expanded: Vec<LocalTrack> = serde_json::from_value(
             core.dispatch_command(

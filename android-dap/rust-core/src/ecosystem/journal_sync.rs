@@ -37,6 +37,8 @@ pub struct JournalTrackRef {
     #[serde(default)]
     pub file_name: String,
     #[serde(default)]
+    pub relative_hint: String,
+    #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub artist: String,
@@ -55,18 +57,30 @@ const fn default_disc_one() -> u32 {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JournalAlbumRef {
-    #[serde(default)]
+    #[serde(
+        rename = "albumLeaf",
+        alias = "folderLeaf",
+        alias = "folder_leaf",
+        alias = "album_leaf",
+        default
+    )]
     pub folder_leaf: String,
+    #[serde(default)]
+    pub relative_hint: String,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub artist: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub official_dr: Option<u8>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JournalPlaylistEntry {
     pub name: String,
+    #[serde(default)]
+    pub created_at: i64,
     #[serde(default)]
     pub tracks: Vec<JournalTrackRef>,
 }
@@ -93,6 +107,8 @@ pub struct JournalAlbumStatEntry {
     pub play_count: u32,
     #[serde(default)]
     pub last_played_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub official_dr: Option<u8>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -115,6 +131,8 @@ pub struct ListeningJournalBundle {
     #[serde(default)]
     pub device_name: String,
     #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
     pub favorite_tracks: Vec<JournalTrackRef>,
     #[serde(default)]
     pub favorite_albums: Vec<JournalAlbumRef>,
@@ -126,6 +144,8 @@ pub struct ListeningJournalBundle {
     pub album_play_stats: Vec<JournalAlbumStatEntry>,
     #[serde(default)]
     pub lyric_offsets: Vec<JournalLyricOffsetEntry>,
+    #[serde(default)]
+    pub album_drs: Vec<JournalAlbumRef>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -139,6 +159,8 @@ pub struct JournalMergeSummary {
     pub merged_play_stats: usize,
     pub merged_album_stats: usize,
     pub merged_lyric_offsets: usize,
+    #[serde(default)]
+    pub merged_album_drs: usize,
     pub unmatched_count: usize,
 }
 
@@ -168,7 +190,7 @@ fn path_leaf_and_parent(raw_path: &str) -> (String, String) {
     (parent_leaf, fname)
 }
 
-fn album_to_ref(alb: &LocalAlbum) -> JournalAlbumRef {
+fn album_to_ref(alb: &LocalAlbum, official_dr: Option<u8>) -> JournalAlbumRef {
     let folder_leaf = Path::new(&alb.folder_path)
         .file_name()
         .and_then(|n| n.to_str())
@@ -176,17 +198,25 @@ fn album_to_ref(alb: &LocalAlbum) -> JournalAlbumRef {
         .trim()
         .to_string();
     JournalAlbumRef {
-        folder_leaf,
+        folder_leaf: folder_leaf.clone(),
+        relative_hint: folder_leaf,
         title: alb.title.clone(),
         artist: alb.artist.clone(),
+        official_dr: official_dr.filter(|&d| d > 0),
     }
 }
 
 fn track_to_ref(tr: &LocalTrack, album_title: &str) -> JournalTrackRef {
     let (album_leaf, file_name) = path_leaf_and_parent(&tr.file_path);
+    let relative_hint = if !album_leaf.is_empty() && !file_name.is_empty() {
+        format!("{album_leaf}/{file_name}")
+    } else {
+        file_name.clone()
+    };
     JournalTrackRef {
         album_leaf,
         file_name,
+        relative_hint,
         title: tr.title.clone(),
         artist: tr.artist.clone(),
         album: album_title.to_string(),
@@ -201,6 +231,7 @@ pub fn export_listening_journal(
     device_name: &str,
 ) -> AppResult<ListeningJournalBundle> {
     let albums = db.list_local_albums(None, None, false)?;
+    let dr_by_album = db.list_album_official_drs().unwrap_or_default();
     let mut album_by_id: HashMap<String, LocalAlbum> = HashMap::with_capacity(albums.len());
     let mut track_by_id: HashMap<String, LocalTrack> = HashMap::new();
     let mut track_by_file_lower: HashMap<String, LocalTrack> = HashMap::new();
@@ -225,7 +256,15 @@ pub fn export_listening_journal(
     let favorite_albums: Vec<JournalAlbumRef> = album_by_id
         .values()
         .filter(|a| a.is_favorite)
-        .map(album_to_ref)
+        .map(|a| album_to_ref(a, dr_by_album.get(&a.id).copied()))
+        .collect();
+
+    let album_drs: Vec<JournalAlbumRef> = album_by_id
+        .values()
+        .filter_map(|a| {
+            let dr = dr_by_album.get(&a.id).copied().filter(|&d| d > 0)?;
+            Some(album_to_ref(a, Some(dr)))
+        })
         .collect();
 
     let favorite_tracks: Vec<JournalTrackRef> = db
@@ -255,6 +294,7 @@ pub fn export_listening_journal(
             .collect();
         playlists.push(JournalPlaylistEntry {
             name: pl.name,
+            created_at: pl.created_at,
             tracks: refs,
         });
     }
@@ -281,6 +321,7 @@ pub fn export_listening_journal(
                     JournalTrackRef {
                         album_leaf,
                         file_name,
+                        relative_hint: String::new(),
                         title: st.title.clone(),
                         artist: st.artist.clone(),
                         album: st.album_title.clone(),
@@ -304,10 +345,12 @@ pub fn export_listening_journal(
         .into_iter()
         .filter_map(|st| {
             let alb = album_by_id.get(&st.album_id)?;
+            let dr = dr_by_album.get(&alb.id).copied().filter(|&d| d > 0);
             Some(JournalAlbumStatEntry {
-                album: album_to_ref(alb),
+                album: album_to_ref(alb, dr),
                 play_count: st.play_count,
                 last_played_at: st.last_played_at,
+                official_dr: dr,
             })
         })
         .collect();
@@ -340,12 +383,14 @@ pub fn export_listening_journal(
         format_version: JOURNAL_FORMAT_VERSION,
         exported_at: Utc::now().timestamp(),
         device_name: device_name.trim().to_string(),
+        device_id: String::new(),
         favorite_tracks,
         favorite_albums,
         playlists,
         track_play_stats,
         album_play_stats,
         lyric_offsets,
+        album_drs,
     })
 }
 
@@ -372,7 +417,7 @@ impl LocalJournalMatcher {
 
         for alb in albums {
             album_titles.insert(alb.id.clone(), alb.title.clone());
-            let aref = album_to_ref(&alb);
+            let aref = album_to_ref(&alb, None);
             let leaf_k = aref.folder_leaf.to_ascii_lowercase();
             if !leaf_k.is_empty() {
                 album_by_leaf.entry(leaf_k).or_insert_with(|| alb.id.clone());
@@ -505,13 +550,25 @@ pub fn merge_listening_journal(
 
     let mut fav_album_ids: Vec<String> = Vec::new();
     let mut seen_fav_a = HashSet::new();
+    let mut album_dr_map: HashMap<String, u8> = HashMap::new();
     for aref in &incoming.favorite_albums {
         if let Some(aid) = matcher.resolve_album_id(aref) {
+            if let Some(dr) = aref.official_dr.filter(|&d| d > 0) {
+                album_dr_map.insert(aid.clone(), dr.clamp(1, 30));
+            }
             if seen_fav_a.insert(aid.clone()) {
                 fav_album_ids.push(aid);
             }
         } else {
             unmatched_count += 1;
+        }
+    }
+
+    for aref in &incoming.album_drs {
+        if let Some(dr) = aref.official_dr.filter(|&d| d > 0) {
+            if let Some(aid) = matcher.resolve_album_id(aref) {
+                album_dr_map.insert(aid, dr.clamp(1, 30));
+            }
         }
     }
 
@@ -564,6 +621,9 @@ pub fn merge_listening_journal(
     let mut album_stats_to_merge: Vec<AlbumPlayStat> = Vec::new();
     for entry in &incoming.album_play_stats {
         if let Some(aid) = matcher.resolve_album_id(&entry.album) {
+            if let Some(dr) = entry.official_dr.or(entry.album.official_dr).filter(|&d| d > 0) {
+                album_dr_map.insert(aid.clone(), dr.clamp(1, 30));
+            }
             album_stats_to_merge.push(AlbumPlayStat {
                 album_id: aid,
                 play_count: entry.play_count,
@@ -597,6 +657,7 @@ pub fn merge_listening_journal(
         track_play_stats: track_stats_to_merge,
         album_play_stats: album_stats_to_merge,
         lyric_offsets: lyric_offsets_to_merge,
+        album_official_drs: album_dr_map.into_iter().collect(),
     };
 
     let mut summary = db

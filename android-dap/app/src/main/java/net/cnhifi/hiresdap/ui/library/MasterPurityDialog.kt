@@ -40,6 +40,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -69,11 +70,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import net.cnhifi.hiresdap.state.AlbumDrReport
+import net.cnhifi.hiresdap.state.AlbumIntegrityReport
 import net.cnhifi.hiresdap.state.AppViewModel
 import net.cnhifi.hiresdap.state.MasterPurityReport
 import net.cnhifi.hiresdap.state.PurityUiState
 import net.cnhifi.hiresdap.state.RipLogEntry
 import net.cnhifi.hiresdap.state.ToastTone
+import net.cnhifi.hiresdap.state.TrackIntegrityReport
 import net.cnhifi.hiresdap.state.UltrasonicSpectrumReport
 import net.cnhifi.hiresdap.ui.components.BadgeTone
 import net.cnhifi.hiresdap.ui.components.SpecBadgePill
@@ -130,6 +133,11 @@ fun MasterPurityDialog(
         onExportAlbumDr = { folder, albumId, text ->
             viewModel.exportAlbumDrReportTxt(folder, albumId, text)
         },
+        onVerifyTrackIntegrity = { filePath, trackNo, folderPath ->
+            viewModel.verifyTrackIntegrity(filePath, trackNo, folderPath)
+        },
+        onVerifyAlbumIntegrity = { albumId -> viewModel.verifyAlbumIntegrity(albumId) },
+        onCancelIntegrity = viewModel::cancelIntegrityVerification,
         onCopiedToast = { viewModel.pushToast("已复制整专 DR 报告", ToastTone.SUCCESS) },
     )
 }
@@ -141,6 +149,9 @@ fun MasterPurityDialogContent(
     onStartAlbumDr: (String) -> Unit = {},
     onCancelAlbumDr: () -> Unit = {},
     onExportAlbumDr: (folderPath: String, albumId: String, reportText: String) -> Unit = { _, _, _ -> },
+    onVerifyTrackIntegrity: (filePath: String, trackNo: Int, folderPath: String) -> Unit = { _, _, _ -> },
+    onVerifyAlbumIntegrity: (String) -> Unit = {},
+    onCancelIntegrity: () -> Unit = {},
     onCopiedToast: () -> Unit = {},
 ) {
     val subtitle = state.trackTitle.trim().ifEmpty {
@@ -151,9 +162,19 @@ fun MasterPurityDialogContent(
             when (state.initialTab) {
                 "riplog" -> "riplog"
                 "album_dr" -> "album_dr"
+                "integrity" -> "integrity"
                 else -> "purity"
             },
         )
+    }
+    LaunchedEffect(activeTab, state.filePath) {
+        if (activeTab == "integrity" &&
+            state.trackIntegrityReport == null &&
+            !state.trackIntegrityLoading &&
+            state.filePath.isNotBlank()
+        ) {
+            onVerifyTrackIntegrity(state.filePath, 0, state.folderPath)
+        }
     }
     var selectedLogIdx by remember(state.filePath, state.ripLogs.size) { mutableIntStateOf(0) }
     val clipboardManager = LocalClipboardManager.current
@@ -233,23 +254,23 @@ fun MasterPurityDialogContent(
 
                 HorizontalDivider(thickness = 0.75.dp, color = DapColors.border)
 
-                // Compact 3-Tab Switcher: 频谱与位深 | 整专 DR | 抓轨日志
+                // Compact 4-Tab Switcher: 频谱与位深 | 完整性校验 | 整专 DR | 抓轨日志
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(DapColors.bg)
+                        .horizontalScroll(rememberScrollState())
                         .padding(horizontal = 14.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     val puritySelected = activeTab == "purity"
+                    val integritySelected = activeTab == "integrity"
                     val albumDrSelected = activeTab == "album_dr"
                     val ripLogSelected = activeTab == "riplog"
                     val logCountSuffix = if (state.ripLogs.isNotEmpty()) " (${state.ripLogs.size})" else ""
                     Surface(
                         onClick = { activeTab = "purity" },
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 38.dp),
+                        modifier = Modifier.heightIn(min = 38.dp),
                         shape = RoundedCornerShape(8.dp),
                         color = if (puritySelected) DapColors.goldMuted else DapColors.surface,
                         border = BorderStroke(
@@ -257,12 +278,38 @@ fun MasterPurityDialogContent(
                             if (puritySelected) DapColors.gold.copy(alpha = 0.55f) else DapColors.border,
                         ),
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
                             Text(
                                 text = "频谱与位深",
                                 color = if (puritySelected) DapColors.gold else DapColors.textSecondary,
-                                fontSize = 12.sp,
+                                fontSize = 11.sp,
                                 fontWeight = if (puritySelected) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                    Surface(
+                        onClick = { activeTab = "integrity" },
+                        modifier = Modifier.heightIn(min = 38.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (integritySelected) DapColors.goldMuted else DapColors.surface,
+                        border = BorderStroke(
+                            0.75.dp,
+                            if (integritySelected) DapColors.gold.copy(alpha = 0.55f) else DapColors.border,
+                        ),
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "完整性校验",
+                                color = if (integritySelected) DapColors.gold else DapColors.textSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = if (integritySelected) FontWeight.SemiBold else FontWeight.Medium,
                                 maxLines = 1,
                             )
                         }
@@ -274,9 +321,7 @@ fun MasterPurityDialogContent(
                                 onStartAlbumDr(state.albumId)
                             }
                         },
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 38.dp),
+                        modifier = Modifier.heightIn(min = 38.dp),
                         shape = RoundedCornerShape(8.dp),
                         color = if (albumDrSelected) DapColors.goldMuted else DapColors.surface,
                         border = BorderStroke(
@@ -284,11 +329,14 @@ fun MasterPurityDialogContent(
                             if (albumDrSelected) DapColors.gold.copy(alpha = 0.55f) else DapColors.border,
                         ),
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
                             Text(
                                 text = "整专 DR",
                                 color = if (albumDrSelected) DapColors.gold else DapColors.textSecondary,
-                                fontSize = 12.sp,
+                                fontSize = 11.sp,
                                 fontWeight = if (albumDrSelected) FontWeight.SemiBold else FontWeight.Medium,
                                 maxLines = 1,
                             )
@@ -296,9 +344,7 @@ fun MasterPurityDialogContent(
                     }
                     Surface(
                         onClick = { activeTab = "riplog" },
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 38.dp),
+                        modifier = Modifier.heightIn(min = 38.dp),
                         shape = RoundedCornerShape(8.dp),
                         color = if (ripLogSelected) DapColors.goldMuted else DapColors.surface,
                         border = BorderStroke(
@@ -306,11 +352,14 @@ fun MasterPurityDialogContent(
                             if (ripLogSelected) DapColors.gold.copy(alpha = 0.55f) else DapColors.border,
                         ),
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
                             Text(
                                 text = "抓轨日志$logCountSuffix",
                                 color = if (ripLogSelected) DapColors.gold else DapColors.textSecondary,
-                                fontSize = 12.sp,
+                                fontSize = 11.sp,
                                 fontWeight = if (ripLogSelected) FontWeight.SemiBold else FontWeight.Medium,
                                 maxLines = 1,
                                 style = TextStyle(fontFeatureSettings = TABULAR_NUMS_FEATURE),
@@ -336,6 +385,21 @@ fun MasterPurityDialogContent(
                             logs = state.ripLogs,
                             selectedIndex = selectedLogIdx.coerceIn(0, (state.ripLogs.size - 1).coerceAtLeast(0)),
                             onSelectIndex = { selectedLogIdx = it },
+                        )
+                    } else if (activeTab == "integrity") {
+                        IntegrityVerifierTabContent(
+                            state = state,
+                            onVerifyTrack = {
+                                if (state.filePath.isNotBlank()) {
+                                    onVerifyTrackIntegrity(state.filePath, 0, state.folderPath)
+                                }
+                            },
+                            onVerifyAlbum = {
+                                if (state.albumId.isNotBlank()) {
+                                    onVerifyAlbumIntegrity(state.albumId)
+                                }
+                            },
+                            onCancelAlbum = onCancelIntegrity,
                         )
                     } else if (activeTab == "album_dr") {
                         AlbumDrViewerBody(
@@ -404,6 +468,389 @@ fun MasterPurityDialogContent(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun IntegrityVerifierTabContent(
+    state: PurityUiState,
+    onVerifyTrack: () -> Unit,
+    onVerifyAlbum: () -> Unit,
+    onCancelAlbum: () -> Unit,
+) {
+    val trackRep: TrackIntegrityReport? = state.trackIntegrityReport
+    val albumRep: AlbumIntegrityReport? = state.albumIntegrityReport
+
+    // Action row: Re-verify single track + Whole-album batch check
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Surface(
+            onClick = onVerifyTrack,
+            enabled = !state.trackIntegrityLoading && state.filePath.isNotBlank(),
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 44.dp),
+            shape = RoundedCornerShape(8.dp),
+            color = DapColors.elevated,
+            border = BorderStroke(0.75.dp, DapColors.border),
+        ) {
+            Box(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = if (state.trackIntegrityLoading) "校验中..." else "单曲 MD5 / CRC 校验",
+                    color = DapColors.textPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                )
+            }
+        }
+        if (state.albumId.isNotBlank()) {
+            Surface(
+                onClick = onVerifyAlbum,
+                enabled = !state.albumIntegrityLoading,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 44.dp),
+                shape = RoundedCornerShape(8.dp),
+                color = DapColors.goldMuted,
+                border = BorderStroke(0.75.dp, DapColors.gold.copy(alpha = 0.55f)),
+            ) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (state.albumIntegrityLoading) "体检中..." else "整专逐轨体检",
+                        color = DapColors.gold,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+
+    if (!state.integrityError.isNullOrBlank()) {
+        PurityErrorCard(error = state.integrityError)
+    }
+
+    if (state.trackIntegrityLoading) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            color = DapColors.bg,
+            border = BorderStroke(0.75.dp, DapColors.border),
+        ) {
+            Row(
+                modifier = Modifier.padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    color = DapColors.gold,
+                    strokeWidth = 2.dp,
+                )
+                Text(
+                    text = "正在逐帧解码并比对无损流 MD5 与抓轨 CRC32...",
+                    color = DapColors.textSecondary,
+                    fontSize = 12.sp,
+                )
+            }
+        }
+    } else if (trackRep != null) {
+        val statusTone = when (trackRep.status) {
+            "md5_match" -> BadgeTone.EMERALD
+            "clean_decode" -> BadgeTone.GOLD
+            "md5_mismatch", "decode_error", "truncated" -> BadgeTone.DANGER
+            else -> BadgeTone.NEUTRAL
+        }
+        val statusColor = when (statusTone) {
+            BadgeTone.EMERALD -> DapColors.emerald
+            BadgeTone.GOLD -> DapColors.gold
+            BadgeTone.DANGER -> DapColors.danger
+            else -> DapColors.textSecondary
+        }
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            color = DapColors.bg,
+            border = BorderStroke(0.75.dp, statusColor.copy(alpha = 0.45f)),
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = trackRep.verdict.ifBlank { trackRep.status },
+                        color = statusColor,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    SpecBadgePill(
+                        text = trackRep.container.ifBlank { "LOSSLESS" },
+                        tone = statusTone,
+                        compact = true,
+                    )
+                }
+
+                if (trackRep.detail.isNotBlank()) {
+                    Text(
+                        text = trackRep.detail,
+                        color = DapColors.textSecondary,
+                        fontSize = 11.sp,
+                    )
+                }
+
+                HorizontalDivider(thickness = 0.5.dp, color = DapColors.borderSubtle)
+
+                val frameLine = if (trackRep.declaredFrames > 0L) {
+                    "${trackRep.decodedFrames} / ${trackRep.declaredFrames} 帧 · 损坏包 ${trackRep.corruptPackets}"
+                } else {
+                    "${trackRep.decodedFrames} 帧 · 损坏包 ${trackRep.corruptPackets}"
+                }
+                IntegrityKeyValueRow("解码帧数", frameLine)
+                if (!trackRep.embeddedMd5.isNullOrBlank()) {
+                    IntegrityKeyValueRow("头签名 MD5", trackRep.embeddedMd5)
+                }
+                if (!trackRep.computedMd5.isNullOrBlank()) {
+                    IntegrityKeyValueRow("实测流 MD5", trackRep.computedMd5)
+                }
+                if (trackRep.computedCrc32.isNotBlank()) {
+                    IntegrityKeyValueRow("PCM CRC32", trackRep.computedCrc32)
+                }
+                if (trackRep.computedCrc32NoNulls.isNotBlank()) {
+                    IntegrityKeyValueRow("去静音 CRC", trackRep.computedCrc32NoNulls)
+                }
+                val ripLabel = trackRep.ripCrcLabel.ifBlank {
+                    when (trackRep.ripCrcStatus) {
+                        "match" -> "抓轨日志 CRC 吻合"
+                        "mismatch" -> "抓轨日志 CRC 不一致"
+                        else -> "未检测到同目录 EAC / XLD 抓轨日志"
+                    }
+                }
+                val ripValue = if (!trackRep.expectedRipCrc.isNullOrBlank()) {
+                    "$ripLabel (${trackRep.expectedRipCrc})"
+                } else {
+                    ripLabel
+                }
+                IntegrityKeyValueRow(
+                    label = "抓轨日志",
+                    value = ripValue,
+                    valueColor = when (trackRep.ripCrcStatus) {
+                        "match" -> DapColors.emerald
+                        "mismatch" -> DapColors.danger
+                        else -> DapColors.textSecondary
+                    },
+                )
+            }
+        }
+    }
+
+    // Whole-album integrity progress or report
+    if (state.albumIntegrityLoading) {
+        val done = state.albumIntegrityProgress.done
+        val total = state.albumIntegrityProgress.total.coerceAtLeast(1)
+        val frac = (done.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            color = DapColors.bg,
+            border = BorderStroke(0.75.dp, DapColors.border),
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "正在执行整专逐轨无损校验",
+                        color = DapColors.textPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "$done / ${state.albumIntegrityProgress.total}",
+                        color = DapColors.gold,
+                        fontSize = 12.sp,
+                        style = DapTypography.tabularClock.copy(fontSize = 12.sp),
+                    )
+                }
+                LinearProgressIndicator(
+                    progress = { frac },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(3.dp)),
+                    color = DapColors.gold,
+                    trackColor = DapColors.elevated,
+                )
+                if (state.albumIntegrityProgress.currentTrack.isNotBlank()) {
+                    Text(
+                        text = state.albumIntegrityProgress.currentTrack,
+                        color = DapColors.textSecondary,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    Surface(
+                        onClick = onCancelAlbum,
+                        modifier = Modifier.heightIn(min = 38.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        color = DapColors.elevated,
+                        border = BorderStroke(0.75.dp, DapColors.border),
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("取消", color = DapColors.amber, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+            }
+        }
+    } else if (albumRep != null) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            color = DapColors.bg,
+            border = BorderStroke(
+                0.75.dp,
+                if (albumRep.failedCount == 0) DapColors.emerald.copy(alpha = 0.45f) else DapColors.danger.copy(alpha = 0.55f),
+            ),
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = albumRep.albumTitle.ifBlank { "整专无损校验汇总" },
+                        color = DapColors.textPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = "${albumRep.verifiedCount + albumRep.cleanDecodeCount}/${albumRep.totalTracks} 通过",
+                        color = if (albumRep.failedCount == 0) DapColors.emerald else DapColors.danger,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        style = DapTypography.tabularClock.copy(fontSize = 12.sp),
+                    )
+                }
+                Text(
+                    text = "MD5 吻合 ${albumRep.verifiedCount} · 完整解码 ${albumRep.cleanDecodeCount} · 日志吻合 ${albumRep.ripCrcMatchedCount} · 异常 ${albumRep.failedCount}",
+                    color = DapColors.textSecondary,
+                    fontSize = 11.sp,
+                    style = DapTypography.tabularClock.copy(fontSize = 11.sp),
+                )
+                HorizontalDivider(thickness = 0.5.dp, color = DapColors.borderSubtle)
+                albumRep.tracks.forEachIndexed { idx, row ->
+                    val rowColor = when (row.status) {
+                        "md5_match" -> DapColors.emerald
+                        "clean_decode" -> DapColors.gold
+                        "md5_mismatch", "decode_error", "truncated" -> DapColors.danger
+                        else -> DapColors.textMuted
+                    }
+                    val badgeText = when (row.status) {
+                        "md5_match" -> "MD5 通过"
+                        "clean_decode" -> "解码无损"
+                        "md5_mismatch" -> "MD5 异常"
+                        "truncated" -> "帧截断"
+                        "decode_error" -> "解码错误"
+                        else -> row.status
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = String.format(Locale.US, "%02d %s", if (row.trackNo > 0) row.trackNo else idx + 1, row.title.ifBlank { extractPurityFileName(row.filePath) }),
+                            color = DapColors.textPrimary,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = badgeText,
+                            color = rowColor,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            style = DapTypography.tabularClock.copy(fontSize = 11.sp),
+                        )
+                    }
+                    if (idx < albumRep.tracks.lastIndex) {
+                        HorizontalDivider(thickness = 0.5.dp, color = DapColors.borderSubtle)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun IntegrityKeyValueRow(
+    label: String,
+    value: String,
+    valueColor: Color = DapColors.textPrimary,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Top,
+    ) {
+        Text(
+            text = label,
+            color = DapColors.textMuted,
+            fontSize = 11.sp,
+            modifier = Modifier.width(82.dp),
+        )
+        Text(
+            text = value,
+            color = valueColor,
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace,
+            style = TextStyle(fontFeatureSettings = TABULAR_NUMS_FEATURE),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
     }
 }
 

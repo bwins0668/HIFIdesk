@@ -47,9 +47,9 @@ pub const DISCOVER_PROBE_MAGIC: &str = "HIRESDESK_DISCOVER_V1";
 /// Unauthenticated UDP discovery reply magic returned by Android DAP (NEVER contains `pairingPin`).
 pub const DISCOVER_REPLY_MAGIC: &str = "HIRESDESK_DAP_V1";
 
-/// Wireless Direct protocol version (`v6` adds `/api/transport`, `/api/playback/pause`, enriched
-/// `/api/now-playing`, uncompressed SACD ISO virtual `.dsf` streaming, and `/api/journal/sync`).
-pub const LAN_PROTOCOL_VERSION: u32 = 6;
+/// Wireless Direct protocol version (`v7` adds `/api/lyrics`, `/api/booklet`, and
+/// `/api/booklet/file` HTTP 200/206 Range streaming for `HiRes Remote` v2 couch companion).
+pub const LAN_PROTOCOL_VERSION: u32 = 7;
 
 /// Event topic emitted whenever a remote peer hands off playback (`POST /api/handoff`).
 pub const PLAYBACK_HANDOFF_RECEIVED_EVENT: &str = "playback:handoff-received";
@@ -2321,6 +2321,157 @@ async fn write_416_range_not_satisfiable(stream: &mut TcpStream, total_len: u64)
     Ok(())
 }
 
+fn booklet_mime_from_ext(ext: &str) -> Option<(&'static str, &'static str)> {
+    match ext {
+        "pdf" => Some(("pdf", "application/pdf")),
+        "jpg" | "jpeg" => Some(("image", "image/jpeg")),
+        "png" => Some(("image", "image/png")),
+        "webp" => Some(("image", "image/webp")),
+        _ => None,
+    }
+}
+
+/// Deterministic sorted booklet manifest for a single local album directory (PDFs first, then images).
+/// Strictly bounded to the album root + standard booklet subdirectories (depth <= 2).
+fn enumerate_album_booklet_files(
+    folder: &Path,
+) -> Vec<(PathBuf, String, &'static str, &'static str, u64)> {
+    if !folder.is_dir() {
+        return Vec::new();
+    }
+    let mut dirs = vec![folder.to_path_buf()];
+    if let Ok(rd) = std::fs::read_dir(folder) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    let low = name.to_ascii_lowercase();
+                    if matches!(
+                        low.as_str(),
+                        "scans" | "scan" | "booklet" | "booklets" | "artwork" | "covers" | "cover" | "images" | "art"
+                    ) {
+                        dirs.push(p);
+                    }
+                }
+            }
+        }
+    }
+    let mut items: Vec<(PathBuf, String, &'static str, &'static str, u64)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for d in dirs {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if fname.starts_with('.') || fname.starts_with("._") {
+                continue;
+            }
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let Some((kind, mime)) = booklet_mime_from_ext(&ext) else {
+                continue;
+            };
+            let Ok(meta) = std::fs::metadata(&p) else {
+                continue;
+            };
+            let len = meta.len();
+            if len == 0 || len > 64 * 1024 * 1024 {
+                continue;
+            }
+            let key = p.to_string_lossy().to_ascii_lowercase();
+            let fname_owned = fname.to_string();
+            if seen.insert(key) {
+                items.push((p, fname_owned, kind, mime, len));
+            }
+        }
+    }
+    items.sort_by(|a, b| {
+        let rank = |k: &str| if k == "pdf" { 0u8 } else { 1u8 };
+        rank(a.2)
+            .cmp(&rank(b.2))
+            .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    items.truncate(48);
+    items
+}
+
+async fn stream_booklet_file_with_range(
+    stream: &mut TcpStream,
+    phys_path: &Path,
+    mime: &str,
+    range_hdr: Option<&str>,
+    head_only: bool,
+) -> AppResult<()> {
+    let meta = fs::metadata(phys_path).await?;
+    let total_len = meta.len();
+
+    let (status_line, start, end, content_range_hdr) = match parse_http_byte_range(range_hdr, total_len) {
+        ByteRangeOutcome::Unsatisfiable => {
+            return write_416_range_not_satisfiable(stream, total_len).await;
+        }
+        ByteRangeOutcome::Full => (
+            "200 OK",
+            0u64,
+            total_len.saturating_sub(1),
+            String::new(),
+        ),
+        ByteRangeOutcome::Partial { start, end } => (
+            "206 Partial Content",
+            start,
+            end,
+            format!("Content-Range: bytes {start}-{end}/{total_len}\r\n"),
+        ),
+    };
+
+    let send_len = if total_len == 0 {
+        0
+    } else {
+        end.saturating_sub(start).saturating_add(1)
+    };
+
+    let header = format!(
+        "HTTP/1.1 {status_line}\r\n\
+         Content-Type: {mime}\r\n\
+         Content-Length: {send_len}\r\n\
+         Accept-Ranges: bytes\r\n\
+         {content_range_hdr}\
+         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Expose-Headers: Accept-Ranges, Content-Range, Content-Length\r\n\
+         Connection: close\r\n\r\n"
+    );
+    write_all_with_timeout(stream, header.as_bytes()).await?;
+
+    if !head_only && send_len > 0 {
+        let mut file = File::open(phys_path).await?;
+        if start > 0 {
+            file.seek(SeekFrom::Start(start)).await?;
+        }
+        let mut remaining = send_len;
+        let mut buf = vec![0u8; 64 * 1024];
+        while remaining > 0 {
+            let want = (remaining as usize).min(buf.len());
+            let n = file.read(&mut buf[..want]).await?;
+            if n == 0 {
+                break;
+            }
+            write_all_with_timeout(stream, &buf[..n]).await?;
+            remaining -= n as u64;
+        }
+    }
+    Ok(())
+}
+
 async fn stream_physical_audio_file(
     stream: &mut TcpStream,
     phys_path: &Path,
@@ -3625,6 +3776,231 @@ async fn handle_http_connection(
             }
         }
 
+        ("GET", "/api/lyrics") => {
+            let Some(db_for_lyrics) = db_opt.clone() else {
+                write_error_response(
+                    reader.get_mut(),
+                    "503 Service Unavailable",
+                    "DB_UNAVAILABLE",
+                    "本地曲库数据库尚未就绪",
+                )
+                .await?;
+                return Ok(());
+            };
+            let track_id = extract_query_param(&head.query, "trackId")
+                .or_else(|| extract_query_param(&head.query, "id"))
+                .and_then(|v| urlencoding::decode(&v).ok().map(|c| c.into_owned()))
+                .filter(|s| !s.trim().is_empty());
+            let Some(track_id) = track_id else {
+                write_error_response(
+                    reader.get_mut(),
+                    "400 Bad Request",
+                    "INVALID_INPUT",
+                    "缺少 trackId 参数",
+                )
+                .await?;
+                return Ok(());
+            };
+
+            let payload = tokio::task::spawn_blocking(move || -> AppResult<Option<serde_json::Value>> {
+                let Some(track) = db_for_lyrics.get_local_track(&track_id)? else {
+                    return Ok(None);
+                };
+                let album_folder = db_for_lyrics
+                    .get_local_album(&track.album_id)
+                    .ok()
+                    .flatten()
+                    .map(|a| PathBuf::from(a.folder_path))
+                    .or_else(|| Path::new(&track.file_path).parent().map(Path::to_path_buf));
+                let hint = crate::forensic::media_assets::TrackLyricHint {
+                    title: Some(&track.title),
+                    artist: Some(&track.artist),
+                    track_no: Some(track.track_no),
+                    disc_no: Some(track.disc_no),
+                    cue_path: track.cue_path.as_deref(),
+                    is_virtual_slice: crate::audio::is_virtual_cue_or_iso_track(&track),
+                };
+                let assets = crate::forensic::media_assets::load_track_media_assets_for_track(
+                    &track.id,
+                    Path::new(&track.file_path),
+                    album_folder.as_deref(),
+                    None,
+                    Some(&hint),
+                );
+                let offset_ms = db_for_lyrics
+                    .get_track_lyric_offset_ms(&track.id)
+                    .unwrap_or(0);
+                let has_lyrics = !assets.synced_lyrics.is_empty() || assets.plain_lyrics.is_some();
+                Ok(Some(serde_json::json!({
+                    "ok": true,
+                    "trackId": track.id,
+                    "hasLyrics": has_lyrics,
+                    "lyricSource": assets.lyric_source,
+                    "lyricOffsetMs": offset_ms,
+                    "syncedLyrics": assets.synced_lyrics,
+                    "plainLyrics": assets.plain_lyrics,
+                })))
+            })
+            .await
+            .map_err(|e| AppError::Internal(format!("读取歌词失败: {e}")))??;
+
+            match payload {
+                Some(body) => write_json_response(reader.get_mut(), "200 OK", &body).await?,
+                None => {
+                    write_error_response(
+                        reader.get_mut(),
+                        "404 Not Found",
+                        "NOT_FOUND",
+                        "未找到对应曲目",
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        ("GET", "/api/booklet") => {
+            let Some(db_for_booklet) = db_opt.clone() else {
+                write_error_response(
+                    reader.get_mut(),
+                    "503 Service Unavailable",
+                    "DB_UNAVAILABLE",
+                    "本地曲库数据库尚未就绪",
+                )
+                .await?;
+                return Ok(());
+            };
+            let album_id = extract_query_param(&head.query, "albumId")
+                .or_else(|| extract_query_param(&head.query, "id"))
+                .and_then(|v| urlencoding::decode(&v).ok().map(|c| c.into_owned()))
+                .filter(|s| !s.trim().is_empty());
+            let Some(album_id) = album_id else {
+                write_error_response(
+                    reader.get_mut(),
+                    "400 Bad Request",
+                    "INVALID_INPUT",
+                    "缺少 albumId 参数",
+                )
+                .await?;
+                return Ok(());
+            };
+
+            let payload = tokio::task::spawn_blocking(move || -> AppResult<Option<serde_json::Value>> {
+                let Some(album) = db_for_booklet.get_local_album(&album_id)? else {
+                    return Ok(None);
+                };
+                let folder = Path::new(&album.folder_path);
+                let items = enumerate_album_booklet_files(folder);
+                let booklets: Vec<serde_json::Value> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (_, fname, kind, mime, size_bytes))| {
+                        serde_json::json!({
+                            "index": idx,
+                            "fileName": fname,
+                            "kind": kind,
+                            "mimeType": mime,
+                            "sizeBytes": size_bytes,
+                        })
+                    })
+                    .collect();
+                let rip_logs = crate::forensic::media_assets::scan_album_rip_logs(folder);
+                Ok(Some(serde_json::json!({
+                    "ok": true,
+                    "albumId": album.id,
+                    "booklets": booklets,
+                    "ripLogs": rip_logs,
+                })))
+            })
+            .await
+            .map_err(|e| AppError::Internal(format!("读取画册清单失败: {e}")))??;
+
+            match payload {
+                Some(body) => write_json_response(reader.get_mut(), "200 OK", &body).await?,
+                None => {
+                    write_error_response(
+                        reader.get_mut(),
+                        "404 Not Found",
+                        "NOT_FOUND",
+                        "未找到对应专辑",
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        ("GET" | "HEAD", "/api/booklet/file") => {
+            if extract_query_param(&head.query, "path").is_some()
+                || extract_query_param(&head.query, "filePath").is_some()
+            {
+                write_error_response(
+                    reader.get_mut(),
+                    "400 Bad Request",
+                    "SECURITY_VIOLATION",
+                    "禁止传递任意文件路径参数，请使用 albumId 与 index",
+                )
+                .await?;
+                return Ok(());
+            }
+            let Some(db_for_bf) = db_opt.clone() else {
+                write_error_response(
+                    reader.get_mut(),
+                    "503 Service Unavailable",
+                    "DB_UNAVAILABLE",
+                    "本地曲库数据库尚未就绪",
+                )
+                .await?;
+                return Ok(());
+            };
+            let album_id = extract_query_param(&head.query, "albumId")
+                .or_else(|| extract_query_param(&head.query, "id"))
+                .and_then(|v| urlencoding::decode(&v).ok().map(|c| c.into_owned()))
+                .filter(|s| !s.trim().is_empty());
+            let index_opt = extract_query_param(&head.query, "index")
+                .and_then(|v| v.trim().parse::<usize>().ok());
+            let (Some(album_id), Some(index)) = (album_id, index_opt) else {
+                write_error_response(
+                    reader.get_mut(),
+                    "400 Bad Request",
+                    "INVALID_INPUT",
+                    "缺少有效的 albumId 或 index 参数",
+                )
+                .await?;
+                return Ok(());
+            };
+            let head_only = head.method == "HEAD";
+            let resolved = tokio::task::spawn_blocking(move || -> AppResult<Option<(PathBuf, &'static str)>> {
+                let Some(album) = db_for_bf.get_local_album(&album_id)? else {
+                    return Ok(None);
+                };
+                let items = enumerate_album_booklet_files(Path::new(&album.folder_path));
+                Ok(items.into_iter().nth(index).map(|(p, _, _, mime, _)| (p, mime)))
+            })
+            .await
+            .map_err(|e| AppError::Internal(format!("解析画册文件失败: {e}")))??;
+
+            match resolved {
+                Some((phys_path, mime)) => {
+                    stream_booklet_file_with_range(
+                        reader.get_mut(),
+                        &phys_path,
+                        mime,
+                        head.range_header.as_deref(),
+                        head_only,
+                    )
+                    .await?;
+                }
+                None => {
+                    write_error_response(
+                        reader.get_mut(),
+                        "404 Not Found",
+                        "NOT_FOUND",
+                        "未找到对应画册文件索引",
+                    )
+                    .await?;
+                }
+            }
+        }
+
         ("POST", "/api/journal/sync") => {
             let dev_name = {
                 let mut m = metrics.lock().unwrap_or_else(|p| p.into_inner());
@@ -3649,9 +4025,21 @@ async fn handle_http_connection(
                         ..Default::default()
                     }
                 } else {
-                    match serde_json::from_slice(&body_bytes) {
-                        Ok(b) => b,
-                        Err(_) => {
+                    let parsed = serde_json::from_slice::<serde_json::Value>(&body_bytes)
+                        .ok()
+                        .and_then(|raw_val| {
+                            let target = raw_val
+                                .get("journal")
+                                .or_else(|| raw_val.get("bundle"))
+                                .unwrap_or(&raw_val);
+                            serde_json::from_value::<
+                                crate::ecosystem::journal_sync::ListeningJournalBundle,
+                            >(target.clone())
+                            .ok()
+                        });
+                    match parsed {
+                        Some(b) => b,
+                        None => {
                             write_error_response(
                                 reader.get_mut(),
                                 "400 Bad Request",
@@ -3687,6 +4075,7 @@ async fn handle_http_connection(
                 &serde_json::json!({
                     "ok": true,
                     "summary": summary,
+                    "journal": merged_bundle,
                     "bundle": merged_bundle,
                 }),
             )

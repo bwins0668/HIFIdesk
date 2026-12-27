@@ -471,7 +471,7 @@ fun ExclusiveSettingsScreen(
                 start = 12.dp,
                 end = 12.dp,
                 top = 8.dp,
-                bottom = bottomContentPadding,
+                bottom = maxOf(bottomContentPadding, 72.dp),
             ),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -3929,7 +3929,7 @@ private fun GitHubApkUpdaterCard(
                             text = when {
                                 isDownloading -> "正在下载校验..."
                                 isAlreadyUpToDate -> "当前已是最新版本"
-                                else -> "一键更新 APK"
+                                else -> "下载并安装更新"
                             },
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,

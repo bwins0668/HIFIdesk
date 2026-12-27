@@ -27,7 +27,12 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -38,8 +43,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
 import net.cnhifi.hiresdap.audio.DirectAudioTrackEngine
+import net.cnhifi.hiresdap.core.NativeBridge
 import net.cnhifi.hiresdap.state.AppViewModel
+import net.cnhifi.hiresdap.state.DapJson
 import net.cnhifi.hiresdap.ui.components.formatBitrateLabel
 import net.cnhifi.hiresdap.ui.components.isDsdAudio
 import net.cnhifi.hiresdap.ui.components.sanitizeDeviceName
@@ -456,6 +464,14 @@ private fun SignalPathSheetContent(
                 routedRateHz = routedRate,
             )
         }
+
+        HorizontalDivider(thickness = 0.5.dp, color = colors.borderSubtle)
+
+        // Node 5: 实时旁路遥测 (Foreground-gated read-only telemetry: L/R peak, Crest headroom, Stereo Phase)
+        SignalBypassStereoLeaf(
+            hasTrack = hasTrack,
+            isPlaying = meta.isPlaying,
+        )
     }
 }
 
@@ -608,4 +624,74 @@ private fun SignalEndpointSpecLeaf(
         overflow = TextOverflow.Ellipsis,
         style = TextStyle(fontFeatureSettings = TABULAR_NUMS_FEATURE),
     )
+}
+
+/**
+ * Isolated leaf reading lock-free read-only bypass telemetry (`Peak L/R`, `Crest`, `Phase`)
+ * strictly while [SignalPathSheet] is visible and playing (~6 Hz). Zero audio-stream mutation.
+ */
+@Composable
+private fun SignalBypassStereoLeaf(
+    hasTrack: Boolean,
+    isPlaying: Boolean,
+) {
+    val colors = DapColors.current
+    var active by remember { mutableStateOf(false) }
+    var peakLDb by remember { mutableFloatStateOf(-96f) }
+    var peakRDb by remember { mutableFloatStateOf(-96f) }
+    var crestDb by remember { mutableFloatStateOf(0f) }
+    var phaseCorr by remember { mutableFloatStateOf(1f) }
+
+    LaunchedEffect(hasTrack, isPlaying) {
+        if (!hasTrack || !isPlaying) {
+            active = false
+            return@LaunchedEffect
+        }
+        NativeBridge.setMeterStageVisibleSafe(true)
+        while (true) {
+            val lvl = NativeBridge.readLiveLevelMeterPackedSafe()
+            val tel = NativeBridge.readLiveStereoTelemetryPackedSafe()
+            val pl = ((lvl and 0xFFFFL).toFloat() / 10f) - 96f
+            val pr = (((lvl ushr 16) and 0xFFFFL).toFloat() / 10f) - 96f
+            val (telActive, ph, cr) = DapJson.unpackLiveStereoTelemetry(tel)
+            active = telActive || pl > -95.5f || pr > -95.5f
+            peakLDb = pl.coerceIn(-96f, 0f)
+            peakRDb = pr.coerceIn(-96f, 0f)
+            crestDb = cr
+            phaseCorr = ph
+            delay(160L)
+        }
+    }
+
+    val dotColor = when {
+        !hasTrack || !isPlaying || !active -> colors.textMuted
+        phaseCorr < 0f -> colors.amber
+        else -> colors.emerald
+    }
+
+    SignalPathMinimalNode(
+        title = "实时旁路遥测",
+        rightLabel = if (active && isPlaying) "只读采样" else "待机",
+        dotColor = dotColor,
+    ) {
+        val line = if (!hasTrack || !isPlaying || !active) {
+            "暂停或无信号时自动休眠"
+        } else {
+            val lStr = if (peakLDb <= -95.5f) "-∞" else String.format(Locale.US, "%.1f", peakLDb)
+            val rStr = if (peakRDb <= -95.5f) "-∞" else String.format(Locale.US, "%.1f", peakRDb)
+            val phaseStr = String.format(Locale.US, "%+.2f", phaseCorr)
+            val crestStr = String.format(Locale.US, "%.1f", crestDb)
+            "L $lStr / R $rStr dBFS · 余量 $crestStr dB · 相位 $phaseStr"
+        }
+        Text(
+            text = line,
+            color = if (active && phaseCorr < 0f) colors.amber else colors.textSecondary,
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = TextStyle(fontFeatureSettings = TABULAR_NUMS_FEATURE),
+        )
+    }
 }

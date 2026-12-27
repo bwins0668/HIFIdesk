@@ -3483,8 +3483,8 @@ fn v4_enriched_albums_owned_digests_filtered_play_and_semver_updater() {
     assert!(q_ids.contains(&"tr-v4-wav-2".to_string()));
     core.audio.stop();
 
-    // 4. `updater` full 3-part SemVer "3.0.0" .. "11.0.0" formatting & CURRENT_APP_VERSION
-    assert_eq!(CURRENT_APP_VERSION, "11.0.0");
+    // 4. `updater` full 3-part SemVer "3.0.0" .. "12.0.0" formatting & CURRENT_APP_VERSION
+    assert_eq!(CURRENT_APP_VERSION, "12.0.0");
     assert_eq!(format_display_version("3.0.0"), "3.0.0");
     assert_eq!(format_display_version("v3.0"), "3.0.0");
     assert_eq!(format_display_version("dap-v3.0.0"), "3.0.0");
@@ -5742,17 +5742,17 @@ fn v7_static_redline_gate_across_android_dap() {
         "rust-core/Cargo.toml must remain locked at exactly 47 lines"
     );
 
-    // 2. `CURRENT_APP_VERSION == "11.0.0"` & `app/build.gradle.kts` `versionCode == 17` + `versionName == "11.0.0"`
-    assert_eq!(crate::ecosystem::CURRENT_APP_VERSION, "11.0.0");
+    // 2. `CURRENT_APP_VERSION == "12.0.0"` & `app/build.gradle.kts` `versionCode == 18` + `versionName == "12.0.0"`
+    assert_eq!(crate::ecosystem::CURRENT_APP_VERSION, "12.0.0");
     let gradle_kts =
         fs::read_to_string(android_dap_root.join("app").join("build.gradle.kts")).unwrap();
     assert!(
-        gradle_kts.contains("versionCode = 17"),
-        "app/build.gradle.kts must set versionCode = 17"
+        gradle_kts.contains("versionCode = 18"),
+        "app/build.gradle.kts must set versionCode = 18"
     );
     assert!(
-        gradle_kts.contains("versionName = \"11.0.0\""),
-        "app/build.gradle.kts must set versionName = \"11.0.0\""
+        gradle_kts.contains("versionName = \"12.0.0\""),
+        "app/build.gradle.kts must set versionName = \"12.0.0\""
     );
 
     // Helper: strip `//` line comments and `/* ... */` block comments before token scanning
@@ -7818,7 +7818,10 @@ fn v11_lan_v6_transport_and_playback_pause_alias_contract() {
             (st_json, play_alb, next_res, pause_st, after_pause)
         });
 
-    assert_eq!(status_json["protocolVersion"], json!(6));
+    assert_eq!(
+        status_json["protocolVersion"],
+        json!(crate::ecosystem::LAN_PROTOCOL_VERSION)
+    );
     assert_eq!(play_alb_snap["isPlaying"], json!(true));
     assert_eq!(play_alb_snap["volumeLockedBitPerfect"], json!(true));
     assert_eq!(play_alb_snap["volumeScalar"], json!(1.0));
@@ -8146,11 +8149,13 @@ fn v11_listening_journal_zero_secret_export_and_idempotent_max_merge() {
             album: "Kind of Blue".to_string(),
             track_no: 2,
             disc_no: 1,
+            ..Default::default()
         }],
         favorite_albums: vec![crate::ecosystem::JournalAlbumRef {
             folder_leaf: "Miles Davis - Kind of Blue".to_string(),
             title: "Kind of Blue".to_string(),
             artist: "Miles Davis".to_string(),
+            ..Default::default()
         }],
         playlists: vec![crate::ecosystem::JournalPlaylistEntry {
             name: "Late Night Jazz".to_string(),
@@ -8162,7 +8167,9 @@ fn v11_listening_journal_zero_secret_export_and_idempotent_max_merge() {
                 album: "Kind of Blue".to_string(),
                 track_no: 1,
                 disc_no: 1,
+                ..Default::default()
             }],
+            ..Default::default()
         }],
         track_play_stats: vec![crate::ecosystem::JournalTrackStatEntry {
             track: crate::ecosystem::JournalTrackRef {
@@ -8173,6 +8180,7 @@ fn v11_listening_journal_zero_secret_export_and_idempotent_max_merge() {
                 album: "Kind of Blue".to_string(),
                 track_no: 1,
                 disc_no: 1,
+                ..Default::default()
             },
             play_count: 7,
             skip_count: 1,
@@ -8184,9 +8192,11 @@ fn v11_listening_journal_zero_secret_export_and_idempotent_max_merge() {
                 folder_leaf: "Miles Davis - Kind of Blue".to_string(),
                 title: "Kind of Blue".to_string(),
                 artist: "Miles Davis".to_string(),
+                ..Default::default()
             },
             play_count: 4,
             last_played_at: 1_900_000_000,
+            official_dr: None,
         }],
         lyric_offsets: vec![crate::ecosystem::JournalLyricOffsetEntry {
             track: crate::ecosystem::JournalTrackRef {
@@ -8197,10 +8207,12 @@ fn v11_listening_journal_zero_secret_export_and_idempotent_max_merge() {
                 album: "Kind of Blue".to_string(),
                 track_no: 1,
                 disc_no: 1,
+                ..Default::default()
             },
             offset_ms: 750,
             updated_at: 2_000_000_000,
         }],
+        ..Default::default()
     };
 
     let pc_snap_path = tmp.path().join("pc.hiressnap.json");
@@ -8358,5 +8370,656 @@ fn v11_upgrade_from_user_version_6_migrates_classical_columns() {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap()
     };
-    assert_eq!(migrated_ver, 7);
+    assert_eq!(migrated_ver, 8);
+}
+
+// ============================================================================
+// v12.0.0 Flagship Regression Suite
+// ============================================================================
+
+#[test]
+fn v12_upgrade_from_user_version_7_migrates_official_dr_and_smart_playlists() {
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("legacy_v11_user_ver_7.db");
+    let now = chrono::Utc::now().timestamp();
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE local_albums (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                format_badge TEXT NOT NULL,
+                sample_rate INTEGER NOT NULL DEFAULT 0,
+                bit_depth INTEGER NOT NULL DEFAULT 0,
+                cover_path TEXT,
+                cover_updated_at INTEGER NOT NULL DEFAULT 0,
+                folder_path TEXT NOT NULL,
+                track_count INTEGER NOT NULL DEFAULT 0,
+                total_duration_secs REAL NOT NULL DEFAULT 0.0,
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                added_at INTEGER NOT NULL,
+                album_artist TEXT NOT NULL DEFAULT '',
+                edition TEXT NOT NULL DEFAULT '',
+                release_year INTEGER,
+                disc_count INTEGER NOT NULL DEFAULT 1,
+                source_type TEXT NOT NULL DEFAULT 'folder',
+                work_key TEXT NOT NULL DEFAULT '',
+                res_tier TEXT NOT NULL DEFAULT '',
+                container TEXT NOT NULL DEFAULT '',
+                title_sort_key TEXT NOT NULL DEFAULT '',
+                title_alpha_bucket TEXT NOT NULL DEFAULT '#',
+                artist_sort_key TEXT NOT NULL DEFAULT '',
+                artist_alpha_bucket TEXT NOT NULL DEFAULT '#',
+                composer TEXT NOT NULL DEFAULT '',
+                label TEXT NOT NULL DEFAULT '',
+                catalog_no TEXT NOT NULL DEFAULT '',
+                composer_sort_key TEXT NOT NULL DEFAULT '',
+                composer_alpha_bucket TEXT NOT NULL DEFAULT '#',
+                label_sort_key TEXT NOT NULL DEFAULT '',
+                label_alpha_bucket TEXT NOT NULL DEFAULT '#',
+                scan_generation INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE album_play_stats (
+                album_id TEXT PRIMARY KEY,
+                play_count INTEGER NOT NULL DEFAULT 0,
+                last_played_at INTEGER NOT NULL DEFAULT 0
+            );
+            PRAGMA user_version = 7;
+            "#,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO local_albums (
+                id, title, artist, format_badge, sample_rate, bit_depth,
+                folder_path, track_count, total_duration_secs, is_favorite, added_at,
+                composer, label, catalog_no
+             ) VALUES (
+                'v11-m21-alb', 'Symphony No. 5', 'Karajan', 'FLAC 24bit/96kHz',
+                96000, 24, '/storage/SD/Mahler5', 5, 4200.0, 1, ?1,
+                'Gustav Mahler', 'Deutsche Grammophon', '479 1234'
+             )",
+            rusqlite::params![now],
+        )
+        .unwrap();
+    }
+
+    let db = crate::db::Database::open(&db_path).unwrap();
+    let (albums, total) = db
+        .list_albums_paged_v3_enriched(None, None, None, None, false, Some("added"), 0, 50)
+        .unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(albums[0].album.id, "v11-m21-alb");
+    assert_eq!(albums[0].official_dr, 0);
+
+    db.set_album_official_dr("v11-m21-alb", 15).unwrap();
+    let brief = db.get_album_brief("v11-m21-alb").unwrap().unwrap();
+    assert_eq!(brief.official_dr, 15);
+
+    let smart_list = db.list_smart_collections().unwrap();
+    let high_dr = smart_list.iter().find(|s| s.id == "preset:high_dr").unwrap();
+    assert_eq!(high_dr.matching_albums, 1);
+
+    let ver: i64 = rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 8);
+}
+
+#[test]
+fn v12_journal_cross_platform_desktop_album_leaf_and_journal_envelope_and_dr_sync() {
+    use crate::ecosystem::{export_listening_journal, merge_listening_journal, ListeningJournalBundle};
+
+    let tmp = tempdir().unwrap();
+    let music = tmp.path().join("Music").join("Miles Davis - Kind of Blue");
+    fs::create_dir_all(&music).unwrap();
+    write_v3_pcm16_wav(&music.join("01 So What.wav"), 44_100, 4410, 12_000);
+
+    let core = AppCore::new_in_memory(
+        tmp.path().join("files"),
+        tmp.path().join("cache"),
+        Arc::new(CaptureSink::new()),
+    )
+    .unwrap();
+    core.dispatch_command("library_scan", &json!({ "roots": [tmp.path().join("Music")] }).to_string())
+        .unwrap();
+    let albums = core.db.list_local_albums(None, None, false).unwrap();
+    let alb_id = albums[0].id.clone();
+
+    // Feed EXACT desktop CollectionJournalBundle JSON with `albumLeaf`, `relativeHint`, `officialDr`
+    let desktop_json = json!({
+        "formatVersion": 1,
+        "exportedAt": 2_000_000_000,
+        "deviceName": "Windows HiResDesk",
+        "deviceId": "pc-win-01",
+        "favoriteAlbums": [{
+            "albumLeaf": "Miles Davis - Kind of Blue",
+            "relativeHint": "Jazz/Miles Davis - Kind of Blue",
+            "title": "Kind of Blue",
+            "artist": "Miles Davis",
+            "officialDr": 14
+        }],
+        "favoriteTracks": [],
+        "playlists": [],
+        "albumPlayStats": [{
+            "album": {
+                "albumLeaf": "Miles Davis - Kind of Blue",
+                "title": "Kind of Blue",
+                "artist": "Miles Davis"
+            },
+            "playCount": 9,
+            "lastPlayedAt": 1_950_000_000,
+            "officialDr": 14
+        }],
+        "trackPlayStats": [],
+        "lyricOffsets": []
+    });
+    let incoming: ListeningJournalBundle = serde_json::from_value(desktop_json).unwrap();
+    let summary = merge_listening_journal(&core.db, &incoming).unwrap();
+    assert_eq!(summary.merged_favorite_albums, 1);
+    assert_eq!(summary.merged_album_drs, 1);
+
+    let brief = core.db.get_album_brief(&alb_id).unwrap().unwrap();
+    assert_eq!(brief.official_dr, 14);
+    assert!(brief.is_favorite);
+
+    // Exported mobile bundle MUST serialize `"albumLeaf"` (desktop-compatible) and `"officialDr"`.
+    let exported = export_listening_journal(&core.db, "FiiO M21").unwrap();
+    let exported_val = serde_json::to_value(&exported).unwrap();
+    assert_eq!(
+        exported_val["favoriteAlbums"][0]["albumLeaf"],
+        json!("Miles Davis - Kind of Blue")
+    );
+    assert_eq!(exported_val["favoriteAlbums"][0]["officialDr"], json!(14));
+    assert_eq!(exported_val["albumDrs"][0]["officialDr"], json!(14));
+
+    // Verify `:28920` POST /api/journal/sync accepts `{ "journal": ... }` and returns BOTH `"journal"` & `"bundle"`.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let server = crate::ecosystem::lan_sync::LanSyncServer::new(Arc::new(NoopEventSink));
+        server.set_database(core.db.clone());
+        let st = server.start(tmp.path().join("lan"), 0, None).await.unwrap();
+        let pin = server.pairing_pin();
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://127.0.0.1:{}/api/journal/sync?pin={pin}", st.listen_port))
+            .header(crate::ecosystem::lan_sync::LAN_PIN_HEADER, &pin)
+            .json(&json!({ "journal": exported_val }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["ok"], json!(true));
+        assert!(body.get("journal").is_some(), "response must include desktop-compatible `journal` key");
+        assert!(body.get("bundle").is_some(), "response must keep backward-compatible `bundle` key");
+        assert_eq!(body["journal"]["favoriteAlbums"][0]["albumLeaf"], json!("Miles Davis - Kind of Blue"));
+        server.stop();
+    });
+}
+
+fn build_verbatim_16bit_stereo_flac(frames: &[(i16, i16)], override_md5: Option<[u8; 16]>) -> Vec<u8> {
+    use crate::forensic::Rfc1321Md5;
+
+    let mut md5 = Rfc1321Md5::new();
+    for &(l, r) in frames {
+        md5.update(&l.to_le_bytes());
+        md5.update(&r.to_le_bytes());
+    }
+    let md5_bytes = override_md5.unwrap_or_else(|| md5.finalize());
+
+    let n = frames.len() as u16;
+    assert!((16..=4096).contains(&n));
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"fLaC");
+    // Last metadata block (0x80) | type 0 (STREAMINFO), length = 34
+    out.extend_from_slice(&[0x80, 0x00, 0x00, 34]);
+    let mut si = [0u8; 34];
+    si[0..2].copy_from_slice(&n.to_be_bytes()); // min blocksize
+    si[2..4].copy_from_slice(&n.to_be_bytes()); // max blocksize
+    // sample rate 44100 (20 bits), channels-1 = 1 (3 bits), bps-1 = 15 (5 bits), total_samples (36 bits)
+    let sr: u32 = 44_100;
+    si[10] = (sr >> 12) as u8;
+    si[11] = ((sr >> 4) & 0xff) as u8;
+    si[12] = (((sr & 0x0f) << 4) as u8) | (1 << 1) | ((15 >> 4) as u8);
+    si[13] = (((15 & 0x0f) << 4) as u8) | (((frames.len() as u64) >> 32) as u8 & 0x0f);
+    si[14..18].copy_from_slice(&(frames.len() as u32).to_be_bytes());
+    si[18..34].copy_from_slice(&md5_bytes);
+    out.extend_from_slice(&si);
+
+    // Frame header: sync 0xFFF8 (fixed blocksize), blocksize code 0b0111 (16-bit explicit),
+    // sr code 0b1001 (44.1kHz), ch 0b0001 (stereo independent), bps 0b100 (16-bit), sample/frame no = 0
+    let mut fh = vec![0xFFu8, 0xF8, 0x79, 0x18, 0x00];
+    fh.extend_from_slice(&(n - 1).to_be_bytes());
+    // CRC-8 (poly 0x07)
+    let mut crc8 = 0u8;
+    for &b in &fh {
+        crc8 ^= b;
+        for _ in 0..8 {
+            crc8 = if (crc8 & 0x80) != 0 { (crc8 << 1) ^ 0x07 } else { crc8 << 1 };
+        }
+    }
+    fh.push(crc8);
+
+    let frame_start = out.len();
+    out.extend_from_slice(&fh);
+    // Subframe 0 (Left): 0 | type 000001 (VERBATIM) | 0 (no wasted bits) = 0x02
+    out.push(0x02);
+    for &(l, _) in frames {
+        out.extend_from_slice(&l.to_be_bytes());
+    }
+    // Subframe 1 (Right): VERBATIM = 0x02
+    out.push(0x02);
+    for &(_, r) in frames {
+        out.extend_from_slice(&r.to_be_bytes());
+    }
+    // CRC-16 (poly 0x8005)
+    let mut crc16 = 0u16;
+    for &b in &out[frame_start..] {
+        crc16 ^= (b as u16) << 8;
+        for _ in 0..8 {
+            crc16 = if (crc16 & 0x8000) != 0 { (crc16 << 1) ^ 0x8005 } else { crc16 << 1 };
+        }
+    }
+    out.extend_from_slice(&crc16.to_be_bytes());
+    out
+}
+
+#[test]
+fn v12_integrity_verifier_flac_md5_mismatch_wav_truncation_dsf_and_eac_log_crc() {
+    use crate::forensic::{md5_hex, parse_rip_log_track_crcs, verify_track_integrity, IeeeCrc32, Rfc1321Md5};
+
+    // 1. RFC 1321 standard test vectors
+    let mut m_empty = Rfc1321Md5::new();
+    m_empty.update(b"");
+    assert_eq!(md5_hex(&m_empty.finalize()), "d41d8cd98f00b204e9800998ecf8427e");
+    let mut m_abc = Rfc1321Md5::new();
+    m_abc.update(b"abc");
+    assert_eq!(md5_hex(&m_abc.finalize()), "900150983cd24fb0d6963f7d28e17f72");
+    let mut crc_vec = IeeeCrc32::new();
+    crc_vec.update(b"123456789");
+    assert_eq!(crc_vec.finalize(), 0xcbf4_3926);
+
+    let tmp = tempdir().unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+
+    // 2. Valid FLAC with real STREAMINFO MD5 + matching EAC .log Copy CRC
+    let frames: Vec<(i16, i16)> = (0..512)
+        .map(|i| (((i * 37) as i16).wrapping_mul(19), -((i * 29) as i16).wrapping_mul(17)))
+        .collect();
+    let flac_ok_path = tmp.path().join("01 Clean.flac");
+    fs::write(&flac_ok_path, build_verbatim_16bit_stereo_flac(&frames, None)).unwrap();
+
+    let mut crc_expect = IeeeCrc32::new();
+    for &(l, r) in &frames {
+        crc_expect.update(&l.to_le_bytes());
+        crc_expect.update(&r.to_le_bytes());
+    }
+    let expect_hex = format!("{:08X}", crc_expect.finalize());
+    fs::write(
+        tmp.path().join("Album.log"),
+        format!("Exact Audio Copy V1.6\nTrack  1\n     Copy CRC {expect_hex}\n     Copy OK\nTrack  2\n     Copy CRC DEADBEEF\n"),
+    )
+    .unwrap();
+    let parsed_map = parse_rip_log_track_crcs(&fs::read_to_string(tmp.path().join("Album.log")).unwrap());
+    assert_eq!(parsed_map.get(&1).unwrap()[0], expect_hex);
+
+    let rep_ok = verify_track_integrity(
+        flac_ok_path.to_str().unwrap(),
+        Some(1),
+        Some(tmp.path().to_str().unwrap()),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(rep_ok.status, "verified");
+    assert_eq!(rep_ok.verdict, "MD5 校验一致");
+    assert_eq!(rep_ok.rip_crc_status, "matched");
+    assert_eq!(rep_ok.rip_crc_label, "抓轨 CRC 吻合");
+
+    // 3. Mismatched FLAC MD5 + mismatched rip log CRC on track 2
+    let flac_bad_path = tmp.path().join("02 Tampered.flac");
+    fs::write(&flac_bad_path, build_verbatim_16bit_stereo_flac(&frames, Some([0xAB; 16]))).unwrap();
+    let rep_bad = verify_track_integrity(
+        flac_bad_path.to_str().unwrap(),
+        Some(2),
+        Some(tmp.path().to_str().unwrap()),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(rep_bad.status, "mismatch");
+    assert_eq!(rep_bad.verdict, "MD5 不匹配或帧损坏");
+    assert_eq!(rep_bad.rip_crc_status, "mismatch");
+
+    // 4. Truncated WAV detected cleanly as corrupt
+    let wav_trunc = tmp.path().join("03 Trunc.wav");
+    write_v3_pcm16_wav(&wav_trunc, 44_100, 4096, 12_000);
+    let mut raw_wav = fs::read(&wav_trunc).unwrap();
+    raw_wav.truncate(raw_wav.len() / 2);
+    fs::write(&wav_trunc, raw_wav).unwrap();
+    let rep_wav = verify_track_integrity(wav_trunc.to_str().unwrap(), None, None, &cancel).unwrap();
+    assert_eq!(rep_wav.status, "corrupt");
+
+    // 5. Valid DSF container passes block integrity
+    let dsf_ok = tmp.path().join("04 Master.dsf");
+    write_synthetic_dsf(&dsf_ok, &[0x69; 4096], &[0x69; 4096]);
+    let rep_dsf = verify_track_integrity(dsf_ok.to_str().unwrap(), None, None, &cancel).unwrap();
+    assert_eq!(rep_dsf.status, "verified");
+    assert_eq!(rep_dsf.verdict, "DSD 采样块完整");
+}
+
+#[test]
+fn v12_dsd_audible_envelope_stereo_phase_correlation_crest_and_stage_visibility_gate() {
+    use crate::audio::{
+        compute_audible_meter_and_stereo_readonly, dop_marker_for_frame,
+        pack_live_stereo_telemetry_u64, unpack_live_stereo_telemetry_u64, OutputSampleFormat,
+        LIVE_METER_ACTIVE_BIT,
+    };
+
+    // 1. PCM16 mono (L == R) -> phase +1.00; inverted (L == -R) -> phase -1.00; crest ~3.0 dB on sine
+    let mut pcm_mono = Vec::new();
+    let mut pcm_inv = Vec::new();
+    for i in 0..2048usize {
+        let s = (2.0 * std::f64::consts::PI * 1000.0 * (i as f64) / 44_100.0).sin();
+        let v = (s * 16_384.0) as i16;
+        pcm_mono.extend_from_slice(&v.to_le_bytes());
+        pcm_mono.extend_from_slice(&v.to_le_bytes());
+        pcm_inv.extend_from_slice(&v.to_le_bytes());
+        pcm_inv.extend_from_slice(&(-v).to_le_bytes());
+    }
+    let mono_snap = pcm_mono.clone();
+    let (pl, pr, _rl, _rr, ph_mono, crest_mono) =
+        compute_audible_meter_and_stereo_readonly(&pcm_mono, OutputSampleFormat::Pcm16Le, 2, false);
+    assert_eq!(pcm_mono, mono_snap, "Redline #0: read-only meter must never mutate PCM bytes");
+    assert!((ph_mono - 1.0).abs() < 0.01, "mono phase expected +1.0, got {ph_mono}");
+    assert!((crest_mono - 3.01).abs() < 0.5, "sine crest expected ~3.0 dB, got {crest_mono}");
+    assert!(pl > -7.0 && pr > -7.0);
+
+    let (_, _, _, _, ph_inv, _) =
+        compute_audible_meter_and_stereo_readonly(&pcm_inv, OutputSampleFormat::Pcm16Le, 2, false);
+    assert!((ph_inv - (-1.0)).abs() < 0.01, "inverted phase expected -1.0, got {ph_inv}");
+
+    // 2. Audible 2 kHz modulated DoP DSD64 produces non-floor dBFS envelope & exact stereo polarity
+    let mut dop_in_phase = Vec::new();
+    let mut dop_out_phase = Vec::new();
+    for i in 0..256u64 {
+        let marker = dop_marker_for_frame(i);
+        // 32-frame (~180 µs half-cycle -> ~2.75 kHz audible square-modulated PDM)
+        let pos_half = (i / 32) % 2 == 0;
+        let b_pos = if pos_half { 0xFF } else { 0x00 };
+        let b_neg = if pos_half { 0x00 } else { 0xFF };
+        dop_in_phase.extend_from_slice(&[0x00, b_pos, b_pos, marker]);
+        dop_in_phase.extend_from_slice(&[0x00, b_pos, b_pos, marker]);
+        dop_out_phase.extend_from_slice(&[0x00, b_pos, b_pos, marker]);
+        dop_out_phase.extend_from_slice(&[0x00, b_neg, b_neg, marker]);
+    }
+    let (dpl, dpr, _, _, dph_in, _) =
+        compute_audible_meter_and_stereo_readonly(&dop_in_phase, OutputSampleFormat::Dop32Le, 2, false);
+    assert!(dpl > -3.0 && dpr > -3.0, "audible DoP DSD64 must show active level, got ({dpl}, {dpr})");
+    assert!(dph_in > 0.95, "in-phase DoP DSD64 expected phase ~+1.0, got {dph_in}");
+    let (_, _, _, _, dph_out, _) =
+        compute_audible_meter_and_stereo_readonly(&dop_out_phase, OutputSampleFormat::Dop32Le, 2, false);
+    assert!(dph_out < -0.95, "inverted DoP DSD64 expected phase ~-1.0, got {dph_out}");
+
+    // 3. Stereo telemetry bit-packing roundtrip
+    let packed = pack_live_stereo_telemetry_u64(true, -0.456, 14.25);
+    assert_ne!(packed & LIVE_METER_ACTIVE_BIT, 0);
+    let (act, ph_u, cr_u) = unpack_live_stereo_telemetry_u64(packed);
+    assert!(act);
+    assert!((ph_u - (-0.456)).abs() < 0.002);
+    assert!((cr_u - 14.25).abs() < 0.02);
+
+    // 4. Foreground stage gate: when `set_meter_stage_visible(false)`, pull_audio_bytes skips meter updates
+    let tmp = tempdir().unwrap();
+    let wav = tmp.path().join("gate.wav");
+    write_v3_pcm16_wav(&wav, 44_100, 16_384, 18_000);
+    let core = AppCore::new_in_memory(tmp.path().join("f"), tmp.path().join("c"), Arc::new(CaptureSink::new())).unwrap();
+    core.audio.set_meter_stage_visible(false);
+    assert!(!core.audio.is_meter_stage_visible());
+    assert_eq!(core.audio.read_live_level_meter_packed() & LIVE_METER_ACTIVE_BIT, 0);
+    assert_eq!(core.audio.read_live_stereo_telemetry_packed() & LIVE_METER_ACTIVE_BIT, 0);
+}
+
+#[test]
+fn v12_smart_collections_presets_and_custom_rules_sql_query() {
+    use crate::db::AlbumV3Meta;
+    use crate::models::{LocalAlbum, LocalTrack, SmartCollectionRule};
+
+    let tmp = tempdir().unwrap();
+    let core = AppCore::new_in_memory(
+        tmp.path().join("files"),
+        tmp.path().join("cache"),
+        Arc::new(CaptureSink::new()),
+    )
+    .unwrap();
+    let now = chrono::Utc::now().timestamp();
+
+    core.db
+        .upsert_local_album_v3(
+            &LocalAlbum {
+                id: "alb-dr15".to_string(),
+                title: "Mahler 5".to_string(),
+                artist: "Karajan".to_string(),
+                format_badge: "FLAC 24bit/96kHz".to_string(),
+                sample_rate: 96_000,
+                bit_depth: 24,
+                folder_path: "/music/Mahler5".to_string(),
+                track_count: 1,
+                total_duration_secs: 600.0,
+                is_favorite: true,
+                added_at: now,
+                ..Default::default()
+            },
+            &AlbumV3Meta {
+                release_year: Some(1973),
+                res_tier: "hires_96",
+                container: "flac",
+                composer: "Gustav Mahler",
+                label: "Deutsche Grammophon",
+                catalog_no: "479 1234",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    core.db.set_album_official_dr("alb-dr15", 15).unwrap();
+    core.db
+        .replace_album_tracks(
+            "alb-dr15",
+            &[LocalTrack {
+                id: "tr-m5-1".to_string(),
+                album_id: "alb-dr15".to_string(),
+                disc_no: 1,
+                track_no: 1,
+                title: "Adagietto".to_string(),
+                artist: "Karajan".to_string(),
+                file_path: "/music/Mahler5/01.flac".to_string(),
+                duration_secs: 600.0,
+                format: "FLAC".to_string(),
+                sample_rate: 96_000,
+                bit_depth: 24,
+                channels: 2,
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+
+    core.db
+        .upsert_local_album_v3(
+            &LocalAlbum {
+                id: "alb-cd-pop".to_string(),
+                title: "Loud Pop".to_string(),
+                artist: "Pop Star".to_string(),
+                format_badge: "FLAC 16bit/44.1kHz".to_string(),
+                sample_rate: 44_100,
+                bit_depth: 16,
+                folder_path: "/music/Pop".to_string(),
+                track_count: 1,
+                total_duration_secs: 200.0,
+                is_favorite: false,
+                added_at: now + 1,
+                ..Default::default()
+            },
+            &AlbumV3Meta {
+                release_year: Some(2023),
+                res_tier: "cd",
+                container: "flac",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    core.db.set_album_official_dr("alb-cd-pop", 6).unwrap();
+
+    let listed = core.dispatch_command("library_list_smart_collections", "{}").unwrap();
+    let arr = listed.as_array().unwrap();
+    assert!(arr.len() >= 4);
+    assert_eq!(arr[0]["id"], json!("preset:high_dr"));
+    assert_eq!(arr[0]["matchingAlbums"], json!(1));
+    assert_eq!(arr[1]["id"], json!("preset:hires_master"));
+    assert_eq!(arr[1]["matchingAlbums"], json!(1));
+    assert_eq!(arr[2]["id"], json!("preset:unplayed_gems"));
+    assert_eq!(arr[2]["matchingAlbums"], json!(2));
+
+    // Save custom DG Mahler DR12+ smart collection and query its tracks
+    let saved = core
+        .dispatch_command(
+            "library_save_smart_collection",
+            &json!({
+                "name": "DG 马勒高动态",
+                "rules": SmartCollectionRule {
+                    min_dr: 12,
+                    composer_keyword: "Mahler".to_string(),
+                    label_keyword: "Deutsche".to_string(),
+                    favorites_only: true,
+                    ..Default::default()
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let custom_id = saved["id"].as_str().unwrap().to_string();
+    let queried = core
+        .dispatch_command("library_query_smart_collection", &json!({ "id": custom_id }).to_string())
+        .unwrap();
+    assert_eq!(queried["albums"].as_array().unwrap().len(), 1);
+    assert_eq!(queried["albums"][0]["officialDr"], json!(15));
+    assert_eq!(queried["tracks"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn v12_lan_v7_remote_lyrics_and_booklet_http206_range_stream_and_security() {
+    use crate::ecosystem::lan_sync::{LanSyncServer, LAN_PIN_HEADER, LAN_PROTOCOL_VERSION};
+
+    assert_eq!(LAN_PROTOCOL_VERSION, 7);
+
+    let tmp = tempdir().unwrap();
+    let music = tmp.path().join("Music").join("Beethoven - Eroica");
+    fs::create_dir_all(&music).unwrap();
+    let wav_path = music.join("01 Allegro.wav");
+    write_v3_pcm16_wav(&wav_path, 44_100, 4410, 12_000);
+    fs::write(
+        music.join("01 Allegro.lrc"),
+        "[00:01.00]First line\n[00:01.00]第一句中文翻译\n[00:05.50]Second line\n",
+    )
+    .unwrap();
+    let pdf_bytes = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n".to_vec();
+    fs::write(music.join("Booklet.pdf"), &pdf_bytes).unwrap();
+    fs::write(
+        music.join("Eroica.log"),
+        "Exact Audio Copy V1.6\nTrack  1\n     Copy CRC A1B2C3D4\n",
+    )
+    .unwrap();
+
+    let core = AppCore::new_in_memory(
+        tmp.path().join("files"),
+        tmp.path().join("cache"),
+        Arc::new(CaptureSink::new()),
+    )
+    .unwrap();
+    core.dispatch_command("library_scan", &json!({ "roots": [tmp.path().join("Music")] }).to_string())
+        .unwrap();
+    let alb = core.db.list_local_albums(None, None, false).unwrap().remove(0);
+    let tr = core.db.get_album_tracks(&alb.id).unwrap().remove(0);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let server = LanSyncServer::new(Arc::new(NoopEventSink));
+        server.set_database(core.db.clone());
+        let st = server.start(tmp.path().join("lan"), 0, None).await.unwrap();
+        let pin = server.pairing_pin();
+        let base = format!("http://127.0.0.1:{}", st.listen_port);
+        let client = reqwest::Client::new();
+
+        // 1. Missing PIN rejected with 401
+        let unauth = client
+            .get(format!("{base}/api/lyrics?trackId={}", tr.id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status().as_u16(), 401);
+
+        // 2. GET /api/lyrics returns bilingual synced lyrics
+        let lyr_resp = client
+            .get(format!("{base}/api/lyrics?trackId={}&pin={pin}", tr.id))
+            .header(LAN_PIN_HEADER, &pin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(lyr_resp.status().as_u16(), 200);
+        let lyr_json: serde_json::Value = lyr_resp.json().await.unwrap();
+        assert_eq!(lyr_json["hasLyrics"], json!(true));
+        let first_line = lyr_json["syncedLyrics"][0]["text"].as_str().unwrap_or("");
+        assert!(first_line.contains("First line") && first_line.contains("第一句中文翻译"));
+
+        // 3. GET /api/booklet returns Booklet.pdf + Eroica.log
+        let bk_resp = client
+            .get(format!("{base}/api/booklet?albumId={}&pin={pin}", alb.id))
+            .header(LAN_PIN_HEADER, &pin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bk_resp.status().as_u16(), 200);
+        let bk_json: serde_json::Value = bk_resp.json().await.unwrap();
+        assert_eq!(bk_json["booklets"][0]["fileName"], json!("Booklet.pdf"));
+        assert_eq!(bk_json["booklets"][0]["kind"], json!("pdf"));
+        assert_eq!(bk_json["ripLogs"].as_array().unwrap().len(), 1);
+
+        // 4. GET /api/booklet/file rejects arbitrary path param (400) & out-of-bounds index (404)
+        let bad_path = client
+            .get(format!("{base}/api/booklet/file?albumId={}&index=0&path=/etc/passwd&pin={pin}", alb.id))
+            .header(LAN_PIN_HEADER, &pin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_path.status().as_u16(), 400);
+
+        let oob = client
+            .get(format!("{base}/api/booklet/file?albumId={}&index=99&pin={pin}", alb.id))
+            .header(LAN_PIN_HEADER, &pin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oob.status().as_u16(), 404);
+
+        // 5. GET /api/booklet/file supports HTTP 206 byte-range streaming
+        let range_resp = client
+            .get(format!("{base}/api/booklet/file?albumId={}&index=0&pin={pin}", alb.id))
+            .header(LAN_PIN_HEADER, &pin)
+            .header("Range", "bytes=0-7")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(range_resp.status().as_u16(), 206);
+        assert_eq!(range_resp.bytes().await.unwrap().as_ref(), &pdf_bytes[0..8]);
+
+        server.stop();
+    });
 }

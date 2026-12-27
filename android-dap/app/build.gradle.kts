@@ -13,8 +13,8 @@ android {
         applicationId = "net.cnhifi.hiresdap"
         minSdk = 29
         targetSdk = 34
-        versionCode = 17
-        versionName = "11.0.0"
+        versionCode = 18
+        versionName = "12.0.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

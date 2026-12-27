@@ -2,10 +2,17 @@
 //!
 //! ZERO audio playback pipeline intrusion (Redline #0).
 
+pub mod integrity_verifier;
 pub mod media_assets;
 pub mod purity;
 pub mod spectrum_fft;
 pub mod waveform;
+
+pub use integrity_verifier::{
+    md5_hex, parse_rip_log_track_crcs, verify_album_integrity, verify_track_integrity,
+    AlbumIntegrityReport, IeeeCrc32, Rfc1321Md5, TrackIntegrityReport,
+    FORENSIC_INTEGRITY_PROGRESS_EVENT,
+};
 
 pub use media_assets::{
     decode_text_bytes_auto, decode_text_bytes_with_encoding_label, load_track_media_assets,

@@ -178,12 +178,22 @@ object NativeCommands {
     const val PC_REMOTE_GET_NOW_PLAYING = "pc_remote_get_now_playing"
     const val PC_REMOTE_TRANSPORT = "pc_remote_transport"
     const val PC_LIBRARY_SYNC_JOURNAL = "pc_library_sync_journal"
+    const val PC_HOME_GET_LYRICS = "pc_home_get_lyrics"
+    const val PC_HOME_GET_BOOKLET = "pc_home_get_booklet"
+    const val PC_HOME_FETCH_BOOKLET_FILE = "pc_home_fetch_booklet_file"
+    const val LIBRARY_LIST_SMART_COLLECTIONS = "library_list_smart_collections"
+    const val LIBRARY_QUERY_SMART_COLLECTION = "library_query_smart_collection"
+    const val LIBRARY_SAVE_SMART_COLLECTION = "library_save_smart_collection"
+    const val LIBRARY_DELETE_SMART_COLLECTION = "library_delete_smart_collection"
     const val LIBRARY_PREVIEW_TAG_FILENAME_NORM = "library_preview_tag_filename_norm"
     const val LIBRARY_APPLY_TAG_FILENAME_NORM = "library_apply_tag_filename_norm"
     const val BACKUP_EXPORT_JOURNAL_SNAPSHOT = "backup_export_journal_snapshot"
     const val BACKUP_IMPORT_JOURNAL_SNAPSHOT = "backup_import_journal_snapshot"
 
     const val FORENSIC_INSPECT_PURITY = "forensic_inspect_purity"
+    const val FORENSIC_VERIFY_TRACK_INTEGRITY = "forensic_verify_track_integrity"
+    const val FORENSIC_VERIFY_ALBUM_INTEGRITY = "forensic_verify_album_integrity"
+    const val FORENSIC_CANCEL_INTEGRITY = "forensic_cancel_integrity"
     const val FORENSIC_GET_RIP_LOGS = "forensic_get_rip_logs"
     const val FORENSIC_MEASURE_ALBUM_DR = "forensic_measure_album_dr"
     const val FORENSIC_CANCEL_ALBUM_DR = "forensic_cancel_album_dr"
@@ -374,6 +384,9 @@ class AppViewModel(
 
     private val _purityState = MutableStateFlow(PurityUiState())
     val purityState: StateFlow<PurityUiState> = _purityState.asStateFlow()
+
+    private val _smartCollectionsState = MutableStateFlow(SmartCollectionsUiState())
+    val smartCollectionsState: StateFlow<SmartCollectionsUiState> = _smartCollectionsState.asStateFlow()
 
     private val _pcLibraryState = MutableStateFlow(PcLibraryUiState())
     val pcLibraryState: StateFlow<PcLibraryUiState> = _pcLibraryState.asStateFlow()
@@ -737,6 +750,7 @@ class AppViewModel(
                 "sacd:export-progress", "sacd:extract-progress" -> "sacd:export-progress"
                 "dff:remux-progress" -> "dff:remux-progress"
                 "forensic:album-dr-progress" -> "forensic:album-dr-progress"
+                "forensic:integrity-progress" -> "forensic:integrity-progress"
                 "updater:progress" -> "updater:progress"
                 "library:scan-progress" -> {
                     val evt = runCatching {
@@ -1074,6 +1088,11 @@ class AppViewModel(
             "forensic:album-dr-progress" -> {
                 val evt = DapJson.parseAlbumDrProgress(JSONObject(payloadJson))
                 _purityState.update { it.copy(albumDrProgress = evt) }
+            }
+
+            "forensic:integrity-progress" -> {
+                val evt = DapJson.parseIntegrityProgress(JSONObject(payloadJson))
+                _purityState.update { it.copy(albumIntegrityProgress = evt) }
             }
 
             "playback:handoff-received" -> {
@@ -6361,6 +6380,14 @@ class AppViewModel(
             val matchedTrack = withContext(Dispatchers.Default) {
                 findTrackForForensicRange(filePath, trackTitle)
             }
+            if (matchedTrack != null) {
+                _purityState.update {
+                    it.copy(
+                        trackNo = matchedTrack.trackNo,
+                        albumId = it.albumId.ifBlank { matchedTrack.albumId },
+                    )
+                }
+            }
             val effCue = cuePath ?: matchedTrack?.cuePath
             val effStart = startSecs ?: matchedTrack?.startSecs?.takeIf { it > 0.0 || matchedTrack.endSecs != null }
             val effEnd = endSecs ?: matchedTrack?.endSecs
@@ -6482,6 +6509,19 @@ class AppViewModel(
                         ),
                     )
                 }
+                if (report.officialAlbumDr > 0) {
+                    val drVal = report.officialAlbumDr
+                    _libraryState.update { st ->
+                        st.copy(
+                            albums = st.albums.map { a -> if (a.id == cleanId) a.copy(officialDr = drVal) else a },
+                            pagedAlbums = st.pagedAlbums.map { a -> if (a.id == cleanId) a.copy(officialDr = drVal) else a },
+                            selectedAlbum = st.selectedAlbum?.let { sel ->
+                                if (sel.id == cleanId) sel.copy(officialDr = drVal) else sel
+                            },
+                        )
+                    }
+                    refreshSmartCollections()
+                }
             }.onFailure { err ->
                 _purityState.update {
                     it.copy(
@@ -6496,6 +6536,277 @@ class AppViewModel(
 
     fun cancelAlbumDrMeasurement() {
         scope.launch { invokeCommand(NativeCommands.FORENSIC_CANCEL_ALBUM_DR) }
+    }
+
+    fun verifyTrackIntegrity(
+        filePath: String,
+        trackNo: Int = 0,
+        folderPath: String = "",
+    ) {
+        val cleanPath = filePath.trim()
+        if (cleanPath.isEmpty()) return
+        scope.launch {
+            _purityState.update {
+                it.copy(
+                    trackIntegrityLoading = true,
+                    integrityError = null,
+                )
+            }
+            val args = JSONObject().put("filePath", cleanPath).apply {
+                if (trackNo > 0) put("trackNo", trackNo)
+                if (folderPath.isNotBlank()) put("albumFolder", folderPath)
+            }
+            invokeParsed(NativeCommands.FORENSIC_VERIFY_TRACK_INTEGRITY, args) { elem ->
+                DapJson.parseTrackIntegrityReport(DapJson.asJsonObject(elem))
+            }.onSuccess { report ->
+                _purityState.update {
+                    it.copy(
+                        trackIntegrityLoading = false,
+                        trackIntegrityReport = report,
+                        integrityError = null,
+                    )
+                }
+            }.onFailure { err ->
+                _purityState.update {
+                    it.copy(
+                        trackIntegrityLoading = false,
+                        integrityError = err.message ?: "完整性校验失败",
+                    )
+                }
+            }
+        }
+    }
+
+    fun verifyAlbumIntegrity(albumId: String) {
+        val cleanId = albumId.trim()
+        if (cleanId.isEmpty()) return
+        scope.launch {
+            _purityState.update {
+                it.copy(
+                    albumId = cleanId,
+                    albumIntegrityLoading = true,
+                    integrityError = null,
+                    albumIntegrityReport = null,
+                    albumIntegrityProgress = IntegrityProgressEvent(albumId = cleanId, running = true),
+                )
+            }
+            invokeParsed(
+                NativeCommands.FORENSIC_VERIFY_ALBUM_INTEGRITY,
+                JSONObject().put("albumId", cleanId),
+            ) { elem ->
+                DapJson.parseAlbumIntegrityReport(DapJson.asJsonObject(elem))
+            }.onSuccess { report ->
+                _purityState.update {
+                    it.copy(
+                        albumIntegrityLoading = false,
+                        albumIntegrityReport = report,
+                        albumIntegrityProgress = it.albumIntegrityProgress.copy(
+                            done = report.tracks.size,
+                            total = report.totalTracks,
+                            running = false,
+                        ),
+                    )
+                }
+            }.onFailure { err ->
+                _purityState.update {
+                    it.copy(
+                        albumIntegrityLoading = false,
+                        integrityError = err.message ?: "整专完整性体检失败",
+                        albumIntegrityProgress = it.albumIntegrityProgress.copy(running = false),
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelIntegrityVerification() {
+        scope.launch { invokeCommand(NativeCommands.FORENSIC_CANCEL_INTEGRITY) }
+    }
+
+    fun refreshSmartCollections() {
+        scope.launch {
+            _smartCollectionsState.update { it.copy(loading = true, error = null) }
+            invokeParsed(NativeCommands.LIBRARY_LIST_SMART_COLLECTIONS) { elem ->
+                DapJson.parseSmartCollectionList(DapJson.asJsonArray(elem))
+            }.onSuccess { items ->
+                _smartCollectionsState.update { it.copy(loading = false, items = items, error = null) }
+            }.onFailure { err ->
+                _smartCollectionsState.update {
+                    it.copy(loading = false, error = err.message ?: "读取智能专题失败")
+                }
+            }
+        }
+    }
+
+    fun openSmartCollection(summary: SmartCollectionSummary) {
+        scope.launch {
+            _smartCollectionsState.update {
+                it.copy(selectedCollection = summary, detailLoading = true, error = null)
+            }
+            invokeParsed(
+                NativeCommands.LIBRARY_QUERY_SMART_COLLECTION,
+                JSONObject().put("id", summary.id),
+            ) { elem ->
+                val obj = DapJson.asJsonObject(elem)
+                val albs = DapJson.parseLocalAlbumListElement(obj.optJSONArray("albums") ?: JSONArray())
+                val trs = DapJson.parseLocalTrackListElement(obj.optJSONArray("tracks") ?: JSONArray())
+                albs to trs
+            }.onSuccess { (albs, trs) ->
+                _smartCollectionsState.update {
+                    it.copy(detailLoading = false, selectedAlbums = albs, selectedTracks = trs)
+                }
+            }.onFailure { err ->
+                _smartCollectionsState.update {
+                    it.copy(detailLoading = false, error = err.message ?: "加载专题专辑失败")
+                }
+            }
+        }
+    }
+
+    fun closeSmartCollectionDetail() {
+        _smartCollectionsState.update {
+            it.copy(selectedCollection = null, selectedAlbums = emptyList(), selectedTracks = emptyList())
+        }
+    }
+
+    fun playSmartCollection(summary: SmartCollectionSummary) {
+        scope.launch {
+            invokeParsed(
+                NativeCommands.LIBRARY_QUERY_SMART_COLLECTION,
+                JSONObject().put("id", summary.id),
+            ) { elem ->
+                val obj = DapJson.asJsonObject(elem)
+                DapJson.parseLocalTrackListElement(obj.optJSONArray("tracks") ?: JSONArray())
+            }.onSuccess { tracks ->
+                val first = tracks.firstOrNull()
+                if (first != null) {
+                    playTrack(first, tracks)
+                    pushToast("正在连播「${summary.name}」(${tracks.size} 首)", ToastTone.SUCCESS)
+                } else {
+                    pushToast("「${summary.name}」暂无匹配曲目", ToastTone.INFO)
+                }
+            }.onFailure { err ->
+                pushToast(err.message ?: "播放智能专题失败", ToastTone.WARNING)
+            }
+        }
+    }
+
+    fun saveSmartCollection(name: String, rules: SmartCollectionRule, id: String? = null) {
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) return
+        scope.launch {
+            _smartCollectionsState.update { it.copy(saving = true) }
+            val args = JSONObject()
+                .put("name", cleanName)
+                .put("rules", rules.toJson())
+            if (!id.isNullOrBlank()) args.put("id", id)
+            invokeCommand(NativeCommands.LIBRARY_SAVE_SMART_COLLECTION, args).onSuccess {
+                _smartCollectionsState.update { it.copy(saving = false) }
+                refreshSmartCollections()
+                pushToast("已保存智能专题「$cleanName」", ToastTone.SUCCESS)
+            }.onFailure { err ->
+                _smartCollectionsState.update { it.copy(saving = false) }
+                pushToast(err.message ?: "保存智能专题失败", ToastTone.ERROR)
+            }
+        }
+    }
+
+    fun deleteSmartCollection(id: String) {
+        if (id.isBlank() || id.startsWith("preset:")) return
+        scope.launch {
+            invokeCommand(
+                NativeCommands.LIBRARY_DELETE_SMART_COLLECTION,
+                JSONObject().put("id", id),
+            ).onSuccess {
+                _smartCollectionsState.update { st ->
+                    if (st.selectedCollection?.id == id) {
+                        st.copy(selectedCollection = null, selectedAlbums = emptyList(), selectedTracks = emptyList())
+                    } else {
+                        st
+                    }
+                }
+                refreshSmartCollections()
+                pushToast("已删除自定义专题", ToastTone.INFO)
+            }.onFailure { err ->
+                pushToast(err.message ?: "删除专题失败", ToastTone.ERROR)
+            }
+        }
+    }
+
+    fun fetchPcRemoteLyrics(trackId: String) {
+        val cleanId = trackId.trim()
+        if (cleanId.isEmpty()) return
+        scope.launch {
+            _pcLibraryState.update { it.copy(remoteLyricsLoading = true) }
+            invokeParsed(
+                NativeCommands.PC_HOME_GET_LYRICS,
+                JSONObject().put("trackId", cleanId),
+            ) { elem ->
+                DapJson.parsePcRemoteLyrics(DapJson.asJsonObject(elem))
+            }.onSuccess { lyrics ->
+                _pcLibraryState.update {
+                    it.copy(remoteLyricsLoading = false, remoteLyrics = lyrics)
+                }
+            }.onFailure {
+                _pcLibraryState.update { it.copy(remoteLyricsLoading = false) }
+            }
+        }
+    }
+
+    fun fetchPcRemoteBooklet(albumId: String) {
+        val cleanId = albumId.trim()
+        if (cleanId.isEmpty()) return
+        scope.launch {
+            _pcLibraryState.update {
+                it.copy(
+                    remoteBookletLoading = true,
+                    remoteBookletLocalPdfPath = null,
+                    remoteBookletLocalMime = null,
+                )
+            }
+            invokeParsed(
+                NativeCommands.PC_HOME_GET_BOOKLET,
+                JSONObject().put("albumId", cleanId),
+            ) { elem ->
+                DapJson.parsePcRemoteBookletManifest(DapJson.asJsonObject(elem))
+            }.onSuccess { manifest ->
+                _pcLibraryState.update {
+                    it.copy(remoteBookletLoading = false, remoteBooklet = manifest)
+                }
+                val firstPdf = manifest.booklets.firstOrNull { it.kind == "pdf" }
+                    ?: manifest.booklets.firstOrNull()
+                if (firstPdf != null) {
+                    fetchPcRemoteBookletFile(cleanId, firstPdf.index, firstPdf.fileName)
+                }
+            }.onFailure {
+                _pcLibraryState.update { it.copy(remoteBookletLoading = false) }
+            }
+        }
+    }
+
+    fun fetchPcRemoteBookletFile(albumId: String, index: Int, fileName: String) {
+        val cleanId = albumId.trim()
+        if (cleanId.isEmpty()) return
+        scope.launch {
+            _pcLibraryState.update { it.copy(remoteBookletPdfDownloading = true) }
+            val args = JSONObject()
+                .put("albumId", cleanId)
+                .put("index", index)
+                .put("fileName", fileName)
+            invokeParsed(NativeCommands.PC_HOME_FETCH_BOOKLET_FILE, args) { elem ->
+                DapJson.asJsonObject(elem)
+            }.onSuccess { obj ->
+                _pcLibraryState.update {
+                    it.copy(
+                        remoteBookletPdfDownloading = false,
+                        remoteBookletLocalPdfPath = obj.optString("localPath", "").takeIf { p -> p.isNotBlank() && !p.equals("null", ignoreCase = true) },
+                        remoteBookletLocalMime = obj.optString("mimeType", "").takeIf { m -> m.isNotBlank() && !m.equals("null", ignoreCase = true) },
+                    )
+                }
+            }.onFailure {
+                _pcLibraryState.update { it.copy(remoteBookletPdfDownloading = false) }
+            }
+        }
     }
 
     fun exportAlbumDrReportTxt(folderPath: String, albumId: String, reportText: String) {

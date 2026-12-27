@@ -1498,7 +1498,8 @@ impl PcHomeLibraryClient {
             .map_err(|e| AppError::Parse(format!("解析电脑端典藏日志响应失败: {e}")))?;
 
         let remote_bundle_opt = val
-            .get("bundle")
+            .get("journal")
+            .or_else(|| val.get("bundle"))
             .cloned()
             .and_then(|b| {
                 serde_json::from_value::<crate::ecosystem::journal_sync::ListeningJournalBundle>(b)
@@ -1538,11 +1539,220 @@ impl PcHomeLibraryClient {
             "mergedFavoriteAlbums": local_summary.merged_favorite_albums,
             "mergedPlaylists": local_summary.merged_playlists,
             "mergedPlaylistTracks": local_summary.merged_playlist_tracks,
+            "mergedAlbumDrs": local_summary.merged_album_drs,
             "mergedPlayStats": local_summary.merged_play_stats,
             "mergedAlbumStats": local_summary.merged_album_stats,
             "mergedLyricOffsets": local_summary.merged_lyric_offsets,
             "unmatchedCount": local_summary.unmatched_count,
             "remoteSummary": val.get("summary").cloned().unwrap_or(serde_json::Value::Null),
+        }))
+    }
+
+    /// Fetch synchronized/plain lyrics for a remote PC track (`GET /api/lyrics?trackId=...`).
+    pub async fn fetch_remote_lyrics(&self, track_id: &str) -> AppResult<serde_json::Value> {
+        let pairing = self
+            .active_pairing()
+            .ok_or_else(|| AppError::InvalidInput("尚未连接电脑曲库".to_string()))?;
+        let tid = track_id.trim();
+        if tid.is_empty() {
+            return Ok(serde_json::json!({
+                "ok": true,
+                "trackId": "",
+                "hasLyrics": false,
+                "lyricSource": serde_json::Value::Null,
+                "lyricOffsetMs": 0,
+                "syncedLyrics": [],
+                "plainLyrics": serde_json::Value::Null,
+            }));
+        }
+        let url = format!(
+            "http://{}:{}/api/lyrics?trackId={}&pin={}",
+            pairing.host,
+            pairing.http_port,
+            urlencoding::encode(tid),
+            urlencoding::encode(&pairing.pin),
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .header(LAN_PIN_HEADER, &pairing.pin)
+            .send()
+            .await
+            .map_err(|e| AppError::Network(format!("读取电脑端歌词失败: {e}")))?;
+
+        if resp.status().as_u16() == 404 {
+            return Ok(serde_json::json!({
+                "ok": true,
+                "trackId": tid,
+                "hasLyrics": false,
+                "lyricSource": serde_json::Value::Null,
+                "lyricOffsetMs": 0,
+                "syncedLyrics": [],
+                "plainLyrics": serde_json::Value::Null,
+            }));
+        }
+        if !resp.status().is_success() {
+            return Err(AppError::Network(format!(
+                "电脑端歌词接口返回 HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        resp.json::<serde_json::Value>()
+            .await
+            .map_err(|e| AppError::Parse(format!("解析电脑端歌词响应失败: {e}")))
+    }
+
+    /// Fetch booklet PDF/image manifest & EAC/XLD rip logs for a remote PC album (`GET /api/booklet?albumId=...`).
+    pub async fn fetch_remote_booklet_manifest(&self, album_id: &str) -> AppResult<serde_json::Value> {
+        let pairing = self
+            .active_pairing()
+            .ok_or_else(|| AppError::InvalidInput("尚未连接电脑曲库".to_string()))?;
+        let aid = album_id.trim();
+        if aid.is_empty() {
+            return Ok(serde_json::json!({
+                "ok": true,
+                "albumId": "",
+                "booklets": [],
+                "ripLogs": [],
+            }));
+        }
+        let url = format!(
+            "http://{}:{}/api/booklet?albumId={}&pin={}",
+            pairing.host,
+            pairing.http_port,
+            urlencoding::encode(aid),
+            urlencoding::encode(&pairing.pin),
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .header(LAN_PIN_HEADER, &pairing.pin)
+            .send()
+            .await
+            .map_err(|e| AppError::Network(format!("读取电脑端画册清单失败: {e}")))?;
+
+        if resp.status().as_u16() == 404 {
+            return Ok(serde_json::json!({
+                "ok": true,
+                "albumId": aid,
+                "booklets": [],
+                "ripLogs": [],
+            }));
+        }
+        if !resp.status().is_success() {
+            return Err(AppError::Network(format!(
+                "电脑端画册接口返回 HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        resp.json::<serde_json::Value>()
+            .await
+            .map_err(|e| AppError::Parse(format!("解析电脑端画册响应失败: {e}")))
+    }
+
+    /// Stream and cache a remote PC booklet file (`GET /api/booklet/file?albumId=...&index=...`)
+    /// into `<cache_dir>/pc_booklets/` (bounded <= 64 MiB) so native `PdfRenderer` can display it.
+    pub async fn download_remote_booklet_file(
+        &self,
+        album_id: &str,
+        index: usize,
+        file_name: &str,
+        cache_dir: &Path,
+    ) -> AppResult<serde_json::Value> {
+        use futures_util::StreamExt;
+        use std::io::Write;
+
+        let pairing = self
+            .active_pairing()
+            .ok_or_else(|| AppError::InvalidInput("尚未连接电脑曲库".to_string()))?;
+        let aid = album_id.trim();
+        if aid.is_empty() {
+            return Err(AppError::InvalidInput("缺少 albumId 参数".to_string()));
+        }
+
+        let safe_name = sanitize_fs_segment(file_name, &format!("booklet_{index}.pdf"));
+        let safe_aid = sanitize_fs_segment(aid, "album");
+        let dir = cache_dir.join("pc_booklets");
+        std::fs::create_dir_all(&dir)?;
+        let dest = dir.join(format!("{safe_aid}_{index}_{safe_name}"));
+
+        let url = format!(
+            "http://{}:{}/api/booklet/file?albumId={}&index={}&pin={}",
+            pairing.host,
+            pairing.http_port,
+            urlencoding::encode(aid),
+            index,
+            urlencoding::encode(&pairing.pin),
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .header(LAN_PIN_HEADER, &pairing.pin)
+            .send()
+            .await
+            .map_err(|e| AppError::Network(format!("下载电脑端画册文件失败: {e}")))?;
+
+        if !resp.status().is_success() {
+            return Err(AppError::Network(format!(
+                "电脑端画册文件返回 HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let mime_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/pdf")
+            .to_string();
+        if let Some(cl) = resp.content_length() {
+            if cl > 64 * 1024 * 1024 {
+                return Err(AppError::InvalidInput("画册文件超过 64 MiB 限制".to_string()));
+            }
+            if dest.is_file() {
+                if let Ok(m) = std::fs::metadata(&dest) {
+                    if m.len() == cl && cl > 0 {
+                        return Ok(serde_json::json!({
+                            "ok": true,
+                            "localPath": dest.to_string_lossy(),
+                            "mimeType": mime_type,
+                            "sizeBytes": cl,
+                            "cached": true,
+                        }));
+                    }
+                }
+            }
+        }
+
+        let tmp = dir.join(format!(".{safe_aid}_{index}_{}.part", uuid::Uuid::new_v4().simple()));
+        let mut out_file = std::fs::File::create(&tmp)?;
+        let mut stream = resp.bytes_stream();
+        let mut written = 0u64;
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res.map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                AppError::Network(format!("读取画册数据流失败: {e}"))
+            })?;
+            written += chunk.len() as u64;
+            if written > 64 * 1024 * 1024 {
+                drop(out_file);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(AppError::InvalidInput("画册文件超过 64 MiB 限制".to_string()));
+            }
+            out_file.write_all(&chunk).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                AppError::Io(e.to_string())
+            })?;
+        }
+        out_file.flush()?;
+        drop(out_file);
+        std::fs::rename(&tmp, &dest)?;
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "localPath": dest.to_string_lossy(),
+            "mimeType": mime_type,
+            "sizeBytes": written,
+            "cached": false,
         }))
     }
 

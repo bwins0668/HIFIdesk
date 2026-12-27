@@ -405,6 +405,42 @@ pub extern "system" fn Java_net_cnhifi_hiresdap_core_NativeBridge_nativeReadLive
     .unwrap_or(0)
 }
 
+/// `NativeBridge.nativeReadLiveStereoTelemetryPacked(): Long`
+///
+/// Zero-JSON, lock-free 60 FPS stereo phase correlation (`-1.00..+1.00`) & crest headroom (`0..48 dB`).
+#[no_mangle]
+pub extern "system" fn Java_net_cnhifi_hiresdap_core_NativeBridge_nativeReadLiveStereoTelemetryPacked<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+) -> jlong {
+    catch_unwind(AssertUnwindSafe(|| {
+        get_global_core()
+            .map(|core| core.audio.read_live_stereo_telemetry_packed() as jlong)
+            .unwrap_or(0)
+    }))
+    .unwrap_or(0)
+}
+
+/// `NativeBridge.nativeSetMeterStageVisible(visible: Boolean)`
+///
+/// Foreground-only stage gate (`true` only while NowPlayingStage or SignalPathSheet is visible).
+#[no_mangle]
+pub extern "system" fn Java_net_cnhifi_hiresdap_core_NativeBridge_nativeSetMeterStageVisible<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    visible: jboolean,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(core) = get_global_core() {
+            core.audio.set_meter_stage_visible(visible != JNI_FALSE);
+        }
+    }));
+}
+
 /// `NativeBridge.nativeSetUiVisibility(visible: Boolean)`
 ///
 /// Zero-JSON screen-off silent mode toggle (`false` suppresses 4 Hz telemetry & `-19` peak `log10()`).

@@ -437,6 +437,54 @@ pub struct EnrichedLocalAlbum {
     pub label: String,
     #[serde(default)]
     pub catalog_no: String,
+    #[serde(default)]
+    pub official_dr: u8,
+}
+
+/// Filter rule for a Dynamic Smart Audiophile Collection (`smart_playlists`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartCollectionRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_key: Option<String>,
+    #[serde(default)]
+    pub containers: Vec<String>,
+    #[serde(default)]
+    pub min_sample_rate: u32,
+    #[serde(default)]
+    pub include_dsd: bool,
+    #[serde(default)]
+    pub min_dr: u8,
+    #[serde(default)]
+    pub composer_keyword: String,
+    #[serde(default)]
+    pub label_keyword: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year_min: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year_max: Option<i32>,
+    #[serde(default)]
+    pub favorites_only: bool,
+    #[serde(default)]
+    pub unplayed_only: bool,
+    #[serde(default)]
+    pub sort_by: String,
+    #[serde(default)]
+    pub limit_albums: u32,
+}
+
+/// Summary row for a built-in or user-saved Dynamic Smart Collection.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartCollectionSummary {
+    pub id: String,
+    pub name: String,
+    pub subtitle: String,
+    pub built_in: bool,
+    pub rules: SmartCollectionRule,
+    pub matching_albums: u32,
+    pub matching_tracks: u32,
+    pub updated_at: i64,
 }
 
 /// Lightweight owned-album digest for fast online catalog ownership & upgrade badge matching.

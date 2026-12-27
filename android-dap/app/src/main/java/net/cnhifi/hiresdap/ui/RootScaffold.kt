@@ -39,6 +39,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -59,6 +60,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import net.cnhifi.hiresdap.core.NativeBridge
 import net.cnhifi.hiresdap.state.AppViewModel
 import net.cnhifi.hiresdap.state.AuthWebViewMode
 import net.cnhifi.hiresdap.state.DapTab
@@ -123,6 +125,11 @@ fun RootScaffold(
     val authWebViewRequest by viewModel.authWebViewRequest.collectAsStateWithLifecycle()
     val toasts by viewModel.toasts.collectAsStateWithLifecycle()
     val uacVolumeHud by viewModel.uacVolumeHudState.collectAsStateWithLifecycle()
+
+    // Redline #2: Bypass read-only level/phase/crest math executes ONLY when NowPlayingStage (or SignalPathSheet) is foreground.
+    LaunchedEffect(nowPlayingExpanded) {
+        NativeBridge.setMeterStageVisibleSafe(nowPlayingExpanded)
+    }
 
     // Isolated boolean slices so 4Hz ticks or unrelated state updates never recompose RootScaffold
     val isAudioActive by remember(viewModel) {

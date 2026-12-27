@@ -95,6 +95,8 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -104,6 +106,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -153,6 +156,9 @@ import net.cnhifi.hiresdap.state.LocalTrack
 import net.cnhifi.hiresdap.state.OmniSearchUiState
 import net.cnhifi.hiresdap.state.PlayHistoryEntry
 import net.cnhifi.hiresdap.state.Playlist
+import net.cnhifi.hiresdap.state.SmartCollectionRule
+import net.cnhifi.hiresdap.state.SmartCollectionSummary
+import net.cnhifi.hiresdap.state.SmartCollectionsUiState
 import net.cnhifi.hiresdap.state.ToastTone
 import net.cnhifi.hiresdap.state.TrackPlayStat
 import net.cnhifi.hiresdap.ui.components.AlbumThumbImage
@@ -306,6 +312,7 @@ fun LibraryScreen(
     onRequestAllFilesAccess: (() -> Unit)? = null,
 ) {
     val libraryState by viewModel.libraryState.collectAsStateWithLifecycle()
+    val smartCollectionsState by viewModel.smartCollectionsState.collectAsStateWithLifecycle()
     val omniSearchState by viewModel.omniSearchState.collectAsStateWithLifecycle()
     val uiPrefs by viewModel.uiPrefs.collectAsStateWithLifecycle()
     val hasAllFilesAccess by viewModel.hasAllFilesAccessState.collectAsStateWithLifecycle()
@@ -596,6 +603,8 @@ fun LibraryScreen(
             "fav_playlists" -> {
                 if (favPlaylistSegment == "favorites") {
                     viewModel.refreshFavoriteTracks()
+                } else if (favPlaylistSegment == "smart") {
+                    viewModel.refreshSmartCollections()
                 }
             }
         }
@@ -836,6 +845,9 @@ fun LibraryScreen(
         favPlaylistSegment == "playlists" &&
         playlistDetailOpen &&
         activePlaylist != null
+    val isInSmartCollectionDetail = effectiveSubTab == "fav_playlists" &&
+        favPlaylistSegment == "smart" &&
+        smartCollectionsState.selectedCollection != null
     val canNavigateFolderUp = effectiveSubTab == "folders" &&
         (libraryState.folderCurrentPath.isNotEmpty() || libraryState.folderParentPath != null)
     val hasActiveSearch = searchDraft.isNotEmpty() || libraryState.searchQuery.isNotEmpty()
@@ -847,6 +859,7 @@ fun LibraryScreen(
         specMatrixExpanded ||
         isInArtistDetail ||
         isInActivePlaylist ||
+        isInSmartCollectionDetail ||
         canNavigateFolderUp ||
         effectiveSubTab != "albums"
 
@@ -872,6 +885,9 @@ fun LibraryScreen(
             }
             isInActivePlaylist -> {
                 playlistDetailOpen = false
+            }
+            isInSmartCollectionDetail -> {
+                viewModel.closeSmartCollectionDetail()
             }
             canNavigateFolderUp -> {
                 navigateToFolder(libraryState.folderParentPath.orEmpty())
@@ -1196,6 +1212,7 @@ fun LibraryScreen(
                                 onSelectFavPlaylistSegment = { seg ->
                                     favPlaylistSegment = seg
                                     if (seg == "favorites") viewModel.refreshFavoriteTracks()
+                                    if (seg == "smart") viewModel.refreshSmartCollections()
                                 },
                                 onSelectHistorySegment = { historySegment = it },
                                 onRefreshHistory = viewModel::refreshPlayHistory,
@@ -1389,8 +1406,8 @@ fun LibraryScreen(
                                 onPlayMostPlayed = viewModel::playMostPlayedTrack,
                             )
 
-                            "fav_playlists" -> if (favPlaylistSegment == "favorites") {
-                                FavoritesSubView(
+                            "fav_playlists" -> when (favPlaylistSegment) {
+                                "favorites" -> FavoritesSubView(
                                     favoriteAlbums = favoriteAlbums,
                                     favoriteTracks = favoriteTracks,
                                     gridColumns = libraryState.gridColumns,
@@ -1414,8 +1431,25 @@ fun LibraryScreen(
                                     },
                                     onToggleTrackSelection = viewModel::toggleTrackSelection,
                                 )
-                            } else {
-                                PlaylistsSubView(
+
+                                "smart" -> SmartCollectionsSubView(
+                                    state = smartCollectionsState,
+                                    gridColumns = libraryState.gridColumns,
+                                    playStats = libraryState.playStats,
+                                    bottomContentPadding = bottomContentPadding,
+                                    onRefresh = viewModel::refreshSmartCollections,
+                                    onOpenCollection = viewModel::openSmartCollection,
+                                    onBackToList = viewModel::closeSmartCollectionDetail,
+                                    onPlayCollection = viewModel::playSmartCollection,
+                                    onOpenAlbum = ::enterAlbumDetail,
+                                    onAlbumLongPress = { contextTarget = ContextTarget.Album(it) },
+                                    onSaveCustomCollection = { name, rule ->
+                                        viewModel.saveSmartCollection(name, rule)
+                                    },
+                                    onDeleteCustomCollection = viewModel::deleteSmartCollection,
+                                )
+
+                                else -> PlaylistsSubView(
                                     playlists = libraryState.playlists,
                                     activePlaylist = activePlaylist,
                                     playlistDetailOpen = playlistDetailOpen,
@@ -1545,6 +1579,7 @@ fun LibraryScreen(
                             onSelectFavPlaylistSegment = { seg ->
                                 favPlaylistSegment = seg
                                 if (seg == "favorites") viewModel.refreshFavoriteTracks()
+                                if (seg == "smart") viewModel.refreshSmartCollections()
                             },
                             onSelectHistorySegment = { historySegment = it },
                             onRefreshHistory = viewModel::refreshPlayHistory,
@@ -2530,6 +2565,12 @@ private fun LibraryScrollAwayToolbar(
                             selected = favPlaylistSegment == "playlists",
                             onClick = { onSelectFavPlaylistSegment("playlists") },
                             modifier = Modifier.widthIn(min = 46.dp),
+                        )
+                        CompactSegmentTab(
+                            label = "智能专题",
+                            selected = favPlaylistSegment == "smart",
+                            onClick = { onSelectFavPlaylistSegment("smart") },
+                            modifier = Modifier.widthIn(min = 60.dp),
                         )
                     }
                     Spacer(modifier = Modifier.weight(1f))
@@ -3619,9 +3660,10 @@ private fun LocalAlbumGridCard(
                 )
                 if (!compact) {
                     val discInfo = if (album.discCount > 1) "${album.discCount}碟 · " else ""
+                    val drInfo = if (album.officialDr > 0) " · DR${album.officialDr}" else ""
                     val playInfo = if (playCount > 0) " · ${playCount}次" else ""
                     Text(
-                        text = "$discInfo${album.trackCount}轨 · ${formatDurationClock(album.totalDurationSecs)}$playInfo",
+                        text = "$discInfo${album.trackCount}轨 · ${formatDurationClock(album.totalDurationSecs)}$drInfo$playInfo",
                         color = DapColors.textMuted,
                         style = DapTypography.tabularClock.copy(fontSize = 11.sp),
                         maxLines = 1,
@@ -3869,6 +3911,13 @@ private fun HierarchicalAlbumDetailView(
                                     SpecBadgePill(
                                         text = editionTag,
                                         tone = BadgeTone.GOLD,
+                                        compact = true,
+                                    )
+                                }
+                                if (album.officialDr > 0) {
+                                    SpecBadgePill(
+                                        text = "DR${album.officialDr}",
+                                        tone = if (album.officialDr >= 12) BadgeTone.EMERALD else BadgeTone.GOLD,
                                         compact = true,
                                     )
                                 }
@@ -8037,6 +8086,597 @@ private fun LibraryOmniSearchResultsView(
                             onLongClick = { trackOverflowCallbacks.onOpenMoreDialog(track) },
                         )
                         HorizontalDivider(thickness = 0.5.dp, color = DapColors.borderSubtle)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SmartCollectionsSubView(
+    state: SmartCollectionsUiState,
+    gridColumns: Int,
+    playStats: Map<String, AlbumPlayStat>,
+    bottomContentPadding: Dp,
+    onRefresh: () -> Unit,
+    onOpenCollection: (SmartCollectionSummary) -> Unit,
+    onBackToList: () -> Unit,
+    onPlayCollection: (SmartCollectionSummary) -> Unit,
+    onOpenAlbum: (LocalAlbum) -> Unit,
+    onAlbumLongPress: (LocalAlbum) -> Unit,
+    onSaveCustomCollection: (name: String, rule: SmartCollectionRule) -> Unit,
+    onDeleteCustomCollection: (id: String) -> Unit,
+) {
+    var showCreateDialog by rememberSaveable { mutableStateOf(false) }
+
+    val selected = state.selectedCollection
+    if (selected != null) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(DapColors.surface)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onBackToList),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = "返回智能专题",
+                        tint = DapColors.textPrimary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = selected.name,
+                        color = DapColors.textPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "${state.selectedAlbums.size} 专辑 · ${state.selectedTracks.size} 曲目",
+                        color = DapColors.textSecondary,
+                        style = DapTypography.tabularClock.copy(fontSize = 11.sp),
+                        maxLines = 1,
+                    )
+                }
+                Surface(
+                    onClick = { onPlayCollection(selected) },
+                    enabled = state.selectedTracks.isNotEmpty(),
+                    modifier = Modifier.heightIn(min = 38.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    color = DapColors.gold,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = null,
+                            tint = DapColors.onGold,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "整组连播",
+                            color = DapColors.onGold,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = DapColors.borderSubtle)
+
+            if (state.detailLoading) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(24.dp),
+                        color = DapColors.gold,
+                        strokeWidth = 2.dp,
+                    )
+                }
+            } else if (state.selectedAlbums.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "当前规则下暂无匹配专辑",
+                        color = DapColors.textSecondary,
+                        fontSize = 13.sp,
+                    )
+                }
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(gridColumns.coerceIn(2, 3)),
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        start = 10.dp,
+                        end = 10.dp,
+                        top = 10.dp,
+                        bottom = bottomContentPadding + 12.dp,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(
+                        items = state.selectedAlbums,
+                        key = { "smart_alb_${it.id}" },
+                        contentType = { "smart_album_card" },
+                    ) { alb ->
+                        LocalAlbumGridCard(
+                            album = alb,
+                            compact = gridColumns >= 3,
+                            playCount = playStats[alb.id]?.playCount ?: alb.playCount,
+                            onClick = { onOpenAlbum(alb) },
+                            onLongClick = { onAlbumLongPress(alb) },
+                        )
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "动态发烧专题 (${state.items.size})",
+                color = DapColors.textSecondary,
+                style = DapTypography.tabularClock.copy(fontSize = 12.sp),
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Surface(
+                    onClick = onRefresh,
+                    modifier = Modifier.size(38.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    color = DapColors.elevated,
+                    border = BorderStroke(0.75.dp, DapColors.border),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "刷新智能专题",
+                            tint = DapColors.textSecondary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+                Surface(
+                    onClick = { showCreateDialog = true },
+                    modifier = Modifier.heightIn(min = 38.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    color = DapColors.gold,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = null,
+                            tint = DapColors.onGold,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text(
+                            text = "新建专题",
+                            color = DapColors.onGold,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (state.loading && state.items.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(24.dp),
+                    color = DapColors.gold,
+                    strokeWidth = 2.dp,
+                )
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    start = 12.dp,
+                    end = 12.dp,
+                    top = 2.dp,
+                    bottom = bottomContentPadding + 16.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(
+                    items = state.items,
+                    key = { "smart_item_${it.id}" },
+                    contentType = { "smart_collection_card" },
+                ) { item ->
+                    Surface(
+                        onClick = { onOpenCollection(item) },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        color = DapColors.surface,
+                        border = BorderStroke(0.75.dp, DapColors.border),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = item.name,
+                                        color = DapColors.textPrimary,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    SpecBadgePill(
+                                        text = if (item.builtIn) "内置" else "自定义",
+                                        tone = if (item.builtIn) BadgeTone.GOLD else BadgeTone.NEUTRAL,
+                                        compact = true,
+                                    )
+                                }
+                                if (item.subtitle.isNotBlank()) {
+                                    Text(
+                                        text = item.subtitle,
+                                        color = DapColors.textSecondary,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Text(
+                                    text = "${item.matchingAlbums} 专辑 · ${item.matchingTracks} 曲目",
+                                    color = DapColors.textMuted,
+                                    style = DapTypography.tabularClock.copy(fontSize = 11.sp),
+                                    maxLines = 1,
+                                )
+                            }
+
+                            Surface(
+                                onClick = { onPlayCollection(item) },
+                                enabled = item.matchingTracks > 0,
+                                modifier = Modifier.heightIn(min = 38.dp),
+                                shape = RoundedCornerShape(8.dp),
+                                color = DapColors.goldMuted,
+                                border = BorderStroke(0.75.dp, DapColors.gold.copy(alpha = 0.5f)),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PlayArrow,
+                                        contentDescription = null,
+                                        tint = DapColors.gold,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Text(
+                                        text = "连播",
+                                        color = DapColors.gold,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                            }
+
+                            if (!item.builtIn) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { onDeleteCustomCollection(item.id) },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Delete,
+                                        contentDescription = "删除自定义专题",
+                                        tint = DapColors.textMuted,
+                                        modifier = Modifier.size(17.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showCreateDialog) {
+        CreateSmartCollectionDialog(
+            saving = state.saving,
+            onDismiss = { showCreateDialog = false },
+            onConfirm = { name, rule ->
+                onSaveCustomCollection(name, rule)
+                showCreateDialog = false
+            },
+        )
+    }
+}
+
+@Composable
+private fun CreateSmartCollectionDialog(
+    saving: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: (name: String, rule: SmartCollectionRule) -> Unit,
+) {
+    var name by rememberSaveable { mutableStateOf("") }
+    var minDr by rememberSaveable { mutableIntStateOf(0) }
+    var minSampleRate by rememberSaveable { mutableIntStateOf(0) }
+    var includeDsd by rememberSaveable { mutableStateOf(false) }
+    var favoritesOnly by rememberSaveable { mutableStateOf(false) }
+    var unplayedOnly by rememberSaveable { mutableStateOf(false) }
+    var composerKeyword by rememberSaveable { mutableStateOf("") }
+    var labelKeyword by rememberSaveable { mutableStateOf("") }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .imePadding(),
+            shape = RoundedCornerShape(14.dp),
+            color = DapColors.surface,
+            border = BorderStroke(1.dp, DapColors.border),
+        ) {
+            Column(
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "新建动态智能专题",
+                        color = DapColors.textPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onDismiss),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "关闭",
+                            tint = DapColors.textSecondary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("专题名称", fontSize = 12.sp) },
+                    placeholder = { Text("例如：DG 古典高动态母带", fontSize = 12.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = DapColors.gold,
+                        unfocusedBorderColor = DapColors.border,
+                        focusedTextColor = DapColors.textPrimary,
+                        unfocusedTextColor = DapColors.textPrimary,
+                        focusedLabelColor = DapColors.gold,
+                        unfocusedLabelColor = DapColors.textSecondary,
+                    ),
+                )
+
+                Text("动态范围门限 (DR)", color = DapColors.textSecondary, fontSize = 11.sp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(0 to "不限", 10 to "DR10+", 12 to "DR12+", 14 to "DR14+").forEach { (v, label) ->
+                        val active = minDr == v
+                        Surface(
+                            onClick = { minDr = v },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 36.dp),
+                            shape = RoundedCornerShape(7.dp),
+                            color = if (active) DapColors.goldMuted else DapColors.bg,
+                            border = BorderStroke(0.75.dp, if (active) DapColors.gold else DapColors.border),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = label,
+                                    color = if (active) DapColors.gold else DapColors.textSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Text("解析度与 DSD", color = DapColors.textSecondary, fontSize = 11.sp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(0 to "不限", 88200 to "88.2k+", 96000 to "96k+", 192000 to "192k+").forEach { (v, label) ->
+                        val active = minSampleRate == v
+                        Surface(
+                            onClick = { minSampleRate = v },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 36.dp),
+                            shape = RoundedCornerShape(7.dp),
+                            color = if (active) DapColors.goldMuted else DapColors.bg,
+                            border = BorderStroke(0.75.dp, if (active) DapColors.gold else DapColors.border),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = label,
+                                    color = if (active) DapColors.gold else DapColors.textSecondary,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(
+                        Triple("含 DSD", includeDsd) { includeDsd = !includeDsd },
+                        Triple("仅收藏", favoritesOnly) { favoritesOnly = !favoritesOnly },
+                        Triple("仅未听", unplayedOnly) { unplayedOnly = !unplayedOnly },
+                    ).forEach { (label, active, toggle) ->
+                        Surface(
+                            onClick = toggle,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 36.dp),
+                            shape = RoundedCornerShape(7.dp),
+                            color = if (active) DapColors.goldMuted else DapColors.bg,
+                            border = BorderStroke(0.75.dp, if (active) DapColors.gold else DapColors.border),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = label,
+                                    color = if (active) DapColors.gold else DapColors.textSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = composerKeyword,
+                        onValueChange = { composerKeyword = it },
+                        label = { Text("作曲家关键词", fontSize = 11.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = DapColors.gold,
+                            unfocusedBorderColor = DapColors.border,
+                            focusedTextColor = DapColors.textPrimary,
+                            unfocusedTextColor = DapColors.textPrimary,
+                        ),
+                    )
+                    OutlinedTextField(
+                        value = labelKeyword,
+                        onValueChange = { labelKeyword = it },
+                        label = { Text("厂牌关键词", fontSize = 11.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = DapColors.gold,
+                            unfocusedBorderColor = DapColors.border,
+                            focusedTextColor = DapColors.textPrimary,
+                            unfocusedTextColor = DapColors.textPrimary,
+                        ),
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Surface(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 44.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        color = DapColors.elevated,
+                        border = BorderStroke(0.75.dp, DapColors.border),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text("取消", color = DapColors.textPrimary, fontSize = 12.sp)
+                        }
+                    }
+                    Surface(
+                        onClick = {
+                            onConfirm(
+                                name.trim(),
+                                SmartCollectionRule(
+                                    minDr = minDr,
+                                    minSampleRate = minSampleRate,
+                                    includeDsd = includeDsd,
+                                    favoritesOnly = favoritesOnly,
+                                    unplayedOnly = unplayedOnly,
+                                    composerKeyword = composerKeyword.trim(),
+                                    labelKeyword = labelKeyword.trim(),
+                                    sortBy = if (minDr > 0) "dr_desc" else "added_desc",
+                                ),
+                            )
+                        },
+                        enabled = !saving && name.trim().isNotEmpty(),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 44.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        color = DapColors.gold,
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = if (saving) "保存中..." else "保存专题",
+                                color = DapColors.onGold,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
                     }
                 }
             }
