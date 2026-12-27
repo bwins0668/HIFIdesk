@@ -58,11 +58,11 @@ use crate::dap::DapService;
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AlbumBookletAssets, AlbumCoverUpdateResult, AlbumDetail, AlbumDrReport, AppSettings,
-    AppUpdateCheckResult, AudioDeviceInfo, AuditionTrack, AutoFetchCoversSummary, BaiduAuthStatus,
-    BaiduConfig, BaiduOAuthStartResult, BaiduSharePreview, CatalogPage, CatalogSection,
-    CloudStreamPlayRequest, DacCapabilities, DapCacheStats, DapDeleteRequest, DapDeleteResult,
-    DapDeviceInfo, DapFolderEntry, DapImportToLocalResult, DapJunkCleanupResult,
+    AlbumBookletAssets, AlbumCoverUpdateResult, AlbumDetail, AlbumDrReport, AlbumIntegrityReport,
+    AppSettings, AppUpdateCheckResult, AudioDeviceInfo, AuditionTrack, AutoFetchCoversSummary,
+    BaiduAuthStatus, BaiduConfig, BaiduOAuthStartResult, BaiduSharePreview, CatalogPage,
+    CatalogSection, CloudStreamPlayRequest, DacCapabilities, DapCacheStats, DapDeleteRequest,
+    DapDeleteResult, DapDeviceInfo, DapFolderEntry, DapImportToLocalResult, DapJunkCleanupResult,
     DapLibrarySnapshot, DapModifyResult, DapSyncRequest, DapSyncResult, DapTrack,
     DapUpdateAlbumRequest, DapUpdateTrackRequest, DownloadTask, EnqueueTaskRequest,
     HandoffTrackDescriptor, JournalExportResult, JournalMergeSummary, JournalSyncResult,
@@ -71,9 +71,11 @@ use crate::models::{
     LibraryFolderBrowseResult, LibraryPlayHistorySnapshot, LibraryScanSummary, LocalAlbum,
     LocalTrack, NewReleaseNotice, OnlineCoverCandidate, OpticalDiscSnapshot, OpticalRipRequest,
     OpticalRipResult, OpticalUpdateMetaRequest, PcLanServerStatus, PlaybackState, Playlist,
-    RepackageExecuteRequest, RepackageExecuteResult, RepackagePreview, RipLogItem, SiteAuthStatus,
-    TagFilenameApplyRequest, TagFilenameApplyResult, TagFilenamePreviewRequest,
-    TagFilenamePreviewResult, UpdateLocalAlbumMetaRequest,
+    RemoteBookletCatalog, RemoteLyricsResponse, RepackageExecuteRequest, RepackageExecuteResult,
+    RepackagePreview, RipLogItem, SiteAuthStatus, SmartPlaylistEvaluation, SmartPlaylistRecord,
+    SmartPlaylistUpsertRequest, StereoTelemetrySnapshot, TagFilenameApplyRequest,
+    TagFilenameApplyResult, TagFilenamePreviewRequest, TagFilenamePreviewResult,
+    UpdateLocalAlbumMetaRequest,
 };
 use crate::optical::OpticalService;
 use crate::pipeline::batch_manage::PipelineBatchResult;
@@ -117,6 +119,8 @@ pub struct AppState {
     pub sacd_export_ctl: SacdExportControl,
     pub cue_split_ctl: CueSplitControl,
     pub repackage_control: crate::audio::repackager::RepackageControl,
+    pub integrity_control: crate::audio::integrity_verifier::IntegrityControl,
+    pub level_analyzer: Arc<crate::audio::level_meter::StereoLevelAnalyzer>,
     pub watcher_ctl: crate::audio::watcher::WatcherPauseController,
     pub batch_purity_ctl: crate::audio::batch_purity::BatchPurityControl,
     pub dap_batch_cancel: crate::dap::batch_ops::DapBatchCancelToken,
@@ -1530,6 +1534,74 @@ async fn library_backfill_classical_meta(
     Ok(updated)
 }
 
+#[tauri::command]
+async fn library_verify_album_integrity(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    album_id: String,
+) -> AppResult<AlbumIntegrityReport> {
+    let db = state.db.clone();
+    let control = state.integrity_control.clone();
+    control.reset();
+    let app_emit = app.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::audio::integrity_verifier::verify_album_integrity(
+            &db,
+            &album_id,
+            &control,
+            move |ev| {
+                let _ = app_emit.emit("library:integrity-progress", &ev);
+            },
+        )
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Verify album integrity task failed: {e}")))?
+}
+
+#[tauri::command]
+fn library_cancel_integrity_verify(state: State<'_, AppState>) -> AppResult<bool> {
+    state.integrity_control.cancel();
+    Ok(true)
+}
+
+#[tauri::command]
+fn library_set_album_official_dr(
+    state: State<'_, AppState>,
+    album_id: String,
+    official_dr: u8,
+) -> AppResult<bool> {
+    state.db.set_album_official_dr(&album_id, official_dr)
+}
+
+#[tauri::command]
+fn smart_playlists_list(state: State<'_, AppState>) -> AppResult<Vec<SmartPlaylistRecord>> {
+    state.db.list_smart_playlists()
+}
+
+#[tauri::command]
+async fn smart_playlist_evaluate(
+    state: State<'_, AppState>,
+    smart_id: String,
+) -> AppResult<SmartPlaylistEvaluation> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || db.evaluate_smart_playlist(&smart_id))
+        .await
+        .map_err(|e| AppError::Internal(format!("Evaluate smart playlist task failed: {e}")))?
+}
+
+#[tauri::command]
+fn smart_playlist_upsert(
+    state: State<'_, AppState>,
+    request: SmartPlaylistUpsertRequest,
+) -> AppResult<SmartPlaylistRecord> {
+    state.db.upsert_smart_playlist(&request)
+}
+
+#[tauri::command]
+fn smart_playlist_delete(state: State<'_, AppState>, smart_id: String) -> AppResult<bool> {
+    state.db.delete_smart_playlist(&smart_id)
+}
+
 // ============================================================================
 // Audio Player (`libmpv`) Commands
 // ============================================================================
@@ -1845,6 +1917,39 @@ fn player_set_release_exclusive_on_pause(
     settings.release_exclusive_on_pause = enabled;
     state.db.save_settings(&settings)?;
     state.audio.set_release_exclusive_on_pause(enabled)
+}
+
+#[tauri::command]
+async fn audio_sample_level_phase(
+    state: State<'_, AppState>,
+    position_secs: Option<f64>,
+) -> AppResult<StereoTelemetrySnapshot> {
+    // STRICT REDLINE #0: Read-only metadata snapshot ONLY — zero libmpv engine interaction,
+    // zero `af=` audio filters, zero WASAPI Exclusive / DoP stream mutation.
+    let pb = state.audio.get_state();
+    let Some(track) = pb.current_track else {
+        return Ok(StereoTelemetrySnapshot::default());
+    };
+    if pb.is_audition {
+        return Ok(StereoTelemetrySnapshot {
+            available: false,
+            track_id: track.id,
+            ..Default::default()
+        });
+    }
+    let pos = position_secs
+        .filter(|p| p.is_finite() && *p >= 0.0)
+        .unwrap_or_else(|| {
+            if pb.position_secs.is_finite() && pb.position_secs >= 0.0 {
+                pb.position_secs
+            } else {
+                0.0
+            }
+        });
+    let analyzer = Arc::clone(&state.level_analyzer);
+    tokio::task::spawn_blocking(move || analyzer.sample_track_window(&track, pos))
+        .await
+        .map_err(|e| AppError::Internal(format!("Sample stereo level/phase task failed: {e}")))
 }
 
 // ============================================================================
@@ -2879,6 +2984,30 @@ async fn dap_sync_journal_with_player(
 
     let _ = app.emit("library:auto-refreshed", ());
     Ok(res)
+}
+
+#[tauri::command]
+async fn dap_remote_get_lyrics(
+    state: State<'_, AppState>,
+    track_id: String,
+    device_id: Option<String>,
+) -> AppResult<RemoteLyricsResponse> {
+    let dap = state.dap.clone();
+    tokio::task::spawn_blocking(move || dap.get_remote_lyrics(device_id.as_deref(), &track_id))
+        .await
+        .map_err(|e| AppError::Internal(format!("DAP remote get_lyrics task failed: {e}")))?
+}
+
+#[tauri::command]
+async fn dap_remote_get_booklet(
+    state: State<'_, AppState>,
+    album_id: String,
+    device_id: Option<String>,
+) -> AppResult<RemoteBookletCatalog> {
+    let dap = state.dap.clone();
+    tokio::task::spawn_blocking(move || dap.get_remote_booklet(device_id.as_deref(), &album_id))
+        .await
+        .map_err(|e| AppError::Internal(format!("DAP remote get_booklet task failed: {e}")))?
 }
 
 // ============================================================================
@@ -4020,6 +4149,8 @@ pub fn run() {
             let sacd_export_ctl = SacdExportControl::new();
             let cue_split_ctl = CueSplitControl::new();
             let repackage_control = crate::audio::repackager::RepackageControl::new();
+            let integrity_control = crate::audio::integrity_verifier::IntegrityControl::new();
+            let level_analyzer = Arc::new(crate::audio::level_meter::StereoLevelAnalyzer::new());
             let watcher_ctl = WatcherPauseController::new();
             let batch_purity_ctl = BatchPurityControl::new();
             let dap_batch_cancel = DapBatchCancelToken::new();
@@ -4284,6 +4415,8 @@ pub fn run() {
                 sacd_export_ctl,
                 cue_split_ctl,
                 repackage_control,
+                integrity_control,
+                level_analyzer,
                 watcher_ctl,
                 batch_purity_ctl,
                 dap_batch_cancel,
@@ -4404,6 +4537,13 @@ pub fn run() {
             library_preview_tag_filename,
             library_apply_tag_filename,
             library_backfill_classical_meta,
+            library_verify_album_integrity,
+            library_cancel_integrity_verify,
+            library_set_album_official_dr,
+            smart_playlists_list,
+            smart_playlist_evaluate,
+            smart_playlist_upsert,
+            smart_playlist_delete,
             // Audio Player (`libmpv`)
             player_get_state,
             player_play_album,
@@ -4438,6 +4578,7 @@ pub fn run() {
             player_probe_dac_capabilities,
             player_set_channel_guard,
             player_set_release_exclusive_on_pause,
+            audio_sample_level_phase,
             // Physical Optical Disc Transport & Lossless Ripper v5.0
             optical_get_status,
             optical_select_drive,
@@ -4523,6 +4664,8 @@ pub fn run() {
             dap_sync_favorites_with_player,
             dap_remote_send_transport,
             dap_sync_journal_with_player,
+            dap_remote_get_lyrics,
+            dap_remote_get_booklet,
             // PC LAN Media Server
             pc_lan_get_status,
             pc_lan_set_enabled,

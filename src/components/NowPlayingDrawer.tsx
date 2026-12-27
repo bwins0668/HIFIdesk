@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlignLeft,
   BookOpen,
   ChevronDown,
@@ -26,12 +27,14 @@ import type {
   BookletImageItem,
   BookletPdfItem,
   LyricLine,
+  StereoTelemetrySnapshot,
   TrackMediaAssets,
 } from '../types/ipc';
 import {
   formatAudioSpec,
   formatBytes,
   formatDuration,
+  isTauriRuntime,
   parseIpcError,
   resolveCoverSrc,
   tauriApi,
@@ -1198,6 +1201,349 @@ const BookletGalleryViewport = React.memo<BookletGalleryViewportProps>(
 );
 BookletGalleryViewport.displayName = 'BookletGalleryViewport';
 
+function dbToMeterPct(db: number): number {
+  if (!Number.isFinite(db) || db <= -60) return 0;
+  if (db >= 0) return 100;
+  return ((db + 60) / 60) * 100;
+}
+
+function formatDbfsReadout(db: number): string {
+  if (!Number.isFinite(db) || db <= -95.5) return '-∞';
+  return db.toFixed(1);
+}
+
+interface StereoTelemetryPanelProps {
+  currentTrackId: string | null;
+  currentTrackFilePath: string | null;
+  isPlaying: boolean;
+  isAudition: boolean;
+  chromeFadeClass: string;
+}
+
+const StereoTelemetryPanel = React.memo<StereoTelemetryPanelProps>(
+  ({ currentTrackId, currentTrackFilePath, isPlaying, isAudition, chromeFadeClass }) => {
+    const [telemetry, setTelemetry] = useState<StereoTelemetrySnapshot | null>(null);
+    const [docVisible, setDocVisible] = useState<boolean>(
+      () => typeof document === 'undefined' || document.visibilityState === 'visible',
+    );
+    const inFlightRef = useRef(false);
+    const pendingSampleRef = useRef<(() => void) | null>(null);
+    const mountedRef = useRef(true);
+
+    useEffect(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+        pendingSampleRef.current = null;
+      };
+    }, []);
+
+    useEffect(() => {
+      if (typeof document === 'undefined') return;
+      const onVisibilityChange = () => {
+        setDocVisible(document.visibilityState === 'visible');
+      };
+      document.addEventListener('visibilitychange', onVisibilityChange);
+      return () => {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      };
+    }, []);
+
+    useEffect(() => {
+      if (!currentTrackId || isAudition || !isTauriRuntime()) {
+        pendingSampleRef.current = null;
+        setTelemetry(null);
+        return;
+      }
+      if (!docVisible) {
+        pendingSampleRef.current = null;
+        return;
+      }
+
+      let cancelled = false;
+      const isRemoteHttp = Boolean(
+        currentTrackFilePath && /^https?:\/\//i.test(currentTrackFilePath.trim()),
+      );
+
+      const sampleOnce = (queueIfBusy = false) => {
+        if (cancelled || !mountedRef.current) return;
+        if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+          return;
+        }
+        if (inFlightRef.current) {
+          if (queueIfBusy) {
+            pendingSampleRef.current = () => sampleOnce(false);
+          }
+          return;
+        }
+        inFlightRef.current = true;
+        pendingSampleRef.current = null;
+        void tauriApi
+          .audioSampleLevelPhase()
+          .then((snap) => {
+            if (!cancelled && mountedRef.current) {
+              setTelemetry(snap);
+            }
+          })
+          .catch(() => {
+            if (!cancelled && mountedRef.current) {
+              setTelemetry({
+                available: false,
+                trackId: currentTrackId,
+                positionSecs: 0,
+                channels: 2,
+                isDsd: false,
+                leftPeakDbfs: -96,
+                rightPeakDbfs: -96,
+                leftRmsDbfs: -96,
+                rightRmsDbfs: -96,
+                crestFactorDb: 0,
+                phaseCorrelation: 0,
+                clipping: false,
+              });
+            }
+          })
+          .finally(() => {
+            inFlightRef.current = false;
+            const queued = pendingSampleRef.current;
+            pendingSampleRef.current = null;
+            if (queued && mountedRef.current) {
+              queued();
+            }
+          });
+      };
+
+      sampleOnce(true);
+
+      if (!isPlaying || isRemoteHttp) {
+        return () => {
+          cancelled = true;
+          pendingSampleRef.current = null;
+        };
+      }
+
+      const intervalId = window.setInterval(() => sampleOnce(false), 160);
+      return () => {
+        cancelled = true;
+        pendingSampleRef.current = null;
+        window.clearInterval(intervalId);
+      };
+    }, [currentTrackId, currentTrackFilePath, isPlaying, isAudition, docVisible]);
+
+    const unavailable =
+      !currentTrackId || isAudition || (telemetry !== null && !telemetry.available);
+
+    if (unavailable) {
+      return (
+        <div className={`w-full mt-3 ${chromeFadeClass}`}>
+          <div className="w-full rounded-xl bg-[#121419] border border-white/[0.07] px-4 py-2.5 flex items-center justify-between gap-2">
+            <span className="text-[11px] text-[#636978] shrink-0">电平与相位</span>
+            <p className="text-[11px] text-[#636978] text-right leading-snug">
+              仅本地曲库音轨支持旁路电平与相位表
+            </p>
+          </div>
+        </div>
+      );
+    }
+
+    const activeSnap = telemetry;
+    const leftPeakDb = activeSnap ? activeSnap.leftPeakDbfs : -96;
+    const rightPeakDb = activeSnap ? activeSnap.rightPeakDbfs : -96;
+    const leftRmsDb = activeSnap ? activeSnap.leftRmsDbfs : -96;
+    const rightRmsDb = activeSnap ? activeSnap.rightRmsDbfs : -96;
+    const crestDb =
+      activeSnap && Number.isFinite(activeSnap.crestFactorDb)
+        ? Math.max(0, activeSnap.crestFactorDb)
+        : 0;
+    const clipping = Boolean(activeSnap?.clipping);
+
+    const clampedPhase =
+      activeSnap && Number.isFinite(activeSnap.phaseCorrelation)
+        ? Math.max(-1, Math.min(1, activeSnap.phaseCorrelation))
+        : 0;
+    const phasePct = ((clampedPhase + 1) / 2) * 100;
+    const phaseLabel = activeSnap
+      ? `${clampedPhase >= 0 ? '+' : ''}${clampedPhase.toFixed(2)}`
+      : '—';
+    const phaseTextClass = !activeSnap
+      ? 'text-[#636978]'
+      : clampedPhase >= 0.2
+        ? 'text-emerald-300'
+        : clampedPhase >= -0.2
+          ? 'text-[#D4A853]'
+          : 'text-rose-400';
+    const phaseMarkerClass = !activeSnap
+      ? 'bg-[#636978]'
+      : clampedPhase >= 0.2
+        ? 'bg-emerald-400'
+        : clampedPhase >= -0.2
+          ? 'bg-[#D4A853]'
+          : 'bg-rose-400';
+    const phaseSpanClass = !activeSnap
+      ? 'bg-white/10'
+      : clampedPhase >= 0.2
+        ? 'bg-emerald-400/25'
+        : clampedPhase >= -0.2
+          ? 'bg-[#D4A853]/25'
+          : 'bg-rose-400/30';
+
+    const channels = [
+      { key: 'L', peakDb: leftPeakDb, rmsDb: leftRmsDb },
+      { key: 'R', peakDb: rightPeakDb, rmsDb: rightRmsDb },
+    ];
+
+    return (
+      <div className={`w-full mt-2.5 ${chromeFadeClass}`}>
+        <div className="w-full rounded-xl bg-[#121419] border border-white/[0.07] px-3.5 py-2.5 space-y-2">
+          {/* Header Row */}
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="text-[11px] text-[#636978] shrink-0">电平与相位</span>
+              {activeSnap?.isDsd && (
+                <span className="text-[11px] font-mono text-[#9BA1AE] shrink-0">
+                  · 1-bit
+                </span>
+              )}
+            </div>
+            {clipping ? (
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-500/15 border border-rose-500/35 text-[11px] font-mono font-semibold text-rose-300 leading-none shrink-0">
+                <span className="w-1.5 h-1.5 rounded-full bg-rose-400" />
+                CLIP
+              </span>
+            ) : (
+              <span className="text-[11px] font-mono tabular-nums text-[#636978] shrink-0">
+                -60 · -6 · 0 dBFS
+              </span>
+            )}
+          </div>
+
+          {/* L & R Horizontal Peak / RMS Bars */}
+          <div className="space-y-1.5">
+            {channels.map((ch) => {
+              const peakPct = dbToMeterPct(ch.peakDb);
+              const rmsPct = Math.min(peakPct, dbToMeterPct(ch.rmsDb));
+              const isClipCh = clipping && ch.peakDb >= -0.2;
+              const isHotCh = !isClipCh && ch.peakDb > -6;
+              const peakTrackClass = isClipCh
+                ? 'bg-rose-400/35'
+                : isHotCh
+                  ? 'bg-[#D4A853]/35'
+                  : 'bg-emerald-400/30';
+              const rmsFillClass = isClipCh
+                ? 'bg-rose-400'
+                : isHotCh
+                  ? 'bg-[#D4A853]'
+                  : 'bg-emerald-400';
+              const peakTickClass = isClipCh
+                ? 'bg-rose-300'
+                : isHotCh
+                  ? 'bg-[#D4A853]'
+                  : 'bg-emerald-300';
+              const valueClass = isClipCh
+                ? 'text-rose-300'
+                : isHotCh
+                  ? 'text-[#D4A853]'
+                  : activeSnap
+                    ? 'text-[#ECEEF2]'
+                    : 'text-[#636978]';
+
+              return (
+                <div key={ch.key} className="flex items-center gap-2">
+                  <span className="w-3 font-mono text-[11px] font-medium text-[#9BA1AE] shrink-0">
+                    {ch.key}
+                  </span>
+                  <div className="relative flex-1 h-2 rounded-full bg-[#0C0D10] overflow-hidden">
+                    <div
+                      className={`absolute inset-y-0 left-0 rounded-full transition-[width] duration-150 ${peakTrackClass}`}
+                      style={{ width: `${peakPct.toFixed(1)}%` }}
+                    />
+                    <div
+                      className={`absolute inset-y-0 left-0 rounded-full transition-[width] duration-150 ${rmsFillClass}`}
+                      style={{ width: `${rmsPct.toFixed(1)}%` }}
+                    />
+                    {peakPct > 1.5 && (
+                      <span
+                        className={`absolute inset-y-0 w-[2px] -translate-x-full transition-[left] duration-150 ${peakTickClass}`}
+                        style={{ left: `${peakPct.toFixed(1)}%` }}
+                      />
+                    )}
+                    {/* -6 dBFS reference tick (90% of -60..0 scale) */}
+                    <span
+                      className="pointer-events-none absolute inset-y-0 w-px bg-white/[0.14]"
+                      style={{ left: '90%' }}
+                    />
+                  </div>
+                  <span
+                    className={`w-[54px] text-right font-mono text-[11px] tabular-nums shrink-0 ${valueClass}`}
+                  >
+                    {activeSnap ? `${formatDbfsReadout(ch.peakDb)} dB` : '—'}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Numeric Readout Strip: RMS dBFS & Crest Factor */}
+          <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-[#9BA1AE]">
+            <span className="truncate">
+              <span className="text-[#636978]">RMS </span>
+              {activeSnap
+                ? `${formatDbfsReadout(leftRmsDb)} / ${formatDbfsReadout(rightRmsDb)} dBFS`
+                : '—'}
+            </span>
+            <span className="shrink-0">
+              <span className="font-sans text-[#636978]">余量 </span>
+              <span className="text-[#ECEEF2]">
+                {activeSnap ? `${crestDb.toFixed(1)} dB` : '—'}
+              </span>
+            </span>
+          </div>
+
+          {/* Stereo Phase Correlation Meter (-1.00 .. 0 .. +1.00) */}
+          <div className="pt-2 border-t border-white/[0.06] space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-[#636978]">立体声相位</span>
+              <span className={`font-mono text-[11px] font-semibold tabular-nums ${phaseTextClass}`}>
+                {phaseLabel}
+              </span>
+            </div>
+
+            <div className="relative h-2 w-full rounded-full bg-[#0C0D10] overflow-hidden">
+              {activeSnap && (
+                <div
+                  className={`absolute inset-y-0 transition-all duration-150 ${phaseSpanClass}`}
+                  style={
+                    clampedPhase >= 0
+                      ? { left: '50%', width: `${(clampedPhase * 50).toFixed(1)}%` }
+                      : {
+                          left: `${(50 + clampedPhase * 50).toFixed(1)}%`,
+                          width: `${(-clampedPhase * 50).toFixed(1)}%`,
+                        }
+                  }
+                />
+              )}
+              <span className="pointer-events-none absolute inset-y-0 left-1/2 -translate-x-1/2 w-px bg-white/25 z-10" />
+              {activeSnap && (
+                <span
+                  className={`absolute inset-y-0 w-1.5 -translate-x-1/2 rounded-full transition-[left] duration-150 z-20 ${phaseMarkerClass}`}
+                  style={{ left: `${Math.max(2, Math.min(98, phasePct)).toFixed(1)}%` }}
+                />
+              )}
+            </div>
+
+            <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-[#636978] leading-none">
+              <span>-1.00</span>
+              <span>0</span>
+              <span>+1.00</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  },
+);
+StereoTelemetryPanel.displayName = 'StereoTelemetryPanel';
+
 // ============================================================================
 // NowPlayingDrawer Main Workspace Content (Atomic Store Subscriptions Only!)
 // ============================================================================
@@ -1256,6 +1602,7 @@ const NowPlayingDrawerContent: React.FC = () => {
   const [activeTab, setActiveTab] = useState<DrawerTab>('lyrics');
   const [coverErr, setCoverErr] = useState(false);
   const [pureFocusMode, setPureFocusMode] = useState(false);
+  const [telemetryOpen, setTelemetryOpen] = useState(false);
   const [focusIdle, setFocusIdle] = useState(false);
   const [stopTimerTick, setStopTimerTick] = useState(0);
   const [assetsSettledTrackId, setAssetsSettledTrackId] = useState<string | null>(null);
@@ -1743,6 +2090,21 @@ const NowPlayingDrawerContent: React.FC = () => {
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
+            onClick={() => setTelemetryOpen((prev) => !prev)}
+            aria-pressed={telemetryOpen}
+            title={telemetryOpen ? '收起实时电平与相位表' : '展开实时电平与立体声相位表'}
+            className={`px-2.5 py-1.5 rounded-lg border text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors ${
+              telemetryOpen
+                ? 'bg-[#D4A853]/15 text-[#D4A853] border-[#D4A853]/35'
+                : 'bg-[#161920] hover:bg-white/[0.08] border-white/[0.08] text-[#9BA1AE] hover:text-[#ECEEF2]'
+            }`}
+          >
+            <Activity className="w-3.5 h-3.5" />
+            <span>电平与相位</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setPureFocusMode((prev) => !prev)}
             aria-pressed={pureFocusMode}
             title={pureFocusMode ? '退出暗室纯净专注态 (F)' : '进入暗室纯净专注态 (F)'}
@@ -1773,7 +2135,11 @@ const NowPlayingDrawerContent: React.FC = () => {
       <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
         {/* Left Column: Enlarged Square Album Artwork, Metadata & Single Spec/Signal Strip */}
         <aside
-          className={`w-full lg:w-[460px] xl:w-[500px] shrink-0 border-b lg:border-b-0 lg:border-r px-6 py-5 lg:px-9 lg:py-5 xl:py-8 flex flex-col items-center overflow-y-auto transition-colors duration-500 ${
+          className={`w-full lg:w-[460px] xl:w-[500px] shrink-0 border-b lg:border-b-0 lg:border-r px-6 lg:px-9 flex flex-col items-center overflow-y-auto transition-colors duration-500 ${
+            telemetryOpen
+              ? 'py-3 lg:py-3.5 xl:py-5'
+              : 'py-5 lg:py-5 xl:py-8'
+          } ${
             pureFocusMode
               ? dimChrome
                 ? 'bg-[#090A0D] border-white/[0.04]'
@@ -1782,9 +2148,13 @@ const NowPlayingDrawerContent: React.FC = () => {
           }`}
         >
           <div className="w-full max-w-[410px] xl:max-w-[430px] my-auto flex flex-col items-center">
-            {/* Large Crisp Square Album Artwork */}
+            {/* Large Crisp Square Album Artwork (Compacts cleanly when Stereo Telemetry is expanded) */}
             <div
-              className={`w-full max-w-[min(410px,38vh)] xl:max-w-[min(430px,44vh)] mx-auto aspect-square rounded-xl border bg-[#111318] overflow-hidden shadow-panel flex items-center justify-center transition-colors duration-500 ${
+              className={`w-full mx-auto aspect-square rounded-xl border bg-[#111318] overflow-hidden shadow-panel flex items-center justify-center transition-all duration-300 ${
+                telemetryOpen
+                  ? 'max-w-[min(176px,22vh)] xl:max-w-[min(236px,26vh)]'
+                  : 'max-w-[min(410px,38vh)] xl:max-w-[min(430px,44vh)]'
+              } ${
                 pureFocusMode ? 'border-white/[0.07]' : 'border-white/[0.09]'
               }`}
             >
@@ -1801,10 +2171,16 @@ const NowPlayingDrawerContent: React.FC = () => {
             </div>
 
             {/* Track Title & Clickable Artist / Album Metadata */}
-            <div className="w-full mt-4 xl:mt-6 text-left">
+            <div
+              className={`w-full text-left ${
+                telemetryOpen ? 'mt-2.5 xl:mt-3.5' : 'mt-4 xl:mt-6'
+              }`}
+            >
               <h1
                 title={activeTitle}
-                className="text-[20px] font-semibold tracking-tight text-[#ECEEF2] leading-snug line-clamp-2"
+                className={`${
+                  telemetryOpen ? 'text-[18px]' : 'text-[20px]'
+                } font-semibold tracking-tight text-[#ECEEF2] leading-snug line-clamp-2`}
               >
                 {activeTitle}
               </h1>
@@ -1813,7 +2189,9 @@ const NowPlayingDrawerContent: React.FC = () => {
                   type="button"
                   onClick={handleLocateAlbum}
                   title={`${activeArtist}${albumTitle ? ` · ${albumTitle}` : ''} · 跳转至所属专辑详情`}
-                  className="group mt-1.5 max-w-full text-left block focus:outline-none"
+                  className={`group ${
+                    telemetryOpen ? 'mt-1' : 'mt-1.5'
+                  } max-w-full text-left block focus:outline-none`}
                 >
                   <span
                     title={activeArtist}
@@ -1834,14 +2212,18 @@ const NowPlayingDrawerContent: React.FC = () => {
                 <>
                   <p
                     title={activeArtist}
-                    className="text-[13px] text-[#9BA1AE] mt-1.5 truncate"
+                    className={`text-[13px] text-[#9BA1AE] ${
+                      telemetryOpen ? 'mt-1' : 'mt-1.5'
+                    } truncate`}
                   >
                     {activeArtist}
                   </p>
                   {albumTitle && (
                     <p
                       title={albumTitle}
-                      className="text-[12px] text-[#636978] mt-1 truncate"
+                      className={`text-[12px] text-[#636978] ${
+                        telemetryOpen ? 'mt-0.5' : 'mt-1'
+                      } truncate`}
                     >
                       {albumTitle}
                     </p>
@@ -1870,8 +2252,16 @@ const NowPlayingDrawerContent: React.FC = () => {
             </div>
 
             {/* Single Calm Spec & Signal Strip */}
-            <div className={`w-full mt-3.5 xl:mt-5 ${chromeFadeClass}`}>
-              <div className="w-full rounded-xl bg-[#121419] border border-white/[0.07] px-4 py-3 divide-y divide-white/[0.06]">
+            <div
+              className={`w-full ${
+                telemetryOpen ? 'mt-2.5 xl:mt-3' : 'mt-3.5 xl:mt-5'
+              } ${chromeFadeClass}`}
+            >
+              <div
+                className={`w-full rounded-xl bg-[#121419] border border-white/[0.07] ${
+                  telemetryOpen ? 'px-3.5 py-2.5' : 'px-4 py-3'
+                } divide-y divide-white/[0.06]`}
+              >
                 <div className="pb-2 flex items-center justify-between gap-2 min-w-0">
                   <span className="text-[11px] text-[#636978] shrink-0">音源规格</span>
                   <div className="flex items-center gap-1.5 font-mono text-[11px] tabular-nums text-[#9BA1AE] min-w-0 truncate">
@@ -1947,6 +2337,17 @@ const NowPlayingDrawerContent: React.FC = () => {
                 )}
               </div>
             </div>
+
+            {/* Out-of-Band Stereo Peak/RMS & Phase Correlation Meter (Mounted ONLY when expanded) */}
+            {telemetryOpen && (
+              <StereoTelemetryPanel
+                currentTrackId={activeTrackId}
+                currentTrackFilePath={activeTrackFilePath}
+                isPlaying={isPlaying}
+                isAudition={isAudition}
+                chromeFadeClass={chromeFadeClass}
+              />
+            )}
           </div>
         </aside>
 

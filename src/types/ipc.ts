@@ -271,6 +271,7 @@ export interface LocalAlbum {
   label?: string;
   catalogNo?: string;
   releaseYear?: number;
+  officialDr?: number;
 }
 
 export interface LocalTrack {
@@ -1879,9 +1880,11 @@ export interface TagFilenameApplyResult {
 
 export interface JournalAlbumEntry {
   albumLeaf: string;
+  folderLeaf?: string;
   relativeHint: string;
   title: string;
   artist: string;
+  officialDr?: number | null;
 }
 
 export interface JournalTrackEntry {
@@ -1919,6 +1922,11 @@ export interface JournalLyricOffsetEntry {
   updatedAt: number;
 }
 
+export interface JournalAlbumDrEntry {
+  album: JournalAlbumEntry;
+  officialDr: number;
+}
+
 export interface CollectionJournalBundle {
   formatVersion: number;
   exportedAt: number;
@@ -1930,6 +1938,7 @@ export interface CollectionJournalBundle {
   albumPlayStats: JournalAlbumPlayStat[];
   trackPlayStats: JournalTrackPlayStat[];
   lyricOffsets: JournalLyricOffsetEntry[];
+  albumDrScores?: JournalAlbumDrEntry[];
 }
 
 export interface JournalMergeSummary {
@@ -1940,6 +1949,7 @@ export interface JournalMergeSummary {
   updatedAlbumPlayStats: number;
   updatedTrackPlayStats: number;
   updatedLyricOffsets: number;
+  updatedAlbumDrScores?: number;
 }
 
 export interface JournalSyncResult {
@@ -1959,6 +1969,144 @@ export interface JournalExportResult {
   lyricOffsets: number;
 }
 
+// ============================================================================
+// v12.0 Shared DTOs (Integrity Verification, Stereo Telemetry, Smart Playlists,
+// Remote Lyrics & Booklet Catalog)
+// ============================================================================
+
+export interface TrackIntegrityEntry {
+  trackId: string;
+  discNo: number;
+  trackNo: number;
+  title: string;
+  format: string;
+  status: string;
+  statusLabel: string;
+  embeddedMd5: string | null;
+  computedMd5: string | null;
+  crc32Hex: string;
+  crc32SkipNullHex: string | null;
+  logCrcHex: string | null;
+  logCrcStatus: string;
+  logCrcLabel: string;
+  expectedFrames: number;
+  decodedFrames: number;
+  detail: string;
+}
+
+export interface AlbumIntegrityReport {
+  albumId: string;
+  albumTitle: string;
+  folderPath: string;
+  totalTracks: number;
+  passedTracks: number;
+  failedTracks: number;
+  logMatchedTracks: number;
+  logMismatchedTracks: number;
+  ripLogFound: boolean;
+  ripLogName: string | null;
+  cancelled: boolean;
+  analyzedAt: string;
+  tracks: TrackIntegrityEntry[];
+}
+
+export interface IntegrityProgressEvent {
+  running: boolean;
+  albumId: string;
+  currentTrack: string;
+  tracksDone: number;
+  tracksTotal: number;
+  progress: number;
+  cancelled: boolean;
+  message: string;
+}
+
+export interface StereoTelemetrySnapshot {
+  available: boolean;
+  trackId: string;
+  positionSecs: number;
+  channels: number;
+  isDsd: boolean;
+  leftPeakDbfs: number;
+  rightPeakDbfs: number;
+  leftRmsDbfs: number;
+  rightRmsDbfs: number;
+  crestFactorDb: number;
+  phaseCorrelation: number;
+  clipping: boolean;
+}
+
+export interface SmartPlaylistRules {
+  formats?: string[];
+  minSampleRate?: number | null;
+  minBitDepth?: number | null;
+  minDr?: number | null;
+  masterHiresOrDsd?: boolean;
+  composerKeyword?: string | null;
+  labelKeyword?: string | null;
+  yearFrom?: number | null;
+  yearTo?: number | null;
+  favoritesOnly?: boolean;
+  unplayedOnly?: boolean;
+  unplayedOlderThanDays?: number | null;
+  minPlayCount?: number | null;
+  playedWithinDays?: number | null;
+  limit?: number | null;
+}
+
+export interface SmartPlaylistRecord {
+  id: string;
+  name: string;
+  rules: SmartPlaylistRules;
+  sortOrder: string;
+  isBuiltin: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SmartPlaylistUpsertRequest {
+  id?: string | null;
+  name: string;
+  rules: SmartPlaylistRules;
+  sortOrder?: string | null;
+}
+
+export interface SmartPlaylistEvaluation {
+  playlist: SmartPlaylistRecord;
+  albumCount: number;
+  trackCount: number;
+  totalDurationSecs: number;
+  albums: LocalAlbum[];
+  tracks: LocalTrack[];
+}
+
+export interface RemoteLyricsResponse {
+  ok: boolean;
+  trackId: string;
+  hasLyrics: boolean;
+  lyricSource: string | null;
+  lyricOffsetMs: number;
+  syncedLyrics: LyricLine[];
+  plainLyrics: string | null;
+}
+
+export interface RemoteBookletFileItem {
+  index: number;
+  kind: string;
+  fileName: string;
+  sizeBytes: number;
+  mimeType: string;
+  url: string;
+}
+
+export interface RemoteBookletCatalog {
+  ok: boolean;
+  albumId: string;
+  albumTitle: string;
+  files: RemoteBookletFileItem[];
+  ripLogs: RipLogItem[];
+}
+
 // Tauri Event Names & Payloads
 export const TAURI_EVENTS = {
   PIPELINE_UPDATED: "pipeline:updated",
@@ -1975,6 +2123,7 @@ export const TAURI_EVENTS = {
   LIBRARY_AUTO_REFRESHED: "library:auto-refreshed",
   LIBRARY_BATCH_PURITY_PROGRESS: "library:batch-purity-progress",
   LIBRARY_REPACKAGE_PROGRESS: "library:repackage-progress",
+  LIBRARY_INTEGRITY_PROGRESS: "library:integrity-progress",
   UPDATER_PROGRESS: "updater:progress",
   DAP_STATUS_CHANGED: "dap:status-changed",
   DAP_LIBRARY_UPDATED: "dap:library-updated",

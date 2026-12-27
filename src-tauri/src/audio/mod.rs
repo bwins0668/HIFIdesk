@@ -10,6 +10,8 @@ pub mod full_dedup;
 pub mod gapless_cue;
 pub mod history;
 pub mod idle_release;
+pub mod integrity_verifier;
+pub mod level_meter;
 pub mod media_assets;
 pub mod mpv;
 pub mod os_guard;

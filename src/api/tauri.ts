@@ -9,6 +9,7 @@ import {
   type AlbumCoverUpdateResult,
   type AlbumDetail,
   type AlbumDrReport,
+  type AlbumIntegrityReport,
   type AlbumPlayStat,
   type AppSettings,
   type AppUpdateCheckResult,
@@ -76,6 +77,7 @@ import {
   type EnqueueTaskRequest,
   type FullLibraryDedupReport,
   type GracefulStopMode,
+  type IntegrityProgressEvent,
   type JournalExportResult,
   type JournalMergeSummary,
   type JournalSyncResult,
@@ -111,6 +113,8 @@ import {
   type PlaybackState,
   type Playlist,
   type PlaylistBatchResult,
+  type RemoteBookletCatalog,
+  type RemoteLyricsResponse,
   type RepackageExecuteRequest,
   type RepackageExecuteResult,
   type RepackagePreview,
@@ -120,6 +124,10 @@ import {
   type SacdExportResult,
   type SacdIsoInfo,
   type SiteAuthStatus,
+  type SmartPlaylistEvaluation,
+  type SmartPlaylistRecord,
+  type SmartPlaylistUpsertRequest,
+  type StereoTelemetrySnapshot,
   type TagFilenameApplyRequest,
   type TagFilenameApplyResult,
   type TagFilenamePreviewRequest,
@@ -1369,6 +1377,34 @@ export const tauriApi = {
     return invoke<number>('library_backfill_classical_meta');
   },
 
+  libraryVerifyAlbumIntegrity(albumId: string): Promise<AlbumIntegrityReport> {
+    return invoke<AlbumIntegrityReport>('library_verify_album_integrity', { albumId });
+  },
+
+  libraryCancelIntegrityVerify(): Promise<boolean> {
+    return invoke<boolean>('library_cancel_integrity_verify');
+  },
+
+  librarySetAlbumOfficialDr(albumId: string, officialDr: number): Promise<boolean> {
+    return invoke<boolean>('library_set_album_official_dr', { albumId, officialDr });
+  },
+
+  smartPlaylistsList(): Promise<SmartPlaylistRecord[]> {
+    return invoke<SmartPlaylistRecord[]>('smart_playlists_list');
+  },
+
+  smartPlaylistEvaluate(smartId: string): Promise<SmartPlaylistEvaluation> {
+    return invoke<SmartPlaylistEvaluation>('smart_playlist_evaluate', { smartId });
+  },
+
+  smartPlaylistUpsert(request: SmartPlaylistUpsertRequest): Promise<SmartPlaylistRecord> {
+    return invoke<SmartPlaylistRecord>('smart_playlist_upsert', { request });
+  },
+
+  smartPlaylistDelete(smartId: string): Promise<boolean> {
+    return invoke<boolean>('smart_playlist_delete', { smartId });
+  },
+
   // --- Audio Player (`libmpv`) ---
   playerGetState(): Promise<PlaybackState> {
     return invoke<PlaybackState>('player_get_state');
@@ -1537,6 +1573,12 @@ export const tauriApi = {
 
   playerSetReleaseExclusiveOnPause(enabled: boolean): Promise<PlaybackState> {
     return invoke<PlaybackState>('player_set_release_exclusive_on_pause', { enabled });
+  },
+
+  audioSampleLevelPhase(positionSecs?: number | null): Promise<StereoTelemetrySnapshot> {
+    return invoke<StereoTelemetrySnapshot>('audio_sample_level_phase', {
+      positionSecs: positionSecs ?? null,
+    });
   },
 
   async playerPlayTracks(tracks: LocalTrack[], startIndex = 0): Promise<PlaybackState> {
@@ -2020,6 +2062,26 @@ export const tauriApi = {
     });
   },
 
+  dapRemoteGetLyrics(
+    trackId: string,
+    deviceId?: string | null,
+  ): Promise<RemoteLyricsResponse> {
+    return invoke<RemoteLyricsResponse>('dap_remote_get_lyrics', {
+      trackId,
+      deviceId: deviceId ?? null,
+    });
+  },
+
+  dapRemoteGetBooklet(
+    albumId: string,
+    deviceId?: string | null,
+  ): Promise<RemoteBookletCatalog> {
+    return invoke<RemoteBookletCatalog>('dap_remote_get_booklet', {
+      albumId,
+      deviceId: deviceId ?? null,
+    });
+  },
+
   // --- PC LAN Media Server ---
   pcLanGetStatus(): Promise<PcLanServerStatus> {
     return invoke<PcLanServerStatus>('pc_lan_get_status');
@@ -2325,5 +2387,12 @@ export const tauriApi = {
   ): Promise<UnlistenFn> {
     if (!isTauriRuntime()) return Promise.resolve(() => {});
     return listen<RepackageProgressEvent>('library:repackage-progress', (e) => cb(e.payload));
+  },
+
+  onIntegrityProgress(
+    cb: (event: IntegrityProgressEvent) => void,
+  ): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return Promise.resolve(() => {});
+    return listen<IntegrityProgressEvent>('library:integrity-progress', (e) => cb(e.payload));
   },
 };

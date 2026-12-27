@@ -2474,6 +2474,7 @@ impl LibraryService {
             label: album_label,
             catalog_no: album_catalog_no,
             release_year: album_release_year,
+            official_dr: existing_album.as_ref().map(|a| a.official_dr).unwrap_or(0),
         };
 
         self.db.upsert_local_album(&album)?;

@@ -14,7 +14,13 @@ import {
   Save,
   X,
 } from 'lucide-react';
-import type { AlbumDrReport, AlbumDrTrackEntry, RipLogItem } from '../types/ipc';
+import type {
+  AlbumDrReport,
+  AlbumDrTrackEntry,
+  AlbumIntegrityReport,
+  RipLogItem,
+  TrackIntegrityEntry,
+} from '../types/ipc';
 import { formatBytes, formatDuration, parseIpcError, tauriApi } from '../api/tauri';
 import { useAppStore } from '../store/useAppStore';
 import { formatRateLabel } from '../utils/audioFormat';
@@ -526,6 +532,60 @@ function isDsdAlbumTrack(track: AlbumDrTrackEntry): boolean {
   );
 }
 
+function resolveIntegrityStatusVisual(status: string): {
+  textClass: string;
+  fallbackLabel: string;
+  failed: boolean;
+} {
+  switch (status) {
+    case 'md5Matched':
+      return {
+        textClass: 'text-emerald-300',
+        fallbackLabel: 'MD5 校验一致',
+        failed: false,
+      };
+    case 'containerVerified':
+      return {
+        textClass: 'text-emerald-300',
+        fallbackLabel: '流解码完整',
+        failed: false,
+      };
+    case 'decodedNoEmbeddedMd5':
+      return {
+        textClass: 'text-sky-300',
+        fallbackLabel: '无内嵌 MD5 · 解码完整',
+        failed: false,
+      };
+    case 'corrupted':
+      return {
+        textClass: 'text-rose-400',
+        fallbackLabel: '帧损坏或校验不匹配',
+        failed: true,
+      };
+    default:
+      return {
+        textClass: 'text-[#9BA1AE]',
+        fallbackLabel: '已校验',
+        failed: false,
+      };
+  }
+}
+
+function formatTrackMd5FramesTooltip(track: TrackIntegrityEntry): string {
+  const parts: string[] = [];
+  if (track.computedMd5) parts.push(`实测 PCM MD5: ${track.computedMd5}`);
+  if (track.embeddedMd5) parts.push(`内嵌 STREAMINFO MD5: ${track.embeddedMd5}`);
+  if (track.decodedFrames > 0 || track.expectedFrames > 0) {
+    const frames =
+      track.expectedFrames > 0
+        ? `${track.decodedFrames.toLocaleString()} / ${track.expectedFrames.toLocaleString()} 帧`
+        : `${track.decodedFrames.toLocaleString()} 帧`;
+    parts.push(`解码帧数: ${frames}`);
+  }
+  if (track.detail) parts.push(track.detail);
+  return parts.join('\n');
+}
+
 const MasterPurityModalContent: React.FC = () => {
   const purityModalTab = useAppStore((s) => s.purityModalTab);
   const purityAlbumId = useAppStore((s) => s.purityAlbumId);
@@ -534,9 +594,11 @@ const MasterPurityModalContent: React.FC = () => {
   const purityReport = useAppStore((s) => s.purityReport);
   const purityError = useAppStore((s) => s.purityError);
   const purityTrackTitle = useAppStore((s) => s.purityTrackTitle);
+  const integrityProgress = useAppStore((s) => s.integrityProgress);
   const setPurityModalTab = useAppStore((s) => s.setPurityModalTab);
   const closePurityModal = useAppStore((s) => s.closePurityModal);
   const inspectTrackPurity = useAppStore((s) => s.inspectTrackPurity);
+  const updateLocalAlbumOfficialDr = useAppStore((s) => s.updateLocalAlbumOfficialDr);
   const pushToast = useAppStore((s) => s.pushToast);
   const currentTrackFilePath = useAppStore((s) =>
     s.playback.isAudition ? null : (s.playback.currentTrack?.filePath ?? null),
@@ -565,12 +627,21 @@ const MasterPurityModalContent: React.FC = () => {
   const [copiedDrReport, setCopiedDrReport] = useState(false);
   const [savingDrReport, setSavingDrReport] = useState(false);
 
+  const [integrityReport, setIntegrityReport] = useState<AlbumIntegrityReport | null>(null);
+  const [integrityLoading, setIntegrityLoading] = useState(false);
+  const [integrityError, setIntegrityError] = useState<string | null>(null);
+  const [integrityLoadedKey, setIntegrityLoadedKey] = useState<string | null>(null);
+  const [integrityReloadTick, setIntegrityReloadTick] = useState(0);
+  const [integrityCancelling, setIntegrityCancelling] = useState(false);
+
   const showAlbumDrTab = Boolean(purityAlbumId) || purityModalTab === 'albumDr';
+  const showIntegrityTab = Boolean(purityAlbumId) || purityModalTab === 'integrity';
 
   const resolvedRipTargetPath =
     (purityTargetPath && purityTargetPath.trim()) ||
     (purityReport?.filePath && purityReport.filePath.trim()) ||
     (albumDrReport?.folderPath && albumDrReport.folderPath.trim()) ||
+    (integrityReport?.folderPath && integrityReport.folderPath.trim()) ||
     null;
 
   useEffect(() => {
@@ -661,6 +732,9 @@ const MasterPurityModalContent: React.FC = () => {
         setAlbumDrLoading(false);
         setAlbumDrError(null);
         setAlbumDrLoadedKey(cacheKey);
+        if (report.officialDr != null) {
+          updateLocalAlbumOfficialDr(purityAlbumId, report.officialDr);
+        }
       })
       .catch((err) => {
         if (cancelled) return;
@@ -672,11 +746,59 @@ const MasterPurityModalContent: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [purityModalTab, purityAlbumId, albumDrLoadedKey, albumDrReloadTick]);
+  }, [
+    purityModalTab,
+    purityAlbumId,
+    albumDrLoadedKey,
+    albumDrReloadTick,
+    updateLocalAlbumOfficialDr,
+  ]);
+
+  useEffect(() => {
+    if (purityModalTab !== 'integrity') return;
+    if (!purityAlbumId) {
+      setIntegrityReport(null);
+      setIntegrityLoading(false);
+      setIntegrityError(null);
+      setIntegrityLoadedKey(null);
+      setIntegrityCancelling(false);
+      return;
+    }
+    const cacheKey = `${purityAlbumId}::${integrityReloadTick}`;
+    if (integrityLoadedKey === cacheKey) return;
+
+    let cancelled = false;
+    setIntegrityLoading(true);
+    setIntegrityError(null);
+    setIntegrityCancelling(false);
+
+    void tauriApi
+      .libraryVerifyAlbumIntegrity(purityAlbumId)
+      .then((report) => {
+        if (cancelled) return;
+        setIntegrityReport(report);
+        setIntegrityLoading(false);
+        setIntegrityError(null);
+        setIntegrityLoadedKey(cacheKey);
+        setIntegrityCancelling(false);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setIntegrityReport(null);
+        setIntegrityLoading(false);
+        setIntegrityError(parseIpcError(err).message);
+        setIntegrityCancelling(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [purityModalTab, purityAlbumId, integrityLoadedKey, integrityReloadTick]);
 
   const subtitle =
     (purityTrackTitle && purityTrackTitle.trim()) ||
     (albumDrReport?.albumTitle && albumDrReport.albumTitle.trim()) ||
+    (integrityReport?.albumTitle && integrityReport.albumTitle.trim()) ||
     extractFileBasename(purityReport?.filePath || purityTargetPath) ||
     '本地音频轨';
 
@@ -755,6 +877,25 @@ const MasterPurityModalContent: React.FC = () => {
     }
   };
 
+  const handleCancelIntegrityVerify = async () => {
+    if (integrityCancelling) return;
+    setIntegrityCancelling(true);
+    try {
+      await tauriApi.libraryCancelIntegrityVerify();
+    } catch {
+      setIntegrityCancelling(false);
+    }
+  };
+
+  const activeIntegrityProgress =
+    integrityProgress &&
+    (!purityAlbumId || !integrityProgress.albumId || integrityProgress.albumId === purityAlbumId)
+      ? integrityProgress
+      : null;
+  const integrityPct = activeIntegrityProgress
+    ? Math.min(100, Math.max(0, Math.round(activeIntegrityProgress.progress)))
+    : 0;
+
   const renderVerdictIcon = (_verdict: string, tone: VerdictTone, iconClass: string) => {
     if (tone === 'amber') {
       return <AlertTriangle className={`w-4 h-4 shrink-0 mt-0.5 ${iconClass}`} />;
@@ -780,7 +921,7 @@ const MasterPurityModalContent: React.FC = () => {
         if (e.target === e.currentTarget) closePurityModal();
       }}
     >
-      <div className="w-full max-w-[720px] max-h-[88vh] flex flex-col rounded-xl bg-[#121419] border border-white/[0.07] shadow-popover overflow-hidden">
+      <div className="w-full max-w-[780px] max-h-[88vh] flex flex-col rounded-xl bg-[#121419] border border-white/[0.07] shadow-popover overflow-hidden">
         {/* Header + Tab Switcher */}
         <div className="px-5 py-3.5 border-b border-white/[0.07] flex items-center justify-between gap-3 shrink-0">
           <div className="min-w-0 flex-1">
@@ -819,7 +960,7 @@ const MasterPurityModalContent: React.FC = () => {
                 role="tab"
                 aria-selected={purityModalTab === 'albumDr'}
                 onClick={() => setPurityModalTab('albumDr')}
-                className={`px-2.5 py-1 rounded-md text-[12px] font-medium border transition-colors ${
+                className={`px-2.5 py-1 rounded-md text-[12px] font-medium border whitespace-nowrap transition-colors ${
                   purityModalTab === 'albumDr'
                     ? 'bg-[#D4A853]/15 text-[#D4A853] border-[#D4A853]/30'
                     : 'bg-transparent text-[#9BA1AE] hover:text-[#ECEEF2] border-transparent'
@@ -828,12 +969,27 @@ const MasterPurityModalContent: React.FC = () => {
                 整专 DR
               </button>
             )}
+            {showIntegrityTab && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={purityModalTab === 'integrity'}
+                onClick={() => setPurityModalTab('integrity')}
+                className={`px-2.5 py-1 rounded-md text-[12px] font-medium border whitespace-nowrap transition-colors ${
+                  purityModalTab === 'integrity'
+                    ? 'bg-[#D4A853]/15 text-[#D4A853] border-[#D4A853]/30'
+                    : 'bg-transparent text-[#9BA1AE] hover:text-[#ECEEF2] border-transparent'
+                }`}
+              >
+                完整性校验
+              </button>
+            )}
             <button
               type="button"
               role="tab"
               aria-selected={purityModalTab === 'riplog'}
               onClick={() => setPurityModalTab('riplog')}
-              className={`px-2.5 py-1 rounded-md text-[12px] font-medium border transition-colors ${
+              className={`px-2.5 py-1 rounded-md text-[12px] font-medium border whitespace-nowrap transition-colors ${
                 purityModalTab === 'riplog'
                   ? 'bg-[#D4A853]/15 text-[#D4A853] border-[#D4A853]/30'
                   : 'bg-transparent text-[#9BA1AE] hover:text-[#ECEEF2] border-transparent'
@@ -1092,6 +1248,322 @@ const MasterPurityModalContent: React.FC = () => {
               <div className="py-12 px-6 flex flex-col items-center justify-center text-center">
                 <p className="text-[13px] text-[#9BA1AE]">
                   请在专辑菜单中选择「整专声学测量」查看动态范围报告
+                </p>
+              </div>
+            )
+          ) : purityModalTab === 'integrity' ? (
+            integrityLoading ? (
+              <div className="py-10 px-4 flex flex-col items-center justify-center gap-3.5 text-center">
+                <Loader2 className="w-6 h-6 animate-spin text-[#D4A853]" />
+                <div className="w-full max-w-[440px] space-y-2">
+                  <p className="text-[13px] font-medium text-[#ECEEF2]">
+                    {integrityCancelling
+                      ? '正在取消完整性校验...'
+                      : '正在校验无损音频流完整性...'}
+                  </p>
+                  <div className="w-full h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                    <div
+                      className="h-full bg-[#D4A853] transition-all duration-200"
+                      style={{ width: `${Math.max(4, integrityPct)}%` }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-3 text-[11px] font-mono tabular-nums text-[#9BA1AE]">
+                    <span
+                      title={
+                        activeIntegrityProgress?.currentTrack ||
+                        activeIntegrityProgress?.message ||
+                        '正在解码音频流...'
+                      }
+                      className="truncate"
+                    >
+                      {activeIntegrityProgress?.currentTrack ||
+                        activeIntegrityProgress?.message ||
+                        '正在解码音频流...'}
+                    </span>
+                    <span className="text-[#D4A853] shrink-0">
+                      {activeIntegrityProgress && activeIntegrityProgress.tracksTotal > 0
+                        ? `${activeIntegrityProgress.tracksDone} / ${activeIntegrityProgress.tracksTotal} 轨 · ${integrityPct}%`
+                        : `${integrityPct}%`}
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={integrityCancelling}
+                  onClick={() => void handleCancelIntegrityVerify()}
+                  className="px-3 py-1.5 rounded-lg bg-[#161920] hover:bg-white/[0.08] border border-white/[0.08] text-[12px] font-medium text-[#ECEEF2] transition-colors disabled:opacity-50"
+                >
+                  {integrityCancelling ? '正在取消...' : '取消'}
+                </button>
+              </div>
+            ) : integrityError ? (
+              <div className="rounded-lg bg-rose-500/10 border border-rose-500/30 px-4 py-3.5 flex items-start justify-between gap-3 text-rose-200">
+                <div className="flex items-start gap-3 min-w-0">
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <p className="text-[13px] font-medium text-rose-100">完整性校验失败</p>
+                    <p className="text-[12px] text-rose-200/90 mt-1 leading-relaxed break-words">
+                      {integrityError}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIntegrityReloadTick((t) => t + 1)}
+                  className="px-2.5 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] border border-white/[0.1] text-[12px] font-medium text-[#ECEEF2] inline-flex items-center gap-1.5 transition-colors shrink-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 text-[#D4A853]" />
+                  <span>重新校验</span>
+                </button>
+              </div>
+            ) : integrityReport ? (
+              (() => {
+                const hasMultiDisc = integrityReport.tracks.some((t) => t.discNo > 1);
+                const allPassed =
+                  integrityReport.failedTracks === 0 &&
+                  !integrityReport.cancelled &&
+                  integrityReport.totalTracks > 0;
+                return (
+                  <div className="space-y-3.5">
+                    {/* Top Summary Strip */}
+                    <div className="pb-3 border-b border-white/[0.07] flex flex-wrap items-center justify-between gap-3">
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          {integrityReport.failedTracks > 0 ? (
+                            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                          ) : integrityReport.cancelled ? (
+                            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                          ) : (
+                            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                          )}
+                          <span
+                            className={`text-[15px] font-semibold font-mono tabular-nums leading-none ${
+                              integrityReport.failedTracks > 0
+                                ? 'text-rose-300'
+                                : allPassed
+                                  ? 'text-emerald-300'
+                                  : 'text-[#ECEEF2]'
+                            }`}
+                          >
+                            通过 {integrityReport.passedTracks} / {integrityReport.totalTracks} 轨
+                          </span>
+                          {integrityReport.failedTracks > 0 && (
+                            <span className="px-2 py-0.5 rounded border bg-rose-500/12 border-rose-500/30 text-rose-300 text-[11px] font-mono tabular-nums font-medium leading-tight">
+                              异常 {integrityReport.failedTracks} 轨
+                            </span>
+                          )}
+                          {integrityReport.cancelled && (
+                            <span className="px-2 py-0.5 rounded border bg-amber-500/10 border-amber-500/30 text-amber-300 text-[11px] font-medium leading-tight">
+                              已取消
+                            </span>
+                          )}
+                        </div>
+
+                        {integrityReport.ripLogFound && (
+                          <div className="flex flex-wrap items-center gap-1.5 text-[12px] font-mono tabular-nums">
+                            <FileText className="w-3.5 h-3.5 text-[#9BA1AE] shrink-0" />
+                            <span
+                              title={integrityReport.ripLogName || '抓轨日志'}
+                              className="text-[#9BA1AE] truncate max-w-[260px]"
+                            >
+                              {integrityReport.ripLogName || '抓轨日志'}
+                            </span>
+                            <span className="text-[#636978]">·</span>
+                            <span
+                              className={
+                                integrityReport.logMatchedTracks > 0
+                                  ? 'text-emerald-300'
+                                  : 'text-[#9BA1AE]'
+                              }
+                            >
+                              CRC 吻合 {integrityReport.logMatchedTracks}
+                            </span>
+                            {integrityReport.logMismatchedTracks > 0 && (
+                              <>
+                                <span className="text-[#636978]">·</span>
+                                <span className="text-amber-300 font-medium">
+                                  CRC 不一致 {integrityReport.logMismatchedTracks}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => setIntegrityReloadTick((t) => t + 1)}
+                        className="px-2.5 py-1 rounded-lg bg-[#161920] hover:bg-white/[0.08] border border-white/[0.07] text-[12px] font-medium text-[#ECEEF2] inline-flex items-center gap-1.5 transition-colors shrink-0"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5 text-[#D4A853] shrink-0" />
+                        <span>重新校验</span>
+                      </button>
+                    </div>
+
+                    {/* Per-Track Integrity Verification Table */}
+                    <div className="rounded-lg bg-[#0C0D10] border border-white/[0.07] overflow-auto max-h-[46vh]">
+                      {integrityReport.tracks.length === 0 ? (
+                        <div className="py-10 text-center text-[13px] text-[#636978]">
+                          当前专辑暂无可校验音轨
+                        </div>
+                      ) : (
+                        <table className="w-full border-collapse text-left">
+                          <thead className="sticky top-0 z-10 bg-[#161920] border-b border-white/[0.07]">
+                            <tr className="text-[11px] font-medium text-[#9BA1AE]">
+                              <th
+                                className={`py-2 pl-3 pr-2 text-center font-mono whitespace-nowrap ${
+                                  hasMultiDisc ? 'w-16' : 'w-11'
+                                }`}
+                              >
+                                #
+                              </th>
+                              <th className="py-2 px-2">曲目</th>
+                              <th className="py-2 px-2 whitespace-nowrap">校验结果</th>
+                              <th className="py-2 px-2 whitespace-nowrap">PCM MD5 / 帧数</th>
+                              <th className="py-2 px-2 text-right font-mono whitespace-nowrap">
+                                实测 CRC32
+                              </th>
+                              <th className="py-2 pl-2 pr-3 text-right whitespace-nowrap">
+                                日志对账
+                              </th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-white/[0.05] text-[12px]">
+                            {integrityReport.tracks.map((track, idx) => {
+                              const trackNoText = hasMultiDisc
+                                ? `${track.discNo}-${String(track.trackNo).padStart(2, '0')}`
+                                : String(track.trackNo).padStart(2, '0');
+                              const statusVis = resolveIntegrityStatusVisual(track.status);
+                              const statusText =
+                                (track.statusLabel && track.statusLabel.trim()) ||
+                                statusVis.fallbackLabel;
+                              const md5Short = track.computedMd5
+                                ? track.computedMd5.slice(0, 8).toUpperCase()
+                                : null;
+                              const frameMismatch =
+                                track.expectedFrames > 0 &&
+                                track.decodedFrames !== track.expectedFrames;
+                              const framesText =
+                                track.decodedFrames > 0
+                                  ? frameMismatch
+                                    ? `${track.decodedFrames.toLocaleString()}/${track.expectedFrames.toLocaleString()} 帧`
+                                    : `${track.decodedFrames.toLocaleString()} 帧`
+                                  : '';
+                              const md5Tooltip = formatTrackMd5FramesTooltip(track);
+                              const crcDisplay = track.crc32Hex
+                                ? track.crc32Hex.toUpperCase()
+                                : '—';
+                              const crcTooltip = track.crc32SkipNullHex
+                                ? `Full CRC32: ${crcDisplay}\nSkip-Null CRC32: ${track.crc32SkipNullHex.toUpperCase()}`
+                                : track.crc32Hex
+                                  ? `CRC32: ${crcDisplay}`
+                                  : undefined;
+
+                              return (
+                                <tr
+                                  key={`${track.trackId}-${idx}`}
+                                  className={`hover:bg-white/[0.025] transition-colors ${
+                                    statusVis.failed ? 'bg-rose-500/[0.04]' : ''
+                                  }`}
+                                >
+                                  <td className="py-2 pl-3 pr-2 text-center font-mono tabular-nums text-[#636978] whitespace-nowrap align-top">
+                                    {trackNoText}
+                                  </td>
+                                  <td className="py-2 px-2 max-w-[190px] align-top">
+                                    <p
+                                      title={track.title}
+                                      className="text-[#ECEEF2] truncate"
+                                    >
+                                      {track.title || `Track ${trackNoText}`}
+                                    </p>
+                                    {statusVis.failed && track.detail && (
+                                      <p
+                                        title={track.detail}
+                                        className="text-[11px] text-rose-300/90 truncate mt-0.5"
+                                      >
+                                        {track.detail}
+                                      </p>
+                                    )}
+                                  </td>
+                                  <td
+                                    title={track.detail || statusText}
+                                    className={`py-2 px-2 whitespace-nowrap font-medium align-top ${statusVis.textClass}`}
+                                  >
+                                    {statusText}
+                                  </td>
+                                  <td
+                                    title={md5Tooltip || undefined}
+                                    className="py-2 px-2 font-mono tabular-nums whitespace-nowrap align-top"
+                                  >
+                                    {md5Short ? (
+                                      <div className="leading-tight">
+                                        <span className="text-[#ECEEF2]">{md5Short}</span>
+                                        {framesText && (
+                                          <span
+                                            className={`block text-[11px] mt-0.5 ${
+                                              frameMismatch
+                                                ? 'text-rose-400'
+                                                : 'text-[#636978]'
+                                            }`}
+                                          >
+                                            {framesText}
+                                          </span>
+                                        )}
+                                      </div>
+                                    ) : framesText ? (
+                                      <span
+                                        className={
+                                          frameMismatch ? 'text-rose-400' : 'text-[#9BA1AE]'
+                                        }
+                                      >
+                                        {framesText}
+                                      </span>
+                                    ) : (
+                                      <span className="text-[#636978]">—</span>
+                                    )}
+                                  </td>
+                                  <td
+                                    title={crcTooltip}
+                                    className={`py-2 px-2 text-right font-mono tabular-nums whitespace-nowrap align-top ${
+                                      track.crc32Hex ? 'text-[#ECEEF2]' : 'text-[#636978]'
+                                    }`}
+                                  >
+                                    {crcDisplay}
+                                  </td>
+                                  <td
+                                    title={
+                                      track.logCrcHex
+                                        ? `日志 CRC: ${track.logCrcHex.toUpperCase()}`
+                                        : undefined
+                                    }
+                                    className="py-2 pl-2 pr-3 text-right whitespace-nowrap align-top"
+                                  >
+                                    {track.logCrcStatus === 'matched' ? (
+                                      <span className="text-emerald-300 font-medium">
+                                        {track.logCrcLabel || 'CRC 吻合'}
+                                      </span>
+                                    ) : track.logCrcStatus === 'mismatch' ? (
+                                      <span className="text-rose-400 font-medium">
+                                        {track.logCrcLabel || 'CRC 不一致'}
+                                      </span>
+                                    ) : (
+                                      <span className="text-[#636978]">—</span>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()
+            ) : (
+              <div className="py-12 px-6 flex flex-col items-center justify-center text-center">
+                <p className="text-[13px] text-[#9BA1AE]">
+                  请在专辑菜单中选择「无损完整性校验」验证音轨数据完整性
                 </p>
               </div>
             )

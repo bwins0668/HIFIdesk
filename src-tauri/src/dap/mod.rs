@@ -44,7 +44,7 @@ use crate::models::{
     DapUpdateTrackRequest, DownloadTask, HandoffTrackDescriptor, JournalMergeSummary,
     JournalSyncResult, LanDiscoveredDap, LanFavoritesSyncResult, LanHandoffRequest,
     LanNowPlayingSnapshot, LanPairRequest, LanTransportCommand, LibraryScanSummary, LocalAlbum,
-    LocalTrack, OnlineCoverCandidate, PlaybackState,
+    LocalTrack, OnlineCoverCandidate, PlaybackState, RemoteBookletCatalog, RemoteLyricsResponse,
 };
 
 pub const DAP_STATUS_CHANGED_EVENT: &str = "dap:status-changed";
@@ -1347,6 +1347,195 @@ impl DapService {
     pub fn pause_lan_player_best_effort(&self, device_id: Option<&str>) {
         if let Ok((endpoint, _)) = self.resolve_active_lan_endpoint(device_id) {
             lan_backend::pause_lan_player_best_effort(&endpoint, &endpoint.pin);
+        }
+    }
+
+    /// Fetch synced or plain lyrics for a track from the active connected LAN player
+    /// (`GET /api/lyrics?trackId=...`). Accepts `dap::<dev_id>::lan_track::<raw_id>::<rel>`,
+    /// `lan_track::<raw_id>::<rel>`, `dap::handoff::<raw_id>`, stream URLs containing `trackId=`,
+    /// snapshot `DapTrack.id`, or bare `<raw_id>`.
+    pub fn get_remote_lyrics(
+        &self,
+        device_id: Option<&str>,
+        track_id: &str,
+    ) -> AppResult<RemoteLyricsResponse> {
+        let trimmed = track_id.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput("曲目 ID 不能为空".to_string()));
+        }
+
+        let explicit_dev = device_id.map(str::trim).filter(|s| !s.is_empty());
+        let (endpoint, _) = if let Some(dev_id) = explicit_dev {
+            self.resolve_active_lan_endpoint(Some(dev_id))?
+        } else if let Some(embedded_dev) = extract_embedded_lan_device_id(trimmed) {
+            match self.resolve_active_lan_endpoint(Some(embedded_dev)) {
+                Ok(found) => found,
+                Err(AppError::NotFound(_)) => self.resolve_active_lan_endpoint(None)?,
+                Err(err) => return Err(err),
+            }
+        } else {
+            self.resolve_active_lan_endpoint(None)?
+        };
+
+        let raw_id = self.extract_remote_lan_track_id(&endpoint.device_id, trimmed);
+        if raw_id.trim().is_empty() {
+            return Err(AppError::InvalidInput("无法解析远端曲目 ID".to_string()));
+        }
+        lan_backend::fetch_lan_track_lyrics(&endpoint, &endpoint.pin, &raw_id)
+    }
+
+    /// Fetch digital booklet PDF/image catalog and rip logs for an album from the active connected
+    /// LAN player (`GET /api/booklet?albumId=...`). Resolves live snapshot `DapAlbum.id` ->
+    /// `folder_object_id` (`lan_album::<raw_id>::<rel>`), unwraps `lan_album::<raw_id>::...`,
+    /// extracts `albumId=` from URLs, or passes bare `<raw_id>` directly.
+    pub fn get_remote_booklet(
+        &self,
+        device_id: Option<&str>,
+        album_id: &str,
+    ) -> AppResult<RemoteBookletCatalog> {
+        let trimmed = album_id.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput("专辑 ID 不能为空".to_string()));
+        }
+
+        let explicit_dev = device_id.map(str::trim).filter(|s| !s.is_empty());
+        let (endpoint, _) = if let Some(dev_id) = explicit_dev {
+            self.resolve_active_lan_endpoint(Some(dev_id))?
+        } else if let Some(embedded_dev) = extract_embedded_lan_device_id(trimmed) {
+            match self.resolve_active_lan_endpoint(Some(embedded_dev)) {
+                Ok(found) => found,
+                Err(AppError::NotFound(_)) => self.resolve_active_lan_endpoint(None)?,
+                Err(err) => return Err(err),
+            }
+        } else {
+            self.resolve_active_lan_endpoint(None)?
+        };
+
+        let raw_album_id = self.extract_remote_lan_album_id(&endpoint.device_id, trimmed);
+        if raw_album_id.trim().is_empty() {
+            return Err(AppError::InvalidInput("无法解析远端专辑 ID".to_string()));
+        }
+        lan_backend::fetch_lan_album_booklet(&endpoint, &endpoint.pin, &raw_album_id)
+    }
+
+    fn extract_remote_lan_track_id(&self, endpoint_device_id: &str, raw_input: &str) -> String {
+        let mut candidate = raw_input.trim().to_string();
+
+        if let Some(from_url) = extract_query_param_ci(&candidate, &["trackId", "track_id"]) {
+            candidate = from_url;
+        }
+
+        if let Some(raw_id) = unwrap_lan_track_object_raw_id(&candidate) {
+            return raw_id;
+        }
+
+        if let Some(rest) = candidate.strip_prefix("dap::handoff::") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+
+        let stripped = candidate.strip_prefix("dap::").unwrap_or(&candidate).trim();
+        if !stripped.is_empty() {
+            if let Ok(snap) = self.inner.snapshot.lock() {
+                if let Some(found) = snap
+                    .tracks
+                    .iter()
+                    .find(|t| t.device_id == endpoint_device_id && t.id == stripped)
+                    .or_else(|| {
+                        snap.tracks.iter().find(|t| {
+                            t.id == stripped
+                                && lan_backend::decode_lan_track_object_id(&t.object_id).is_some()
+                        })
+                    })
+                {
+                    if let Some((raw_id, _)) =
+                        lan_backend::decode_lan_track_object_id(&found.object_id)
+                    {
+                        return raw_id;
+                    }
+                }
+            }
+        }
+
+        candidate
+    }
+
+    fn extract_remote_lan_album_id(&self, endpoint_device_id: &str, raw_input: &str) -> String {
+        let mut candidate = raw_input.trim().to_string();
+
+        if let Some(from_url) = extract_query_param_ci(&candidate, &["albumId", "album_id", "id"]) {
+            candidate = from_url;
+        }
+
+        if let Some(raw_id) = unwrap_lan_album_object_raw_id(&candidate) {
+            return raw_id;
+        }
+
+        let clean = candidate.strip_prefix("dap::").unwrap_or(&candidate).trim();
+        if let Ok(snap) = self.inner.snapshot.lock() {
+            if let Some(found) = snap
+                .albums
+                .iter()
+                .find(|a| {
+                    a.device_id == endpoint_device_id
+                        && (a.id == clean
+                            || a.folder_object_id == clean
+                            || lan_backend::decode_lan_album_object_id(&a.folder_object_id)
+                                .is_some_and(|(raw, _)| raw == clean))
+                })
+                .or_else(|| {
+                    snap.albums.iter().find(|a| {
+                        (a.id == clean || a.folder_object_id == clean)
+                            && lan_backend::decode_lan_album_object_id(&a.folder_object_id)
+                                .is_some()
+                    })
+                })
+            {
+                if let Some((raw_id, _)) =
+                    lan_backend::decode_lan_album_object_id(&found.folder_object_id)
+                {
+                    return raw_id;
+                }
+            }
+
+            let title_hint = clean
+                .strip_prefix("handoff::album::")
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(hint) = title_hint {
+                if let Some(found) = snap.albums.iter().find(|a| {
+                    a.device_id == endpoint_device_id
+                        && a.title.trim().eq_ignore_ascii_case(hint)
+                }) {
+                    if let Some((raw_id, _)) =
+                        lan_backend::decode_lan_album_object_id(&found.folder_object_id)
+                    {
+                        return raw_id;
+                    }
+                }
+                return hint.to_string();
+            }
+
+            if !clean.is_empty() {
+                if let Some(found) = snap.albums.iter().find(|a| {
+                    a.device_id == endpoint_device_id
+                        && a.title.trim().eq_ignore_ascii_case(clean)
+                }) {
+                    if let Some((raw_id, _)) =
+                        lan_backend::decode_lan_album_object_id(&found.folder_object_id)
+                    {
+                        return raw_id;
+                    }
+                }
+            }
+        }
+
+        if !clean.is_empty() {
+            clean.to_string()
+        } else {
+            candidate
         }
     }
 
@@ -7987,6 +8176,94 @@ fn url_has_pin_query_param(url: &str) -> bool {
         pair.split_once('=')
             .is_some_and(|(k, v)| k.eq_ignore_ascii_case("pin") && !v.is_empty())
     })
+}
+
+fn extract_query_param_ci(raw: &str, keys: &[&str]) -> Option<String> {
+    let query_and_frag = if let Some((_, after_q)) = raw.split_once('?') {
+        after_q
+    } else if let Some((prefix_key, _)) = raw.split_once('=') {
+        if keys.iter().any(|k| prefix_key.eq_ignore_ascii_case(k)) {
+            raw
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    let query = query_and_frag
+        .split_once('#')
+        .map(|(q, _)| q)
+        .unwrap_or(query_and_frag);
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if keys.iter().any(|target| k.eq_ignore_ascii_case(target)) {
+                let decoded = urlencoding::decode(v)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| v.to_string());
+                let trimmed = decoded.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_embedded_lan_device_id(raw_id: &str) -> Option<&str> {
+    let rest = raw_id.trim().strip_prefix("dap::")?;
+    let dev_part = rest
+        .split_once("::lan_track::")
+        .or_else(|| rest.split_once("::lan_album::"))?
+        .0
+        .trim();
+    if !dev_part.is_empty() && lan_backend::is_lan_device_id(dev_part) {
+        Some(dev_part)
+    } else {
+        None
+    }
+}
+
+fn unwrap_lan_track_object_raw_id(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    let tail = if trimmed.starts_with(lan_backend::LAN_TRACK_OBJECT_PREFIX) {
+        Some(trimmed)
+    } else {
+        trimmed
+            .find("::lan_track::")
+            .map(|idx| &trimmed[idx + 2..])
+    }?;
+    if let Some((raw_id, _)) = lan_backend::decode_lan_track_object_id(tail) {
+        return Some(raw_id);
+    }
+    let after = tail.strip_prefix(lan_backend::LAN_TRACK_OBJECT_PREFIX)?;
+    let raw = after.split("::").next().unwrap_or("").trim();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(raw.to_string())
+    }
+}
+
+fn unwrap_lan_album_object_raw_id(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    let tail = if trimmed.starts_with(lan_backend::LAN_ALBUM_OBJECT_PREFIX) {
+        Some(trimmed)
+    } else {
+        trimmed
+            .find("::lan_album::")
+            .map(|idx| &trimmed[idx + 2..])
+    }?;
+    if let Some((raw_id, _)) = lan_backend::decode_lan_album_object_id(tail) {
+        return Some(raw_id);
+    }
+    let after = tail.strip_prefix(lan_backend::LAN_ALBUM_OBJECT_PREFIX)?;
+    let raw = after.split("::").next().unwrap_or("").trim();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(raw.to_string())
+    }
 }
 
 fn build_handoff_stream_url(

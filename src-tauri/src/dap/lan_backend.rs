@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::audio::media_assets::{parse_lrc_text, LyricLine, RipLogItem};
 use crate::dap::{
     compute_album_avg_bitrate, dap_track_meta_cache_key,
     estimate_unprobed_track_bitrate_and_duration, format_badge_from_tracks,
@@ -31,6 +32,7 @@ use crate::models::{
     CachedDapTrackMeta, CollectionJournalBundle, DapAlbum, DapDeviceInfo, DapStorageInfo,
     DapStorageKind, DapTrack, DapTransport, HandoffTrackDescriptor, JournalMergeSummary,
     LanDiscoveredDap, LanHandoffRequest, LanNowPlayingSnapshot, LanTransportCommand,
+    RemoteBookletCatalog, RemoteBookletFileItem, RemoteLyricsResponse,
 };
 
 pub const LAN_DISCOVERY_PORT: u16 = 28921;
@@ -55,6 +57,8 @@ const LAN_DIFF_TIMEOUT_SECS: u64 = 15;
 const LAN_SYNC_META_TIMEOUT_SECS: u64 = 12;
 const LAN_JOURNAL_SYNC_TIMEOUT_SECS: u64 = 15;
 const LAN_HANDOFF_TIMEOUT_SECS: u64 = 6;
+const LAN_LYRICS_TIMEOUT_SECS: u64 = 6;
+const LAN_BOOKLET_TIMEOUT_SECS: u64 = 8;
 const LAN_PAUSE_TIMEOUT_MS: u64 = 1500;
 
 /// Persisted paired wireless DAP endpoint stored in the encrypted local KV secret store.
@@ -2735,6 +2739,8 @@ struct JournalMergeSummaryWire {
     updated_track_play_stats: u32,
     #[serde(default, alias = "updated_lyric_offsets")]
     updated_lyric_offsets: u32,
+    #[serde(default, alias = "updated_album_dr_scores")]
+    updated_album_dr_scores: u32,
 }
 
 impl From<JournalMergeSummaryWire> for JournalMergeSummary {
@@ -2747,21 +2753,9 @@ impl From<JournalMergeSummaryWire> for JournalMergeSummary {
             updated_album_play_stats: w.updated_album_play_stats,
             updated_track_play_stats: w.updated_track_play_stats,
             updated_lyric_offsets: w.updated_lyric_offsets,
+            updated_album_dr_scores: w.updated_album_dr_scores,
         }
     }
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LanJournalSyncEnvelopeWire {
-    #[serde(default)]
-    ok: Option<bool>,
-    #[serde(default, alias = "remoteSummary", alias = "remote_summary")]
-    summary: Option<JournalMergeSummaryWire>,
-    #[serde(default, alias = "bundle")]
-    journal: Option<CollectionJournalBundle>,
-    #[serde(default, alias = "message")]
-    error: Option<String>,
 }
 
 /// Bidirectional Collection Journal sync via
@@ -2847,11 +2841,29 @@ pub async fn sync_lan_journal_async(
     }
     let parsed_val: serde_json::Value = serde_json::from_slice(&raw_bytes)
         .map_err(|e| AppError::Parse(format!("解析无线典藏日志同步响应失败: {e}")))?;
+    if !parsed_val.is_object() {
+        return Err(AppError::Parse(
+            "无线典藏日志同步响应不是有效的 JSON 对象".to_string(),
+        ));
+    }
 
-    let is_bare_bundle = parsed_val.is_object()
+    let raw_bundle_val = parsed_val
+        .get("journal")
+        .filter(|v| !v.is_null())
+        .or_else(|| parsed_val.get("bundle").filter(|v| !v.is_null()));
+
+    let is_bare_bundle = raw_bundle_val.is_none()
         && parsed_val.get("journal").is_none()
         && parsed_val.get("bundle").is_none()
-        && parsed_val.get("formatVersion").is_some();
+        && (parsed_val.get("formatVersion").is_some()
+            || parsed_val.get("format_version").is_some()
+            || parsed_val.get("favoriteAlbums").is_some()
+            || parsed_val.get("favoriteTracks").is_some()
+            || parsed_val.get("playlists").is_some()
+            || parsed_val.get("albumPlayStats").is_some()
+            || parsed_val.get("trackPlayStats").is_some()
+            || parsed_val.get("lyricOffsets").is_some()
+            || parsed_val.get("albumDrScores").is_some());
 
     if is_bare_bundle {
         let bundle: CollectionJournalBundle = serde_json::from_value(parsed_val)
@@ -2859,22 +2871,470 @@ pub async fn sync_lan_journal_async(
         return Ok((Some(bundle), None, true));
     }
 
-    let envelope: LanJournalSyncEnvelopeWire = serde_json::from_value(parsed_val)
-        .map_err(|e| AppError::Parse(format!("解析无线典藏日志同步结果失败: {e}")))?;
-    if envelope.ok == Some(false) && envelope.journal.is_none() && envelope.summary.is_none() {
-        if let Some(err_msg) = envelope.error.filter(|s| !s.trim().is_empty()) {
+    let remote_journal = match raw_bundle_val {
+        Some(val) => Some(
+            serde_json::from_value::<CollectionJournalBundle>(val.clone())
+                .map_err(|e| AppError::Parse(format!("解析远端典藏日志数据包失败: {e}")))?,
+        ),
+        None => None,
+    };
+
+    let raw_summary_val = parsed_val
+        .get("summary")
+        .filter(|v| !v.is_null())
+        .or_else(|| parsed_val.get("remoteSummary").filter(|v| !v.is_null()))
+        .or_else(|| parsed_val.get("remote_summary").filter(|v| !v.is_null()));
+
+    let remote_summary = match raw_summary_val {
+        Some(val) => Some(
+            serde_json::from_value::<JournalMergeSummaryWire>(val.clone())
+                .map(JournalMergeSummary::from)
+                .map_err(|e| AppError::Parse(format!("解析无线典藏日志同步摘要失败: {e}")))?,
+        ),
+        None => None,
+    };
+
+    let ok_flag = parsed_val.get("ok").and_then(serde_json::Value::as_bool);
+    if ok_flag == Some(false) && remote_journal.is_none() && remote_summary.is_none() {
+        if let Some(err_msg) = parsed_val
+            .get("error")
+            .or_else(|| parsed_val.get("message"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return Err(AppError::Network(format!(
-                "无线典藏日志同步失败: {}",
-                err_msg.trim()
+                "无线典藏日志同步失败: {err_msg}"
             )));
         }
     }
 
-    Ok((
-        envelope.journal,
-        envelope.summary.map(JournalMergeSummary::from),
-        true,
-    ))
+    Ok((remote_journal, remote_summary, true))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteLyricLineWire {
+    #[serde(default, alias = "time_secs", alias = "time")]
+    time_secs: Option<f64>,
+    #[serde(default, alias = "time_ms")]
+    time_ms: Option<f64>,
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RemoteSyncedLyricsWire {
+    Lines(Vec<RemoteLyricLineWire>),
+    RawLrc(String),
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteLyricsResponseWire {
+    #[serde(default)]
+    ok: Option<bool>,
+    #[serde(default, alias = "track_id")]
+    track_id: String,
+    #[serde(default, alias = "has_lyrics")]
+    has_lyrics: Option<bool>,
+    #[serde(default, alias = "lyric_source", alias = "source")]
+    lyric_source: Option<String>,
+    #[serde(
+        default,
+        alias = "lyric_offset_ms",
+        alias = "offsetMs",
+        alias = "offset_ms"
+    )]
+    lyric_offset_ms: i64,
+    #[serde(default, alias = "synced_lyrics")]
+    synced_lyrics: Option<RemoteSyncedLyricsWire>,
+    #[serde(default, alias = "plain_lyrics")]
+    plain_lyrics: Option<String>,
+}
+
+fn parse_remote_lyrics_response(
+    raw_bytes: &[u8],
+    raw_track_id: &str,
+) -> AppResult<RemoteLyricsResponse> {
+    if raw_bytes.is_empty() {
+        return Ok(RemoteLyricsResponse {
+            ok: true,
+            track_id: raw_track_id.to_string(),
+            has_lyrics: false,
+            ..Default::default()
+        });
+    }
+    let wire: RemoteLyricsResponseWire = serde_json::from_slice(raw_bytes)
+        .map_err(|e| AppError::Parse(format!("解析远端歌词响应失败: {e}")))?;
+
+    let mut plain_lyrics = wire
+        .plain_lyrics
+        .map(|s| s.trim_end().to_string())
+        .filter(|s| !s.trim().is_empty());
+
+    let synced_lyrics: Vec<LyricLine> = match wire.synced_lyrics {
+        Some(RemoteSyncedLyricsWire::Lines(lines)) => lines
+            .into_iter()
+            .filter_map(|line| {
+                let text = line.text.trim().to_string();
+                if text.is_empty() {
+                    return None;
+                }
+                let time_secs = line
+                    .time_secs
+                    .or_else(|| line.time_ms.map(|ms| ms / 1000.0))
+                    .filter(|t| t.is_finite())
+                    .map(|t| t.max(0.0))
+                    .unwrap_or(0.0);
+                Some(LyricLine { time_secs, text })
+            })
+            .collect(),
+        Some(RemoteSyncedLyricsWire::RawLrc(raw_lrc)) => {
+            let (parsed_synced, parsed_plain) = parse_lrc_text(&raw_lrc);
+            if plain_lyrics.is_none() {
+                plain_lyrics = parsed_plain;
+            }
+            parsed_synced
+        }
+        None => Vec::new(),
+    };
+
+    let lyric_source = wire
+        .lyric_source
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let computed_has = !synced_lyrics.is_empty() || plain_lyrics.is_some();
+    let has_lyrics = wire.has_lyrics.unwrap_or(computed_has) || computed_has;
+    let track_id = if !wire.track_id.trim().is_empty() {
+        wire.track_id.trim().to_string()
+    } else {
+        raw_track_id.to_string()
+    };
+
+    Ok(RemoteLyricsResponse {
+        ok: wire.ok.unwrap_or(true),
+        track_id,
+        has_lyrics,
+        lyric_source,
+        lyric_offset_ms: wire.lyric_offset_ms,
+        synced_lyrics,
+        plain_lyrics,
+    })
+}
+
+/// Fetch synced or plain lyrics for a track from a paired LAN player
+/// (`GET http://<host>:<port>/api/lyrics?trackId=<urlencoded>&pin=<urlencoded>` with `X-HiRes-Pin`).
+/// Gracefully returns an empty `RemoteLyricsResponse` on HTTP `404`/`405`/`501`.
+pub fn fetch_lan_track_lyrics(
+    endpoint: &LanEndpoint,
+    pin: &str,
+    raw_track_id: &str,
+) -> AppResult<RemoteLyricsResponse> {
+    let ep = endpoint.clone();
+    let pin_owned = pin.to_string();
+    let track_id_owned = raw_track_id.to_string();
+    block_on_lan(async move {
+        fetch_lan_track_lyrics_async(&ep, &pin_owned, &track_id_owned).await
+    })
+}
+
+pub async fn fetch_lan_track_lyrics_async(
+    endpoint: &LanEndpoint,
+    pin: &str,
+    raw_track_id: &str,
+) -> AppResult<RemoteLyricsResponse> {
+    let clean_track_id = raw_track_id.trim();
+    if clean_track_id.is_empty() {
+        return Err(AppError::InvalidInput("曲目 ID 不能为空".to_string()));
+    }
+
+    let effective_pin = if !pin.trim().is_empty() {
+        pin.trim()
+    } else {
+        endpoint.pin.trim()
+    };
+
+    let client = build_lan_http_client(Some(Duration::from_secs(LAN_LYRICS_TIMEOUT_SECS)))?;
+    let url = format!(
+        "{}/api/lyrics?trackId={}&pin={}",
+        format_base_url(&endpoint.last_ip, endpoint.port),
+        urlencoding::encode(clean_track_id),
+        urlencoding::encode(effective_pin),
+    );
+    let headers = build_pin_headers(effective_pin)?;
+
+    let resp = client
+        .get(&url)
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|e| AppError::Network(format!("读取无线播放器歌词失败: {e}")))?;
+
+    let status = resp.status();
+    check_lan_auth_status(status)?;
+    if status == StatusCode::NOT_FOUND
+        || status == StatusCode::METHOD_NOT_ALLOWED
+        || status == StatusCode::NOT_IMPLEMENTED
+    {
+        return Ok(RemoteLyricsResponse {
+            ok: true,
+            track_id: clean_track_id.to_string(),
+            has_lyrics: false,
+            ..Default::default()
+        });
+    }
+    if !status.is_success() {
+        return Err(AppError::Network(format!(
+            "读取无线播放器歌词返回异常 ({status})"
+        )));
+    }
+
+    let raw_bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| AppError::Network(format!("读取无线播放器歌词响应失败: {e}")))?;
+    parse_remote_lyrics_response(&raw_bytes, clean_track_id)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteBookletFileItemWire {
+    #[serde(default)]
+    index: Option<usize>,
+    #[serde(default)]
+    kind: String,
+    #[serde(default, alias = "file_name", alias = "name")]
+    file_name: String,
+    #[serde(default, alias = "size_bytes", alias = "size")]
+    size_bytes: u64,
+    #[serde(default, alias = "mime_type", alias = "mime")]
+    mime_type: String,
+    #[serde(default)]
+    url: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteRipLogItemWire {
+    #[serde(default)]
+    path: String,
+    #[serde(default, alias = "file_name", alias = "name")]
+    file_name: String,
+    #[serde(default, alias = "size_bytes", alias = "size")]
+    size_bytes: u64,
+    #[serde(default)]
+    encoding: String,
+    #[serde(default, alias = "tool_hint")]
+    tool_hint: String,
+    #[serde(default, alias = "summary_badge")]
+    summary_badge: String,
+    #[serde(default)]
+    content: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteBookletCatalogWire {
+    #[serde(default)]
+    ok: Option<bool>,
+    #[serde(default, alias = "album_id")]
+    album_id: String,
+    #[serde(default, alias = "album_title", alias = "title")]
+    album_title: String,
+    #[serde(
+        default,
+        alias = "items",
+        alias = "bookletFiles",
+        alias = "booklet_files"
+    )]
+    files: Vec<RemoteBookletFileItemWire>,
+    #[serde(default, alias = "rip_logs", alias = "logs")]
+    rip_logs: Vec<RemoteRipLogItemWire>,
+}
+
+fn normalize_lan_booklet_file_url(
+    raw_url: &str,
+    endpoint: &LanEndpoint,
+    effective_pin: &str,
+    album_id: &str,
+    index: usize,
+) -> String {
+    if let Some(normalized) = normalize_lan_cover_url(Some(raw_url), endpoint, effective_pin) {
+        return normalized;
+    }
+    let fallback = format!(
+        "{}/api/booklet/file?albumId={}&index={index}",
+        format_base_url(&endpoint.last_ip, endpoint.port),
+        urlencoding::encode(album_id),
+    );
+    append_pin_query_if_missing(&fallback, effective_pin)
+}
+
+fn parse_remote_booklet_catalog(
+    raw_bytes: &[u8],
+    endpoint: &LanEndpoint,
+    effective_pin: &str,
+    raw_album_id: &str,
+) -> AppResult<RemoteBookletCatalog> {
+    if raw_bytes.is_empty() {
+        return Ok(RemoteBookletCatalog {
+            ok: true,
+            album_id: raw_album_id.to_string(),
+            ..Default::default()
+        });
+    }
+    let wire: RemoteBookletCatalogWire = serde_json::from_slice(raw_bytes)
+        .map_err(|e| AppError::Parse(format!("解析远端数字画册目录失败: {e}")))?;
+
+    let album_id = if !wire.album_id.trim().is_empty() {
+        wire.album_id.trim().to_string()
+    } else {
+        raw_album_id.to_string()
+    };
+
+    let files: Vec<RemoteBookletFileItem> = wire
+        .files
+        .into_iter()
+        .enumerate()
+        .map(|(pos, item)| {
+            let index = item.index.unwrap_or(pos);
+            let file_name = item.file_name.trim().to_string();
+            let mime_type = item.mime_type.trim().to_string();
+            let kind = {
+                let raw_kind = item.kind.trim().to_ascii_lowercase();
+                if !raw_kind.is_empty() {
+                    raw_kind
+                } else if mime_type.to_ascii_lowercase().contains("pdf")
+                    || file_name.to_ascii_lowercase().ends_with(".pdf")
+                {
+                    "pdf".to_string()
+                } else {
+                    "image".to_string()
+                }
+            };
+            let url = normalize_lan_booklet_file_url(
+                &item.url,
+                endpoint,
+                effective_pin,
+                &album_id,
+                index,
+            );
+            RemoteBookletFileItem {
+                index,
+                kind,
+                file_name,
+                size_bytes: item.size_bytes,
+                mime_type,
+                url,
+            }
+        })
+        .collect();
+
+    let rip_logs: Vec<RipLogItem> = wire
+        .rip_logs
+        .into_iter()
+        .map(|log| {
+            let file_name = log.file_name.trim().to_string();
+            let path = if !log.path.trim().is_empty() {
+                log.path.trim().to_string()
+            } else {
+                file_name.clone()
+            };
+            RipLogItem {
+                path,
+                file_name,
+                size_bytes: log.size_bytes,
+                encoding: log.encoding,
+                tool_hint: log.tool_hint,
+                summary_badge: log.summary_badge,
+                content: log.content,
+            }
+        })
+        .collect();
+
+    Ok(RemoteBookletCatalog {
+        ok: wire.ok.unwrap_or(true),
+        album_id,
+        album_title: wire.album_title.trim().to_string(),
+        files,
+        rip_logs,
+    })
+}
+
+/// Fetch digital booklet PDF/image catalog and rip logs for an album from a paired LAN player
+/// (`GET http://<host>:<port>/api/booklet?albumId=<urlencoded>&pin=<urlencoded>` with `X-HiRes-Pin`).
+/// Normalizes every `RemoteBookletFileItem.url` into an authenticated absolute HTTP URL and
+/// gracefully returns an empty `RemoteBookletCatalog` on HTTP `404`/`405`/`501`.
+pub fn fetch_lan_album_booklet(
+    endpoint: &LanEndpoint,
+    pin: &str,
+    raw_album_id: &str,
+) -> AppResult<RemoteBookletCatalog> {
+    let ep = endpoint.clone();
+    let pin_owned = pin.to_string();
+    let album_id_owned = raw_album_id.to_string();
+    block_on_lan(async move {
+        fetch_lan_album_booklet_async(&ep, &pin_owned, &album_id_owned).await
+    })
+}
+
+pub async fn fetch_lan_album_booklet_async(
+    endpoint: &LanEndpoint,
+    pin: &str,
+    raw_album_id: &str,
+) -> AppResult<RemoteBookletCatalog> {
+    let clean_album_id = raw_album_id.trim();
+    if clean_album_id.is_empty() {
+        return Err(AppError::InvalidInput("专辑 ID 不能为空".to_string()));
+    }
+
+    let effective_pin = if !pin.trim().is_empty() {
+        pin.trim()
+    } else {
+        endpoint.pin.trim()
+    };
+
+    let client = build_lan_http_client(Some(Duration::from_secs(LAN_BOOKLET_TIMEOUT_SECS)))?;
+    let url = format!(
+        "{}/api/booklet?albumId={}&pin={}",
+        format_base_url(&endpoint.last_ip, endpoint.port),
+        urlencoding::encode(clean_album_id),
+        urlencoding::encode(effective_pin),
+    );
+    let headers = build_pin_headers(effective_pin)?;
+
+    let resp = client
+        .get(&url)
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|e| AppError::Network(format!("读取无线播放器数字画册失败: {e}")))?;
+
+    let status = resp.status();
+    check_lan_auth_status(status)?;
+    if status == StatusCode::NOT_FOUND
+        || status == StatusCode::METHOD_NOT_ALLOWED
+        || status == StatusCode::NOT_IMPLEMENTED
+    {
+        return Ok(RemoteBookletCatalog {
+            ok: true,
+            album_id: clean_album_id.to_string(),
+            ..Default::default()
+        });
+    }
+    if !status.is_success() {
+        return Err(AppError::Network(format!(
+            "读取无线播放器数字画册返回异常 ({status})"
+        )));
+    }
+
+    let raw_bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| AppError::Network(format!("读取无线播放器数字画册响应失败: {e}")))?;
+    parse_remote_booklet_catalog(&raw_bytes, endpoint, effective_pin, clean_album_id)
 }
 
 /// Push current desktop playback state and queue to a paired LAN player
@@ -3588,6 +4048,10 @@ mod tests {
         journal_sync_enabled: bool,
         journal_response_json: String,
         received_journal_syncs: Arc<Mutex<Vec<serde_json::Value>>>,
+        lyrics_enabled: bool,
+        lyrics_responses: Arc<Mutex<HashMap<String, String>>>,
+        booklet_enabled: bool,
+        booklet_responses: Arc<Mutex<HashMap<String, String>>>,
         pause_calls: Arc<Mutex<Vec<String>>>,
         last_pin_header: Arc<Mutex<Option<String>>>,
     }
@@ -3659,6 +4123,10 @@ mod tests {
                 journal_sync_enabled: false,
                 journal_response_json: r#"{"ok":true}"#.to_string(),
                 received_journal_syncs: Arc::new(Mutex::new(Vec::new())),
+                lyrics_enabled: false,
+                lyrics_responses: Arc::new(Mutex::new(HashMap::new())),
+                booklet_enabled: false,
+                booklet_responses: Arc::new(Mutex::new(HashMap::new())),
                 pause_calls: Arc::new(Mutex::new(Vec::new())),
                 last_pin_header: Arc::new(Mutex::new(None)),
             }
@@ -3995,6 +4463,41 @@ mod tests {
                         serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
                     state.received_journal_syncs.lock().unwrap().push(parsed);
                     write_http_response(stream, 200, &state.journal_response_json).await?;
+                }
+            }
+            ("GET", "/api/lyrics") => {
+                if !state.lyrics_enabled {
+                    write_http_response(stream, 404, r#"{"error":"not supported"}"#).await?;
+                } else {
+                    let req_id = extract_mock_query_param(query, "trackId").unwrap_or_default();
+                    let found = state.lyrics_responses.lock().unwrap().get(&req_id).cloned();
+                    match found {
+                        Some(json) => write_http_response(stream, 200, &json).await?,
+                        None => {
+                            write_http_response(stream, 404, r#"{"error":"lyrics not found"}"#)
+                                .await?;
+                        }
+                    }
+                }
+            }
+            ("GET", "/api/booklet") => {
+                if !state.booklet_enabled {
+                    write_http_response(stream, 404, r#"{"error":"not supported"}"#).await?;
+                } else {
+                    let req_id = extract_mock_query_param(query, "albumId").unwrap_or_default();
+                    let found = state
+                        .booklet_responses
+                        .lock()
+                        .unwrap()
+                        .get(&req_id)
+                        .cloned();
+                    match found {
+                        Some(json) => write_http_response(stream, 200, &json).await?,
+                        None => {
+                            write_http_response(stream, 404, r#"{"error":"booklet not found"}"#)
+                                .await?;
+                        }
+                    }
                 }
             }
             ("POST", "/api/playback/pause") | ("POST", "/api/pause") => {
@@ -5964,6 +6467,7 @@ mod tests {
                 relative_hint: "Miles Davis - Kind of Blue".to_string(),
                 title: "Kind of Blue".to_string(),
                 artist: "Miles Davis".to_string(),
+                ..Default::default()
             }],
             favorite_tracks: vec![JournalTrackEntry {
                 album_leaf: "Miles Davis - Kind of Blue".to_string(),
@@ -5995,6 +6499,7 @@ mod tests {
                     relative_hint: "Miles Davis - Kind of Blue".to_string(),
                     title: "Kind of Blue".to_string(),
                     artist: "Miles Davis".to_string(),
+                    ..Default::default()
                 },
                 play_count: 7,
                 last_played_at: 1_735_000_000,
@@ -6027,6 +6532,7 @@ mod tests {
                 offset_ms: -250,
                 updated_at: 1_735_000_000,
             }],
+            ..Default::default()
         };
 
         let remote_bundle_reply = CollectionJournalBundle {
@@ -6062,6 +6568,7 @@ mod tests {
                 last_played_at: 1_735_000_099,
             }],
             lyric_offsets: vec![],
+            ..Default::default()
         };
 
         let remote_summary_reply = JournalMergeSummary {
@@ -6072,6 +6579,7 @@ mod tests {
             updated_album_play_stats: 1,
             updated_track_play_stats: 1,
             updated_lyric_offsets: 1,
+            ..Default::default()
         };
 
         // 1) 200 OK envelope bidirectional exchange
@@ -6244,6 +6752,354 @@ mod tests {
             "播放器为旧版本，已自动回退为双向收藏同步"
         );
         assert_eq!(legacy_state.received_favorites_sync.lock().unwrap().len(), 1);
+        legacy_handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v12_sync_lan_journal_reads_android_bundle_key_and_folder_leaf_with_dr() {
+        let local_bundle = CollectionJournalBundle {
+            format_version: 1,
+            exported_at: 1_736_000_000,
+            device_name: "HiResDesk PC".to_string(),
+            device_id: "pc-dev-v12".to_string(),
+            ..Default::default()
+        };
+
+        // 1) Android `:28920` response using `"bundle"` key, `"folderLeaf"`, and `"officialDr": 14
+        let mut android_state = MockLanServerState::new("6420");
+        android_state.journal_sync_enabled = true;
+        android_state.journal_response_json = serde_json::json!({
+            "ok": true,
+            "bundle": {
+                "formatVersion": 1,
+                "favoriteAlbums": [
+                    {
+                        "folderLeaf": "ECM 1064",
+                        "title": "The Koln Concert",
+                        "artist": "Keith Jarrett",
+                        "officialDr": 14
+                    }
+                ]
+            }
+        })
+        .to_string();
+        let (android_port, android_handle) = spawn_mock_lan_server(android_state).await;
+        let android_ep = LanEndpoint {
+            device_id: "lan::fiio-m21-wifi".to_string(),
+            device_name: "FiiO M21 Wireless".to_string(),
+            last_ip: "127.0.0.1".to_string(),
+            port: android_port,
+            pin: "6420".to_string(),
+            paired_at: Utc::now().timestamp(),
+        };
+
+        let (remote_opt, summary_opt, supported) = sync_lan_journal(&android_ep, "6420", &local_bundle)
+            .expect("POST /api/journal/sync must parse Android \"bundle\" envelope");
+        assert!(supported);
+        assert!(summary_opt.is_none());
+        let bundle = remote_opt.expect("Android \"bundle\" payload must be parsed");
+        assert_eq!(bundle.format_version, 1);
+        assert_eq!(bundle.favorite_albums.len(), 1);
+        assert_eq!(bundle.favorite_albums[0].folder_leaf, "ECM 1064");
+        assert_eq!(bundle.favorite_albums[0].effective_leaf(), "ECM 1064");
+        assert_eq!(bundle.favorite_albums[0].title, "The Koln Concert");
+        assert_eq!(bundle.favorite_albums[0].artist, "Keith Jarrett");
+        assert_eq!(bundle.favorite_albums[0].official_dr, Some(14));
+        android_handle.abort();
+
+        // 2) Dual-envelope v12.0 response containing BOTH `"journal"` AND `"bundle"` simultaneously
+        let dual_payload = serde_json::json!({
+            "formatVersion": 1,
+            "favoriteAlbums": [
+                {
+                    "folderLeaf": "ECM 1064",
+                    "title": "The Koln Concert",
+                    "artist": "Keith Jarrett",
+                    "officialDr": 14
+                }
+            ]
+        });
+        let mut dual_state = MockLanServerState::new("6420");
+        dual_state.journal_sync_enabled = true;
+        dual_state.journal_response_json = serde_json::json!({
+            "ok": true,
+            "summary": {
+                "updatedAlbumDrScores": 2
+            },
+            "journal": dual_payload.clone(),
+            "bundle": dual_payload
+        })
+        .to_string();
+        let (dual_port, dual_handle) = spawn_mock_lan_server(dual_state).await;
+        let dual_ep = LanEndpoint {
+            port: dual_port,
+            ..android_ep
+        };
+
+        let (dual_bundle_opt, dual_summary_opt, dual_supported) =
+            sync_lan_journal(&dual_ep, "6420", &local_bundle)
+                .expect("dual journal+bundle envelope must parse without duplicate-field error");
+        assert!(dual_supported);
+        let dual_bundle = dual_bundle_opt.expect("dual envelope bundle present");
+        assert_eq!(dual_bundle.favorite_albums.len(), 1);
+        assert_eq!(dual_bundle.favorite_albums[0].folder_leaf, "ECM 1064");
+        assert_eq!(dual_bundle.favorite_albums[0].official_dr, Some(14));
+        let dual_summary = dual_summary_opt.expect("dual envelope summary present");
+        assert_eq!(dual_summary.updated_album_dr_scores, 2);
+        dual_handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v12_fetch_lan_lyrics_and_booklet_normalize_authenticated_urls_and_handle_404() {
+        let mut state = MockLanServerState::new("8246");
+        state.lyrics_enabled = true;
+        state.booklet_enabled = true;
+
+        let (port, handle) = spawn_mock_lan_server(state.clone()).await;
+
+        state.lyrics_responses.lock().unwrap().insert(
+            "trk-1".to_string(),
+            serde_json::json!({
+                "ok": true,
+                "trackId": "trk-1",
+                "hasLyrics": true,
+                "lyricSource": "lrcFile",
+                "lyricOffsetMs": -150,
+                "syncedLyrics": [
+                    { "timeSecs": 12.5, "text": "So what" },
+                    { "timeSecs": 24.0, "text": "Miles in blue" }
+                ],
+                "plainLyrics": "So what\nMiles in blue"
+            })
+            .to_string(),
+        );
+        state.lyrics_responses.lock().unwrap().insert(
+            "trk-snake".to_string(),
+            serde_json::json!({
+                "ok": true,
+                "track_id": "trk-snake",
+                "has_lyrics": true,
+                "lyric_source": "embedded",
+                "lyric_offset_ms": 200,
+                "synced_lyrics": [
+                    { "time_secs": 5.25, "text": "Snake case line" }
+                ],
+                "plain_lyrics": "Snake case line"
+            })
+            .to_string(),
+        );
+        state.booklet_responses.lock().unwrap().insert(
+            "alb-1".to_string(),
+            serde_json::json!({
+                "ok": true,
+                "albumId": "alb-1",
+                "albumTitle": "Kind of Blue",
+                "files": [
+                    {
+                        "index": 0,
+                        "kind": "pdf",
+                        "fileName": "Digital Booklet.pdf",
+                        "sizeBytes": 204800,
+                        "mimeType": "application/pdf",
+                        "url": "/api/booklet/file?albumId=alb-1&index=0"
+                    },
+                    {
+                        "index": 1,
+                        "kind": "image",
+                        "fileName": "Inside_Scan_01.jpg",
+                        "sizeBytes": 512000,
+                        "mimeType": "image/jpeg",
+                        "url": "/api/booklet/file?albumId=alb-1&index=1"
+                    },
+                    {
+                        "index": 2,
+                        "kind": "image",
+                        "fileName": "Back_Cover.png",
+                        "sizeBytes": 300000,
+                        "mimeType": "image/png",
+                        "url": format!("http://127.0.0.1:{port}/api/booklet/file?albumId=alb-1&index=2&pin=8246")
+                    }
+                ],
+                "ripLogs": [
+                    {
+                        "path": "Exact Audio Copy.log",
+                        "fileName": "Exact Audio Copy.log",
+                        "sizeBytes": 4096,
+                        "encoding": "UTF-8",
+                        "toolHint": "EAC",
+                        "summaryBadge": "Accurately ripped",
+                        "content": "Exact Audio Copy V1.6\nTrack 1\nCopy CRC 1234ABCD"
+                    }
+                ]
+            })
+            .to_string(),
+        );
+
+        let ep = LanEndpoint {
+            device_id: "lan::fiio-m21-wifi".to_string(),
+            device_name: "FiiO M21 Wireless".to_string(),
+            last_ip: "127.0.0.1".to_string(),
+            port,
+            pin: "8246".to_string(),
+            paired_at: Utc::now().timestamp(),
+        };
+
+        // 1) Wrong PIN -> LanPinRequired on both endpoints
+        let bad_lyrics = fetch_lan_track_lyrics(&ep, "0000", "trk-1");
+        assert!(
+            matches!(bad_lyrics, Err(AppError::LanPinRequired(_))),
+            "expected LanPinRequired for /api/lyrics, got: {bad_lyrics:?}"
+        );
+        let bad_booklet = fetch_lan_album_booklet(&ep, "0000", "alb-1");
+        assert!(
+            matches!(bad_booklet, Err(AppError::LanPinRequired(_))),
+            "expected LanPinRequired for /api/booklet, got: {bad_booklet:?}"
+        );
+
+        // 2) GET /api/lyrics (camelCase + snake_case aliases)
+        let lyrics = fetch_lan_track_lyrics(&ep, "8246", "trk-1")
+            .expect("GET /api/lyrics 200 OK");
+        assert_eq!(state.last_pin_header.lock().unwrap().as_deref(), Some("8246"));
+        assert!(lyrics.ok);
+        assert_eq!(lyrics.track_id, "trk-1");
+        assert!(lyrics.has_lyrics);
+        assert_eq!(lyrics.lyric_source.as_deref(), Some("lrcFile"));
+        assert_eq!(lyrics.lyric_offset_ms, -150);
+        assert_eq!(lyrics.synced_lyrics.len(), 2);
+        assert!((lyrics.synced_lyrics[0].time_secs - 12.5).abs() < 1e-6);
+        assert_eq!(lyrics.synced_lyrics[0].text, "So what");
+        assert_eq!(lyrics.plain_lyrics.as_deref(), Some("So what\nMiles in blue"));
+
+        let snake_lyrics = fetch_lan_track_lyrics(&ep, "8246", "trk-snake")
+            .expect("GET /api/lyrics snake_case response");
+        assert!(snake_lyrics.has_lyrics);
+        assert_eq!(snake_lyrics.lyric_source.as_deref(), Some("embedded"));
+        assert_eq!(snake_lyrics.lyric_offset_ms, 200);
+        assert_eq!(snake_lyrics.synced_lyrics.len(), 1);
+        assert!((snake_lyrics.synced_lyrics[0].time_secs - 5.25).abs() < 1e-6);
+
+        // 3) GET /api/booklet with authenticated URL normalization (no duplicate pin)
+        let booklet = fetch_lan_album_booklet(&ep, "8246", "alb-1")
+            .expect("GET /api/booklet 200 OK");
+        assert!(booklet.ok);
+        assert_eq!(booklet.album_id, "alb-1");
+        assert_eq!(booklet.album_title, "Kind of Blue");
+        assert_eq!(booklet.files.len(), 3);
+        assert_eq!(
+            booklet.files[0].url,
+            format!("http://127.0.0.1:{port}/api/booklet/file?albumId=alb-1&index=0&pin=8246")
+        );
+        assert_eq!(
+            booklet.files[1].url,
+            format!("http://127.0.0.1:{port}/api/booklet/file?albumId=alb-1&index=1&pin=8246")
+        );
+        assert_eq!(
+            booklet.files[2].url,
+            format!("http://127.0.0.1:{port}/api/booklet/file?albumId=alb-1&index=2&pin=8246")
+        );
+        assert_eq!(booklet.rip_logs.len(), 1);
+        assert_eq!(booklet.rip_logs[0].file_name, "Exact Audio Copy.log");
+        assert_eq!(booklet.rip_logs[0].tool_hint, "EAC");
+
+        // 4) DapService::get_remote_lyrics & get_remote_booklet smart ID extraction
+        let tmp = TempDir::new().unwrap();
+        let db = Database::new_in_memory().unwrap();
+        let library = LibraryService::with_covers_dir(db.clone(), tmp.path().join("covers"));
+        let audio = Arc::new(AudioService::new(db.clone()));
+        let dap = DapService::with_cache_dir(db, library, audio, tmp.path().join("cache"));
+        let paired = dap
+            .pair_lan_device(LanPairRequest {
+                ip: "127.0.0.1".to_string(),
+                port: Some(port),
+                pin: "8246".to_string(),
+                device_name: None,
+            })
+            .expect("pair LAN player for v12 lyrics/booklet test");
+        let dev = paired.device.expect("paired LAN device");
+        let snap_album = paired.albums.first().expect("scanned LAN album");
+
+        let from_full_dap_id = dap
+            .get_remote_lyrics(
+                Some(&dev.device_id),
+                &format!(
+                    "dap::{}::lan_track::trk-1::Miles Davis - Kind of Blue [24-96]/01 - So What.flac",
+                    dev.device_id
+                ),
+            )
+            .expect("get_remote_lyrics via dap::<dev>::lan_track::<raw>::<rel>");
+        assert!(from_full_dap_id.has_lyrics);
+        assert_eq!(from_full_dap_id.track_id, "trk-1");
+
+        let from_lan_track = dap
+            .get_remote_lyrics(None, "lan_track::trk-1::Miles Davis/01 - So What.flac")
+            .expect("get_remote_lyrics via lan_track::<raw>::<rel>");
+        assert!(from_lan_track.has_lyrics);
+
+        let from_handoff = dap
+            .get_remote_lyrics(None, "dap::handoff::trk-1")
+            .expect("get_remote_lyrics via dap::handoff::<raw>");
+        assert!(from_handoff.has_lyrics);
+
+        let from_stream_url = dap
+            .get_remote_lyrics(
+                None,
+                &format!("http://127.0.0.1:{port}/api/stream?trackId=trk-1&pin=8246"),
+            )
+            .expect("get_remote_lyrics via stream URL trackId=");
+        assert!(from_stream_url.has_lyrics);
+
+        let from_bare = dap
+            .get_remote_lyrics(None, "trk-1")
+            .expect("get_remote_lyrics via bare raw track id");
+        assert!(from_bare.has_lyrics);
+
+        let booklet_from_snap_id = dap
+            .get_remote_booklet(Some(&dev.device_id), &snap_album.id)
+            .expect("get_remote_booklet via live snapshot DapAlbum.id");
+        assert_eq!(booklet_from_snap_id.files.len(), 3);
+        assert_eq!(
+            booklet_from_snap_id.files[0].url,
+            format!("http://127.0.0.1:{port}/api/booklet/file?albumId=alb-1&index=0&pin=8246")
+        );
+
+        let booklet_from_obj_id = dap
+            .get_remote_booklet(
+                None,
+                "lan_album::alb-1::Miles Davis - Kind of Blue [24-96]",
+            )
+            .expect("get_remote_booklet via lan_album::<raw>::<rel>");
+        assert_eq!(booklet_from_obj_id.files.len(), 3);
+
+        let booklet_from_bare = dap
+            .get_remote_booklet(None, "alb-1")
+            .expect("get_remote_booklet via bare raw album id");
+        assert_eq!(booklet_from_bare.files.len(), 3);
+
+        handle.abort();
+
+        // 5) Graceful empty fallback on HTTP 404 (older player builds without /api/lyrics or /api/booklet)
+        let legacy_state = MockLanServerState::new("8246");
+        let (legacy_port, legacy_handle) = spawn_mock_lan_server(legacy_state).await;
+        let legacy_ep = LanEndpoint {
+            port: legacy_port,
+            ..ep
+        };
+
+        let empty_lyrics = fetch_lan_track_lyrics(&legacy_ep, "8246", "trk-missing")
+            .expect("404 /api/lyrics must return graceful empty response");
+        assert!(empty_lyrics.ok);
+        assert_eq!(empty_lyrics.track_id, "trk-missing");
+        assert!(!empty_lyrics.has_lyrics);
+        assert!(empty_lyrics.synced_lyrics.is_empty());
+        assert!(empty_lyrics.plain_lyrics.is_none());
+
+        let empty_booklet = fetch_lan_album_booklet(&legacy_ep, "8246", "alb-missing")
+            .expect("404 /api/booklet must return graceful empty catalog");
+        assert!(empty_booklet.ok);
+        assert_eq!(empty_booklet.album_id, "alb-missing");
+        assert!(empty_booklet.files.is_empty());
+        assert!(empty_booklet.rip_logs.is_empty());
+
         legacy_handle.abort();
     }
 }

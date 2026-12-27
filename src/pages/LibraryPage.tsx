@@ -37,6 +37,8 @@ import {
   RefreshCw,
   Scissors,
   Search,
+  ShieldCheck,
+  SlidersHorizontal,
   Smartphone,
   Tags,
   Trash2,
@@ -51,6 +53,8 @@ import type {
   LibraryFolderNode,
   LocalAlbum,
   LocalTrack,
+  SmartPlaylistEvaluation,
+  SmartPlaylistRecord,
 } from '../types/ipc';
 import {
   formatAudioSpec,
@@ -75,6 +79,7 @@ import { BatchMetaModal } from '../components/library/BatchMetaModal';
 import { BatchPurityModal } from '../components/library/BatchPurityModal';
 import { DuplicateEditionsModal } from '../components/library/DuplicateEditionsModal';
 import { LibraryTrackTable } from '../components/library/LibraryTrackTable';
+import { SmartPlaylistModal } from '../components/library/SmartPlaylistModal';
 import { VirtualGrid } from '../components/VirtualList';
 import { useAppStore } from '../store/useAppStore';
 import {
@@ -250,6 +255,68 @@ function computeQualityScore(album: LocalAlbum): number {
   return dsdBonus + (album.sampleRate || 0) * 10 + (album.bitDepth || 0);
 }
 
+function resolveAlbumDrClass(dr?: number | null): string {
+  if (!dr || !Number.isFinite(dr) || dr <= 0) return 'text-[#636978]';
+  if (dr >= 12) return 'text-emerald-400';
+  if (dr >= 8) return 'text-[#D4A853]';
+  return 'text-rose-400';
+}
+
+function summarizeSmartPlaylistRules(playlist: SmartPlaylistRecord): string {
+  const r = playlist.rules ?? {};
+  const parts: string[] = [];
+  if (r.masterHiresOrDsd) {
+    parts.push('24-bit/96k+ & DSD');
+  }
+  if (Array.isArray(r.formats) && r.formats.length > 0) {
+    parts.push(r.formats.join('/'));
+  }
+  if (r.minSampleRate && r.minSampleRate > 0) {
+    if (r.minSampleRate >= 2822400) parts.push('DSD');
+    else parts.push(`≥${Math.round(r.minSampleRate / 1000)}k`);
+  }
+  if (r.minBitDepth && r.minBitDepth > 0) {
+    parts.push(`${r.minBitDepth}-bit+`);
+  }
+  if (r.minDr && r.minDr > 0) {
+    parts.push(`DR${r.minDr}+`);
+  }
+  if (r.composerKeyword?.trim()) {
+    parts.push(`作曲：${r.composerKeyword.trim()}`);
+  }
+  if (r.labelKeyword?.trim()) {
+    parts.push(`厂牌：${r.labelKeyword.trim()}`);
+  }
+  if (r.yearFrom || r.yearTo) {
+    if (r.yearFrom && r.yearTo) parts.push(`${r.yearFrom}–${r.yearTo}`);
+    else if (r.yearFrom) parts.push(`${r.yearFrom} 起`);
+    else if (r.yearTo) parts.push(`${r.yearTo} 止`);
+  }
+  if (r.favoritesOnly) parts.push('仅收藏');
+  if (r.unplayedOlderThanDays && r.unplayedOlderThanDays > 0) {
+    parts.push(`收录满 ${r.unplayedOlderThanDays} 天未播`);
+  } else if (r.unplayedOnly) {
+    parts.push('仅未播放');
+  }
+  if (r.playedWithinDays && r.playedWithinDays > 0) {
+    parts.push(`近 ${r.playedWithinDays} 天播放`);
+  } else if (r.minPlayCount && r.minPlayCount > 0) {
+    parts.push(`播放 ≥${r.minPlayCount} 次`);
+  }
+
+  const sortMap: Record<string, string> = {
+    drDesc: '按 DR 降序',
+    qualityDesc: '按规格降序',
+    mostPlayed: '按播放次数',
+    oldestAdded: '按最早收录',
+    title: '按标题排序',
+    recent: '按最近添加',
+  };
+  const sortLabel = sortMap[playlist.sortOrder] || '按最近添加';
+  parts.push(sortLabel);
+  return parts.join(' · ');
+}
+
 const getAlbumId = (a: LocalAlbum): string => a.id;
 const getTrackId = (t: LocalTrack): string => t.id;
 const getPlaylistId = (p: { id: string }): string => p.id;
@@ -266,6 +333,7 @@ interface PersistedLibraryBrowseState {
   lastViewedAlbumId: string | null;
   selectedDiscFilter: number | 'ALL';
   selectedPlaylistId: string | null;
+  selectedSmartId: string | null;
   selectedArtistKey: string | null;
   artistDimension: ArtistDimension;
   currentFolderPath: string | null;
@@ -287,6 +355,7 @@ const persistedLibraryState: PersistedLibraryBrowseState = {
   lastViewedAlbumId: null,
   selectedDiscFilter: 'ALL',
   selectedPlaylistId: null,
+  selectedSmartId: null,
   selectedArtistKey: null,
   artistDimension: 'performer',
   currentFolderPath: null,
@@ -303,6 +372,7 @@ const persistedLibraryVirtualScroll = {
   favTracks: { current: 0 },
   detailTracks: { current: 0 },
   playlistTracks: { current: 0 },
+  smartTracks: { current: 0 },
   folderTracks: { current: 0 },
 };
 
@@ -396,8 +466,12 @@ export const LibraryPage: React.FC = () => {
   const openCueSplitModal = useAppStore((s) => s.openCueSplitModal);
   const openRipLogModal = useAppStore((s) => s.openRipLogModal);
   const openAlbumDrModal = useAppStore((s) => s.openAlbumDrModal);
+  const openIntegrityModal = useAppStore((s) => s.openIntegrityModal);
   const openRepackageModal = useAppStore((s) => s.openRepackageModal);
   const openTagFilenameModal = useAppStore((s) => s.openTagFilenameModal);
+  const smartPlaylists = useAppStore((s) => s.smartPlaylists);
+  const loadSmartPlaylists = useAppStore((s) => s.loadSmartPlaylists);
+  const deleteSmartPlaylist = useAppStore((s) => s.deleteSmartPlaylist);
   const extractSacdIsoToDsf = useAppStore((s) => s.extractSacdIsoToDsf);
   const cancelSacdExtract = useAppStore((s) => s.cancelSacdExtract);
   const setFocusLibraryAlbumId = useAppStore((s) => s.setFocusLibraryAlbumId);
@@ -506,6 +580,21 @@ export const LibraryPage: React.FC = () => {
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(
     () => persistedLibraryState.selectedPlaylistId,
   );
+  const [selectedSmartId, setSelectedSmartId] = useState<string | null>(
+    () => persistedLibraryState.selectedSmartId,
+  );
+  const [smartEval, setSmartEval] = useState<SmartPlaylistEvaluation | null>(null);
+  const [smartEvalLoading, setSmartEvalLoading] = useState(false);
+  const [smartEvalError, setSmartEvalError] = useState<string | null>(null);
+  const [smartEvalTick, setSmartEvalTick] = useState(0);
+  const [smartViewMode, setSmartViewMode] = useState<'tracks' | 'albums'>('tracks');
+  const [smartModalOpen, setSmartModalOpen] = useState(false);
+  const [editingSmartPlaylist, setEditingSmartPlaylist] = useState<SmartPlaylistRecord | null>(
+    null,
+  );
+  const [deletingSmartId, setDeletingSmartId] = useState<string | null>(null);
+  const [syncingSmartId, setSyncingSmartId] = useState<string | null>(null);
+  const smartEvalSeqRef = useRef<number>(0);
   const [playlistTracks, setPlaylistTracks] = useState<LocalTrack[]>([]);
   const [playlistLoading, setPlaylistLoading] = useState(false);
   const [newPlaylistName, setNewPlaylistName] = useState('');
@@ -949,6 +1038,13 @@ export const LibraryPage: React.FC = () => {
     getId: getTrackId,
   });
 
+  const smartTracks = useMemo(() => smartEval?.tracks ?? [], [smartEval?.tracks]);
+
+  const smartTrackSelection = useBatchSelection({
+    items: smartTracks,
+    getId: getTrackId,
+  });
+
   const folderTrackSelection = useBatchSelection({
     items: filteredFolderTracks,
     getId: getTrackId,
@@ -994,6 +1090,14 @@ export const LibraryPage: React.FC = () => {
     }
     return map;
   }, [playlistTracks]);
+
+  const smartTrackById = useMemo(() => {
+    const map = new Map<string, LocalTrack>();
+    for (const tr of smartTracks) {
+      map.set(tr.id, tr);
+    }
+    return map;
+  }, [smartTracks]);
 
   const folderTrackById = useMemo(() => {
     const map = new Map<string, LocalTrack>();
@@ -1166,6 +1270,18 @@ export const LibraryPage: React.FC = () => {
   }, [selectedPlaylistId, playlistTrackSelection.clearSelection]);
 
   useEffect(() => {
+    smartTrackSelection.setSelectedIds((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev.filter((id) => smartTrackById.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [smartTrackById, smartTrackSelection.setSelectedIds]);
+
+  useEffect(() => {
+    smartTrackSelection.clearSelection();
+  }, [selectedSmartId, smartTrackSelection.clearSelection]);
+
+  useEffect(() => {
     if (playlistSelection.selectedCount === 0) {
       setConfirmBatchDeletePlaylists(false);
     }
@@ -1183,6 +1299,7 @@ export const LibraryPage: React.FC = () => {
     persistedLibraryState.lastViewedAlbumId = lastViewedAlbumId;
     persistedLibraryState.selectedDiscFilter = selectedDiscFilter;
     persistedLibraryState.selectedPlaylistId = selectedPlaylistId;
+    persistedLibraryState.selectedSmartId = selectedSmartId;
     persistedLibraryState.selectedArtistKey = selectedArtistKey;
     persistedLibraryState.artistDimension = artistDimension;
     persistedLibraryState.currentFolderPath = currentFolderPath;
@@ -1199,6 +1316,7 @@ export const LibraryPage: React.FC = () => {
     lastViewedAlbumId,
     selectedDiscFilter,
     selectedPlaylistId,
+    selectedSmartId,
     selectedArtistKey,
     artistDimension,
     currentFolderPath,
@@ -1547,6 +1665,7 @@ export const LibraryPage: React.FC = () => {
           batchMetaModalOpen ||
           batchPurityModalOpen ||
           duplicateEditionsModalOpen ||
+          smartModalOpen ||
           st.queueDrawerOpen ||
           st.nowPlayingOpen ||
           st.detailOpen ||
@@ -1597,7 +1716,7 @@ export const LibraryPage: React.FC = () => {
           return;
         }
         if (tab === 'playlists') {
-          if (playlistTrackSelection.selectedCount > 0) {
+          if (playlistTrackSelection.selectedCount > 0 || smartTrackSelection.selectedCount > 0) {
             return;
           }
           if (playlistSelection.selectedCount > 0) {
@@ -1628,7 +1747,8 @@ export const LibraryPage: React.FC = () => {
         !deleteTarget &&
         !editingAlbum &&
         !coverTarget &&
-        !playlistPickerTrackIds
+        !playlistPickerTrackIds &&
+        !smartModalOpen
       ) {
         if (selectedAlbumId) {
           e.preventDefault();
@@ -1649,7 +1769,8 @@ export const LibraryPage: React.FC = () => {
         !deleteTarget &&
         !editingAlbum &&
         !coverTarget &&
-        !playlistPickerTrackIds
+        !playlistPickerTrackIds &&
+        !smartModalOpen
       ) {
         if (selectedAlbumId) {
           e.preventDefault();
@@ -1680,6 +1801,7 @@ export const LibraryPage: React.FC = () => {
     batchMetaModalOpen,
     batchPurityModalOpen,
     duplicateEditionsModalOpen,
+    smartModalOpen,
     renamingPlaylistId,
     savingPlaylistRename,
     selectedAlbumId,
@@ -1695,6 +1817,7 @@ export const LibraryPage: React.FC = () => {
     allTrackSelection.selectedCount,
     favTrackSelection.selectedCount,
     playlistTrackSelection.selectedCount,
+    smartTrackSelection.selectedCount,
     playlistSelection,
     confirmBatchDeletePlaylists,
     albumSelection.selectedCount,
@@ -1956,10 +2079,59 @@ export const LibraryPage: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (tab === 'playlists' && playlists.length > 0 && !selectedPlaylistId) {
-      setSelectedPlaylistId(playlists[0].id);
+    if (tab === 'playlists') {
+      void loadSmartPlaylists();
     }
-  }, [tab, playlists, selectedPlaylistId]);
+  }, [tab, loadSmartPlaylists]);
+
+  useEffect(() => {
+    if (
+      selectedSmartId &&
+      smartPlaylists.length > 0 &&
+      !smartPlaylists.some((sp) => sp.id === selectedSmartId)
+    ) {
+      setSelectedSmartId(null);
+      setSmartEval(null);
+    }
+  }, [selectedSmartId, smartPlaylists]);
+
+  useEffect(() => {
+    if (tab === 'playlists' && !selectedSmartId && !selectedPlaylistId) {
+      if (smartPlaylists.length > 0) {
+        setSelectedSmartId(smartPlaylists[0].id);
+      } else if (playlists.length > 0) {
+        setSelectedPlaylistId(playlists[0].id);
+      }
+    }
+  }, [tab, smartPlaylists, playlists, selectedSmartId, selectedPlaylistId]);
+
+  useEffect(() => {
+    if (tab !== 'playlists' || !selectedSmartId || selectedAlbumId) {
+      if (!selectedSmartId) {
+        setSmartEval(null);
+        setSmartEvalError(null);
+        setSmartEvalLoading(false);
+      }
+      return;
+    }
+    const seq = ++smartEvalSeqRef.current;
+    setSmartEvalLoading(true);
+    setSmartEvalError(null);
+    tauriApi
+      .smartPlaylistEvaluate(selectedSmartId)
+      .then((res) => {
+        if (smartEvalSeqRef.current !== seq) return;
+        setSmartEval(res);
+        setSmartEvalLoading(false);
+        setSmartEvalError(null);
+      })
+      .catch((err) => {
+        if (smartEvalSeqRef.current !== seq) return;
+        setSmartEval(null);
+        setSmartEvalLoading(false);
+        setSmartEvalError(parseIpcError(err).message);
+      });
+  }, [tab, selectedSmartId, selectedAlbumId, smartEvalTick, localAlbums]);
 
   useEffect(() => {
     if (!selectedPlaylistId) {
@@ -2087,6 +2259,7 @@ export const LibraryPage: React.FC = () => {
     try {
       const res = await importPlaylistM3u8();
       if (res?.playlistId) {
+        setSelectedSmartId(null);
         if (selectedPlaylistId === res.playlistId) {
           void reloadPlaylistTracks(res.playlistId);
         } else {
@@ -2158,6 +2331,7 @@ export const LibraryPage: React.FC = () => {
       const created = await tauriApi.libraryCreatePlaylist(trimmed);
       setNewPlaylistName('');
       await refreshPlaylists();
+      setSelectedSmartId(null);
       setSelectedPlaylistId(created.id);
       pushToast({ tone: 'success', title: `已创建歌单「${created.name}」` });
     } catch (err) {
@@ -3156,6 +3330,90 @@ export const LibraryPage: React.FC = () => {
     [buildTrackSurfaceActions, playlistTrackSelection.selectedIds, playlistTrackById],
   );
 
+  const smartTracksBatchActions = useMemo(
+    () => buildTrackSurfaceActions(smartTrackSelection.selectedIds, smartTrackById),
+    [buildTrackSurfaceActions, smartTrackSelection.selectedIds, smartTrackById],
+  );
+
+  const smartTrackIds = useMemo(() => smartTracks.map((t) => t.id), [smartTracks]);
+
+  const handlePlaySmartPlaylist = useCallback(
+    (tracks: LocalTrack[], startIndex = 0) => {
+      if (!tracks || tracks.length === 0) return;
+      const clamped = Math.max(0, Math.min(tracks.length - 1, startIndex));
+      void playTrack(
+        tracks[clamped].id,
+        tracks.map((t) => t.id),
+      );
+    },
+    [playTrack],
+  );
+
+  const handlePlaySmartTrackFromTable = useCallback(
+    (track: LocalTrack) => {
+      void playTrack(track.id, smartTrackIds);
+    },
+    [playTrack, smartTrackIds],
+  );
+
+  const handleSmartTrackContextMenu = useCallback(
+    (e: React.MouseEvent, track: LocalTrack) => {
+      const matchedAlbum = albumById.get(track.albumId);
+      openTrackContextMenu(e, track, {
+        playAction: () => void playTrack(track.id, smartTrackIds),
+        albumTitle: matchedAlbum?.title,
+        folderPath: matchedAlbum?.folderPath,
+      });
+    },
+    [albumById, openTrackContextMenu, playTrack, smartTrackIds],
+  );
+
+  const handleSyncSmartPlaylistToDap = useCallback(async () => {
+    if (!smartEval || !selectedSmartId || syncingSmartId || dapBatchProgress?.running) return;
+    const albumIds = Array.from(
+      new Set(smartEval.albums.map((a) => a.id).filter(Boolean)),
+    );
+    if (albumIds.length === 0) {
+      pushToast({ tone: 'warning', title: '当前专题暂无可同步专辑' });
+      return;
+    }
+    setSyncingSmartId(selectedSmartId);
+    try {
+      if (albumIds.length === 1) {
+        await syncAlbumToDap(albumIds[0]);
+      } else {
+        await batchSyncAlbumsToDap(albumIds);
+      }
+    } finally {
+      setSyncingSmartId((cur) => (cur === selectedSmartId ? null : cur));
+    }
+  }, [
+    smartEval,
+    selectedSmartId,
+    syncingSmartId,
+    dapBatchProgress?.running,
+    syncAlbumToDap,
+    batchSyncAlbumsToDap,
+    pushToast,
+  ]);
+
+  const handleDeleteSmartPlaylist = useCallback(
+    async (sp: SmartPlaylistRecord) => {
+      if (sp.isBuiltin || deletingSmartId) return;
+      setDeletingSmartId(sp.id);
+      try {
+        const deleted = await deleteSmartPlaylist(sp.id);
+        if (deleted && selectedSmartId === sp.id) {
+          setSelectedSmartId(null);
+          setSmartEval(null);
+        }
+      } finally {
+        setDeletingSmartId((cur) => (cur === sp.id ? null : cur));
+      }
+    },
+    [deletingSmartId, deleteSmartPlaylist, selectedSmartId],
+  );
+
   const folderTracksBatchActions = useMemo(
     () => buildTrackSurfaceActions(folderTrackSelection.selectedIds, folderTrackById),
     [buildTrackSurfaceActions, folderTrackSelection.selectedIds, folderTrackById],
@@ -3305,6 +3563,9 @@ export const LibraryPage: React.FC = () => {
         if (selectedPlaylistId) {
           await reloadPlaylistTracks(selectedPlaylistId);
         }
+        if (tab === 'playlists' && selectedSmartId) {
+          setSmartEvalTick((t) => t + 1);
+        }
         setDeleteTarget(null);
       }
     } finally {
@@ -3340,6 +3601,7 @@ export const LibraryPage: React.FC = () => {
     favTrackSelection.selectedCount > 0 ||
     detailTrackSelection.selectedCount > 0 ||
     playlistTrackSelection.selectedCount > 0 ||
+    smartTrackSelection.selectedCount > 0 ||
     folderTrackSelection.selectedCount > 0;
   const canToggleAlbumBatch = (tab === 'albums' || tab === 'favorites') && !selectedAlbum;
   const showAlbumAlphaRail =
@@ -3412,6 +3674,13 @@ export const LibraryPage: React.FC = () => {
   const activePlaylistObj = useMemo(
     () => playlists.find((p) => p.id === selectedPlaylistId) || null,
     [playlists, selectedPlaylistId],
+  );
+
+  const activeSmartRecord = useMemo(
+    () =>
+      smartPlaylists.find((sp) => sp.id === selectedSmartId) ||
+      (smartEval?.playlist.id === selectedSmartId ? smartEval.playlist : null),
+    [smartPlaylists, selectedSmartId, smartEval],
   );
 
   return (
@@ -4069,7 +4338,7 @@ export const LibraryPage: React.FC = () => {
                       {selectedAlbum.title}
                     </h3>
                     <p
-                      title={`${selectedAlbum.artist || '未知艺人'} · ${formatAudioSpec(selectedAlbum.sampleRate, selectedAlbum.bitDepth, selectedAlbum.formatBadge)}${selectedAlbumEditionTag ? ` · ${selectedAlbumEditionTag}` : ''} · ${selectedAlbum.trackCount} 首 · ${formatDuration(selectedAlbum.totalDurationSecs)}`}
+                      title={`${selectedAlbum.artist || '未知艺人'} · ${formatAudioSpec(selectedAlbum.sampleRate, selectedAlbum.bitDepth, selectedAlbum.formatBadge)}${selectedAlbumEditionTag ? ` · ${selectedAlbumEditionTag}` : ''}${selectedAlbum.officialDr && selectedAlbum.officialDr > 0 ? ` · DR${selectedAlbum.officialDr}` : ''} · ${selectedAlbum.trackCount} 首 · ${formatDuration(selectedAlbum.totalDurationSecs)}`}
                       className="text-[12px] text-[#9BA1AE] truncate"
                     >
                       <span>{selectedAlbum.artist || '未知艺人'}</span>
@@ -4081,6 +4350,17 @@ export const LibraryPage: React.FC = () => {
                           selectedAlbum.formatBadge,
                         )}
                         {selectedAlbumEditionTag ? ` · ${selectedAlbumEditionTag}` : ''}
+                        {selectedAlbum.officialDr != null && selectedAlbum.officialDr > 0 && (
+                          <>
+                            {' · '}
+                            <span
+                              title={`实测动态范围 DR${selectedAlbum.officialDr}`}
+                              className={`font-medium ${resolveAlbumDrClass(selectedAlbum.officialDr)}`}
+                            >
+                              DR{selectedAlbum.officialDr}
+                            </span>
+                          </>
+                        )}
                         {' · '}
                         {selectedAlbum.trackCount} 首 ·{' '}
                         {formatDuration(selectedAlbum.totalDurationSecs)}
@@ -4329,6 +4609,24 @@ export const LibraryPage: React.FC = () => {
                           <button
                             type="button"
                             role="menuitem"
+                            disabled={!selectedAlbum.folderPath}
+                            onClick={() => {
+                              setAlbumMoreMenuOpen(false);
+                              openIntegrityModal(
+                                selectedAlbum.id,
+                                selectedAlbum.folderPath,
+                                selectedAlbum.title,
+                              );
+                            }}
+                            className="w-full px-3.5 py-2 text-left text-[12px] text-[#ECEEF2] hover:bg-white/[0.06] inline-flex items-center gap-2.5 transition-colors disabled:opacity-45"
+                          >
+                            <ShieldCheck className="w-3.5 h-3.5 text-[#D4A853] shrink-0" />
+                            <span>无损完整性校验</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            role="menuitem"
                             onClick={() => {
                               setAlbumMoreMenuOpen(false);
                               openRepackageModal(selectedAlbum.id, selectedAlbum.title);
@@ -4483,223 +4781,636 @@ export const LibraryPage: React.FC = () => {
 
         <div className={isAlbumDetailActive ? 'hidden' : 'space-y-6'}>
         {tab === 'playlists' ? (
-          /* Surface C — Playlists Full Lifecycle & Batch Management */
+          /* Surface C — Dynamic Smart Collections & Custom Playlists Lifecycle */
           <div className="grid grid-cols-1 lg:grid-cols-[300px_1fr] gap-5 items-start">
-            <div className="rounded-xl bg-[#121419] border border-white/[0.07] p-4 space-y-3.5">
-              <form onSubmit={handleCreatePlaylist} className="flex gap-2">
-                <input
-                  type="text"
-                  value={newPlaylistName}
-                  onChange={(e) => setNewPlaylistName(e.target.value)}
-                  placeholder="新建歌单名称..."
-                  className="flex-1 min-w-0 px-3 py-1.5 rounded-lg bg-[#161920] border border-white/[0.08] focus:border-[#D4A853]/60 focus:outline-none text-[12px] text-[#ECEEF2] placeholder:text-[#636978]"
-                />
-                <button
-                  type="submit"
-                  disabled={creatingPlaylist || !newPlaylistName.trim()}
-                  className="px-3 py-1.5 rounded-lg bg-[#D4A853] hover:bg-[#DFB968] text-[#111215] font-medium text-[12px] inline-flex items-center gap-1 disabled:opacity-40 shrink-0"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>新建</span>
-                </button>
-              </form>
-
-              <button
-                type="button"
-                onClick={() => void handleImportPlaylistM3u8()}
-                disabled={importingM3u8}
-                className="w-full px-3 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-[#ECEEF2] border border-white/[0.08] text-[12px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
-              >
-                {importingM3u8 ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D4A853]" />
-                ) : (
-                  <Upload className="w-3.5 h-3.5 text-[#D4A853]" />
-                )}
-                <span>{importingM3u8 ? '正在导入...' : '导入 .m3u8'}</span>
-              </button>
-
-              {playlists.length > 0 && (
-                <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-[#636978]">
-                  <span className="font-mono tabular-nums">
-                    自定义歌单 ({playlists.length})
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => playlistSelection.toggleAllVisible()}
-                      className="text-[#9BA1AE] hover:text-[#D4A853] transition-colors"
-                    >
-                      {playlistSelection.allVisibleSelected ? '取消全选' : '全选'}
-                    </button>
-                    {playlistSelection.selectedCount > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => playlistSelection.clearSelection()}
-                        className="text-[#636978] hover:text-[#ECEEF2] transition-colors"
-                      >
-                        清空
-                      </button>
-                    )}
-                  </div>
+            <div className="rounded-xl bg-[#121419] border border-white/[0.07] p-4 space-y-4">
+              {/* Dynamic Smart Collections Section */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[12px] font-semibold text-[#ECEEF2]">动态专题</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingSmartPlaylist(null);
+                      setSmartModalOpen(true);
+                    }}
+                    className="px-2 py-0.5 rounded-md bg-[#D4A853]/12 hover:bg-[#D4A853]/20 text-[#D4A853] text-[11px] font-medium transition-colors"
+                  >
+                    + 新建专题
+                  </button>
                 </div>
-              )}
 
-              {playlistSelection.selectedCount > 0 && (
-                <div className="rounded-lg bg-[#161920] p-2.5 space-y-2">
-                  <div className="flex items-center justify-between gap-2 text-[12px]">
-                    <span className="font-mono tabular-nums font-medium text-[#D4A853]">
-                      已勾选 {playlistSelection.selectedCount} 个歌单
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => playlistSelection.clearSelection()}
-                      className="text-[11px] text-[#9BA1AE] hover:text-[#ECEEF2]"
-                    >
-                      取消
-                    </button>
-                  </div>
-
-                  {confirmBatchDeletePlaylists ? (
-                    <div className="rounded-md bg-rose-500/10 p-2 space-y-2">
-                      <p className="text-[12px] text-rose-200 leading-snug">
-                        确认删除所选 {playlistSelection.selectedCount} 个歌单？（不删除音频文件）
-                      </p>
-                      <div className="flex items-center justify-end gap-1.5">
-                        <button
-                          type="button"
-                          disabled={batchPlaylistBusy}
-                          onClick={() => setConfirmBatchDeletePlaylists(false)}
-                          className="px-2.5 py-1 rounded bg-white/[0.06] hover:bg-white/[0.1] text-[#ECEEF2] text-[11px]"
-                        >
-                          返回
-                        </button>
-                        <button
-                          type="button"
-                          disabled={batchPlaylistBusy}
-                          onClick={() => void handleBatchDeleteSelectedPlaylists()}
-                          className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-medium inline-flex items-center gap-1 disabled:opacity-50"
-                        >
-                          {batchPlaylistBusy && <Loader2 className="w-3 h-3 animate-spin" />}
-                          <span>确认删除</span>
-                        </button>
-                      </div>
-                    </div>
+                <div className="space-y-1">
+                  {smartPlaylists.length === 0 ? (
+                    <p className="py-3 text-center text-[12px] text-[#636978]">
+                      正在加载动态专题...
+                    </p>
                   ) : (
-                    <div className="grid grid-cols-2 gap-1.5">
+                    smartPlaylists.map((sp) => {
+                      const active = selectedSmartId === sp.id;
+                      const isDeleting = deletingSmartId === sp.id;
+                      return (
+                        <div
+                          key={sp.id}
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => {
+                            setSelectedSmartId(sp.id);
+                            setSelectedPlaylistId(null);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setSelectedSmartId(sp.id);
+                              setSelectedPlaylistId(null);
+                            }
+                          }}
+                          className={`group flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg cursor-pointer transition-colors ${
+                            active
+                              ? 'bg-[#D4A853]/12 border border-[#D4A853]/25 text-[#D4A853]'
+                              : 'hover:bg-white/[0.04] border border-transparent text-[#ECEEF2]'
+                          }`}
+                        >
+                          <div className="flex-1 min-w-0 flex items-center gap-2">
+                            <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+                            <span title={sp.name} className="text-[12px] font-medium truncate">
+                              {sp.name}
+                            </span>
+                          </div>
+
+                          {sp.isBuiltin ? (
+                            <span className="text-[11px] text-[#636978] shrink-0">内置</span>
+                          ) : (
+                            <div
+                              className="flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 transition-opacity"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingSmartPlaylist(sp);
+                                  setSmartModalOpen(true);
+                                }}
+                                title="编辑专题规则"
+                                aria-label={`编辑专题 ${sp.name}`}
+                                className="p-1 rounded text-[#636978] hover:text-[#D4A853]"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isDeleting}
+                                onClick={() => void handleDeleteSmartPlaylist(sp)}
+                                title="删除专题"
+                                aria-label={`删除专题 ${sp.name}`}
+                                className="p-1 rounded text-[#636978] hover:text-rose-400 disabled:opacity-40"
+                              >
+                                {isDeleting ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              <div className="border-t border-white/[0.07]" />
+
+              {/* Custom Playlists Section */}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[12px] font-semibold text-[#ECEEF2]">自建歌单</span>
+                  {playlists.length > 0 && (
+                    <div className="flex items-center gap-2 text-[11px]">
+                      <span className="font-mono tabular-nums text-[#636978]">
+                        {playlists.length}
+                      </span>
                       <button
                         type="button"
-                        disabled={batchPlaylistBusy}
-                        onClick={() => void handleBatchExportSelectedPlaylists()}
-                        className="px-2.5 py-1.5 rounded-md bg-white/[0.05] hover:bg-white/[0.1] text-[#ECEEF2] text-[12px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+                        onClick={() => playlistSelection.toggleAllVisible()}
+                        className="text-[#9BA1AE] hover:text-[#D4A853] transition-colors"
                       >
-                        {batchPlaylistBusy ? (
-                          <Loader2 className="w-3 h-3 animate-spin text-[#D4A853]" />
-                        ) : (
-                          <Download className="w-3 h-3 text-[#D4A853]" />
-                        )}
-                        <span>批量导出 .m3u8</span>
+                        {playlistSelection.allVisibleSelected ? '取消全选' : '全选'}
                       </button>
-                      <button
-                        type="button"
-                        disabled={batchPlaylistBusy}
-                        onClick={() => setConfirmBatchDeletePlaylists(true)}
-                        className="px-2.5 py-1.5 rounded-md bg-rose-500/12 hover:bg-rose-500/20 text-rose-300 text-[12px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                        <span>批量删除</span>
-                      </button>
+                      {playlistSelection.selectedCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => playlistSelection.clearSelection()}
+                          className="text-[#636978] hover:text-[#ECEEF2] transition-colors"
+                        >
+                          清空
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
-              )}
 
-              <div className="space-y-1">
-                {playlists.length === 0 ? (
-                  <p className="py-8 text-center text-[12px] text-[#636978]">
-                    暂无自定义歌单
-                  </p>
-                ) : (
-                  playlists.map((pl, idx) => {
-                    const active = selectedPlaylistId === pl.id;
-                    const checked = playlistSelection.isSelected(pl.id);
-                    return (
-                      <div
-                        key={pl.id}
-                        onClick={(e) => {
-                          if (e.ctrlKey || e.metaKey || e.shiftKey) {
-                            e.preventDefault();
-                            playlistSelection.toggleItem(pl.id, idx, e.shiftKey);
-                            return;
-                          }
-                          setSelectedPlaylistId(pl.id);
-                        }}
-                        className={`group flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg cursor-pointer transition-colors ${
-                          active
-                            ? 'bg-[#D4A853]/12 border border-[#D4A853]/25 text-[#D4A853]'
-                            : checked
-                              ? 'bg-[#161920] border border-[#D4A853]/30 text-[#ECEEF2]'
-                              : 'hover:bg-white/[0.04] border border-transparent text-[#ECEEF2]'
-                        }`}
+                <form onSubmit={handleCreatePlaylist} className="flex gap-2">
+                  <input
+                    type="text"
+                    value={newPlaylistName}
+                    onChange={(e) => setNewPlaylistName(e.target.value)}
+                    placeholder="新建歌单名称..."
+                    className="flex-1 min-w-0 px-3 py-1.5 rounded-lg bg-[#161920] border border-white/[0.08] focus:border-[#D4A853]/60 focus:outline-none text-[12px] text-[#ECEEF2] placeholder:text-[#636978]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={creatingPlaylist || !newPlaylistName.trim()}
+                    className="px-3 py-1.5 rounded-lg bg-[#D4A853] hover:bg-[#DFB968] text-[#111215] font-medium text-[12px] inline-flex items-center gap-1 disabled:opacity-40 shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>新建</span>
+                  </button>
+                </form>
+
+                <button
+                  type="button"
+                  onClick={() => void handleImportPlaylistM3u8()}
+                  disabled={importingM3u8}
+                  className="w-full px-3 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-[#ECEEF2] border border-white/[0.08] text-[12px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+                >
+                  {importingM3u8 ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D4A853]" />
+                  ) : (
+                    <Upload className="w-3.5 h-3.5 text-[#D4A853]" />
+                  )}
+                  <span>{importingM3u8 ? '正在导入...' : '导入 .m3u8'}</span>
+                </button>
+
+                {playlistSelection.selectedCount > 0 && (
+                  <div className="rounded-lg bg-[#161920] p-2.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-[12px]">
+                      <span className="font-mono tabular-nums font-medium text-[#D4A853]">
+                        已勾选 {playlistSelection.selectedCount} 个歌单
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => playlistSelection.clearSelection()}
+                        className="text-[11px] text-[#9BA1AE] hover:text-[#ECEEF2]"
                       >
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            playlistSelection.toggleItem(pl.id, idx, e.shiftKey);
-                          }}
-                          aria-label={checked ? `取消勾选歌单 ${pl.name}` : `勾选歌单 ${pl.name}`}
-                          className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 transition-colors ${
-                            checked
-                              ? 'bg-[#D4A853] border-[#D4A853] text-[#111215]'
-                              : 'bg-[#0C0D10] border-white/20 text-transparent hover:border-[#D4A853]/60'
-                          }`}
-                        >
-                          <Check className="w-2.5 h-2.5 stroke-[3]" />
-                        </button>
+                        取消
+                      </button>
+                    </div>
 
-                        <div className="flex-1 min-w-0 flex items-center gap-2">
-                          <ListMusic className="w-4 h-4 shrink-0" />
-                          <span title={pl.name} className="text-[13px] font-medium truncate">
-                            {pl.name}
-                          </span>
-                          <span className="text-[11px] font-mono tabular-nums text-[#636978] shrink-0">
-                            ({pl.trackCount})
-                          </span>
-                        </div>
-
-                        <div
-                          className="flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 transition-opacity"
-                          onClick={(e) => e.stopPropagation()}
-                        >
+                    {confirmBatchDeletePlaylists ? (
+                      <div className="rounded-md bg-rose-500/10 p-2 space-y-2">
+                        <p className="text-[12px] text-rose-200 leading-snug">
+                          确认删除所选 {playlistSelection.selectedCount} 个歌单？（不删除音频文件）
+                        </p>
+                        <div className="flex items-center justify-end gap-1.5">
                           <button
                             type="button"
-                            onClick={() => {
-                              setSelectedPlaylistId(pl.id);
-                              startRenamePlaylist(pl.id, pl.name);
-                            }}
-                            title="重命名歌单"
-                            className="p-1 rounded text-[#636978] hover:text-[#D4A853]"
+                            disabled={batchPlaylistBusy}
+                            onClick={() => setConfirmBatchDeletePlaylists(false)}
+                            className="px-2.5 py-1 rounded bg-white/[0.06] hover:bg-white/[0.1] text-[#ECEEF2] text-[11px]"
                           >
-                            <Edit3 className="w-3.5 h-3.5" />
+                            返回
                           </button>
                           <button
                             type="button"
-                            onClick={() => void handleDeletePlaylist(pl.id, pl.name)}
-                            title="删除歌单"
-                            className="p-1 rounded text-[#636978] hover:text-rose-400"
+                            disabled={batchPlaylistBusy}
+                            onClick={() => void handleBatchDeleteSelectedPlaylists()}
+                            className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-medium inline-flex items-center gap-1 disabled:opacity-50"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            {batchPlaylistBusy && <Loader2 className="w-3 h-3 animate-spin" />}
+                            <span>确认删除</span>
                           </button>
                         </div>
                       </div>
-                    );
-                  })
+                    ) : (
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          disabled={batchPlaylistBusy}
+                          onClick={() => void handleBatchExportSelectedPlaylists()}
+                          className="px-2.5 py-1.5 rounded-md bg-white/[0.05] hover:bg-white/[0.1] text-[#ECEEF2] text-[12px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+                        >
+                          {batchPlaylistBusy ? (
+                            <Loader2 className="w-3 h-3 animate-spin text-[#D4A853]" />
+                          ) : (
+                            <Download className="w-3 h-3 text-[#D4A853]" />
+                          )}
+                          <span>批量导出 .m3u8</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={batchPlaylistBusy}
+                          onClick={() => setConfirmBatchDeletePlaylists(true)}
+                          className="px-2.5 py-1.5 rounded-md bg-rose-500/12 hover:bg-rose-500/20 text-rose-300 text-[12px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>批量删除</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 )}
+
+                <div className="space-y-1">
+                  {playlists.length === 0 ? (
+                    <p className="py-6 text-center text-[12px] text-[#636978]">
+                      暂无自建歌单
+                    </p>
+                  ) : (
+                    playlists.map((pl, idx) => {
+                      const active = !selectedSmartId && selectedPlaylistId === pl.id;
+                      const checked = playlistSelection.isSelected(pl.id);
+                      return (
+                        <div
+                          key={pl.id}
+                          onClick={(e) => {
+                            if (e.ctrlKey || e.metaKey || e.shiftKey) {
+                              e.preventDefault();
+                              playlistSelection.toggleItem(pl.id, idx, e.shiftKey);
+                              return;
+                            }
+                            setSelectedSmartId(null);
+                            setSelectedPlaylistId(pl.id);
+                          }}
+                          className={`group flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg cursor-pointer transition-colors ${
+                            active
+                              ? 'bg-[#D4A853]/12 border border-[#D4A853]/25 text-[#D4A853]'
+                              : checked
+                                ? 'bg-[#161920] border border-[#D4A853]/30 text-[#ECEEF2]'
+                                : 'hover:bg-white/[0.04] border border-transparent text-[#ECEEF2]'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              playlistSelection.toggleItem(pl.id, idx, e.shiftKey);
+                            }}
+                            aria-label={checked ? `取消勾选歌单 ${pl.name}` : `勾选歌单 ${pl.name}`}
+                            className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 transition-colors ${
+                              checked
+                                ? 'bg-[#D4A853] border-[#D4A853] text-[#111215]'
+                                : 'bg-[#0C0D10] border-white/20 text-transparent hover:border-[#D4A853]/60'
+                            }`}
+                          >
+                            <Check className="w-2.5 h-2.5 stroke-[3]" />
+                          </button>
+
+                          <div className="flex-1 min-w-0 flex items-center gap-2">
+                            <ListMusic className="w-4 h-4 shrink-0" />
+                            <span title={pl.name} className="text-[13px] font-medium truncate">
+                              {pl.name}
+                            </span>
+                            <span className="text-[11px] font-mono tabular-nums text-[#636978] shrink-0">
+                              ({pl.trackCount})
+                            </span>
+                          </div>
+
+                          <div
+                            className="flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 transition-opacity"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedSmartId(null);
+                                setSelectedPlaylistId(pl.id);
+                                startRenamePlaylist(pl.id, pl.name);
+                              }}
+                              title="重命名歌单"
+                              className="p-1 rounded text-[#636978] hover:text-[#D4A853]"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeletePlaylist(pl.id, pl.name)}
+                              title="删除歌单"
+                              className="p-1 rounded text-[#636978] hover:text-rose-400"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
               </div>
             </div>
 
             <div className="space-y-3 min-w-0">
-              {!selectedPlaylistId ? (
+              {selectedSmartId ? (
+                /* Dynamic Smart Collection Evaluation Surface */
+                <>
+                  <div className="rounded-xl bg-[#121419] border border-white/[0.07] px-5 py-3.5 flex flex-wrap items-center justify-between gap-4">
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <h3
+                          title={activeSmartRecord?.name || '动态专题'}
+                          className="text-[15px] font-semibold text-[#ECEEF2] truncate"
+                        >
+                          {activeSmartRecord?.name || '动态专题'}
+                        </h3>
+                        {activeSmartRecord && (
+                          <span className="px-1.5 py-0.5 rounded bg-white/[0.05] text-[11px] text-[#9BA1AE] shrink-0">
+                            {activeSmartRecord.isBuiltin ? '内置专题' : '自定义专题'}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] font-mono tabular-nums text-[#9BA1AE]">
+                        {smartEval ? (
+                          <span>
+                            {smartEval.albumCount} 张专辑 · {smartEval.trackCount} 首曲目 ·{' '}
+                            {formatDuration(smartEval.totalDurationSecs)}
+                          </span>
+                        ) : smartEvalLoading ? (
+                          <span className="font-sans text-[#636978]">正在检索匹配曲目...</span>
+                        ) : null}
+                      </div>
+
+                      {activeSmartRecord && (
+                        <p className="text-[11px] text-[#636978] truncate">
+                          {summarizeSmartPlaylistRules(activeSmartRecord)}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2 flex-wrap shrink-0">
+                      <div
+                        role="tablist"
+                        aria-label="专题展示视角"
+                        className="inline-flex items-center p-0.5 rounded-lg bg-[#0C0D10] border border-white/[0.07]"
+                      >
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={smartViewMode === 'tracks'}
+                          onClick={() => setSmartViewMode('tracks')}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                            smartViewMode === 'tracks'
+                              ? 'bg-[#D4A853]/15 text-[#D4A853]'
+                              : 'text-[#9BA1AE] hover:text-[#ECEEF2]'
+                          }`}
+                        >
+                          曲目
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={smartViewMode === 'albums'}
+                          onClick={() => setSmartViewMode('albums')}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                            smartViewMode === 'albums'
+                              ? 'bg-[#D4A853]/15 text-[#D4A853]'
+                              : 'text-[#9BA1AE] hover:text-[#ECEEF2]'
+                          }`}
+                        >
+                          专辑
+                        </button>
+                      </div>
+
+                      {activeSmartRecord && !activeSmartRecord.isBuiltin && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingSmartPlaylist(activeSmartRecord);
+                            setSmartModalOpen(true);
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] text-zinc-200 border border-white/[0.08] text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors"
+                        >
+                          <Edit3 className="w-3.5 h-3.5 text-[#D4A853]" />
+                          <span>编辑规则</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={smartEvalLoading}
+                        onClick={() => setSmartEvalTick((t) => t + 1)}
+                        title="刷新专题匹配结果"
+                        aria-label="刷新专题匹配结果"
+                        className="p-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] text-[#9BA1AE] hover:text-[#ECEEF2] border border-white/[0.08] transition-colors disabled:opacity-40"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${smartEvalLoading ? 'animate-spin text-[#D4A853]' : ''}`}
+                        />
+                      </button>
+
+                      {dapConnected && (
+                        <button
+                          type="button"
+                          onClick={() => void handleSyncSmartPlaylistToDap()}
+                          disabled={
+                            smartEvalLoading ||
+                            syncingSmartId === selectedSmartId ||
+                            Boolean(dapBatchProgress?.running) ||
+                            !smartEval ||
+                            smartEval.albums.length === 0
+                          }
+                          title={`将专题匹配的专辑同步至${dapLabel}`}
+                          className="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] text-zinc-200 border border-white/[0.08] text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-45"
+                        >
+                          {syncingSmartId === selectedSmartId ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D4A853]" />
+                          ) : (
+                            <Smartphone className="w-3.5 h-3.5 text-emerald-400" />
+                          )}
+                          <span>
+                            {syncingSmartId === selectedSmartId ? '同步中...' : '同步至播放器'}
+                          </span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={smartEvalLoading || smartTracks.length === 0}
+                        onClick={() => handlePlaySmartPlaylist(smartTracks, 0)}
+                        className="px-3.5 py-1.5 rounded-lg bg-[#D4A853] hover:bg-[#DFB968] text-[#111215] font-medium text-[12px] inline-flex items-center gap-1.5 transition-colors disabled:opacity-45"
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                        <span>播放专题</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {smartEvalError ? (
+                    <div className="rounded-xl bg-rose-500/10 border border-rose-500/25 px-5 py-4 flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5 min-w-0 text-[12px] text-rose-200">
+                        <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                        <span className="truncate">{smartEvalError}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setSmartEvalTick((t) => t + 1)}
+                        className="px-3 py-1 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] text-[12px] text-[#ECEEF2] shrink-0 transition-colors"
+                      >
+                        重试
+                      </button>
+                    </div>
+                  ) : smartViewMode === 'albums' ? (
+                    smartEvalLoading && !smartEval ? (
+                      <div className="rounded-xl bg-[#121419] border border-white/[0.07] py-16 flex flex-col items-center justify-center gap-2 text-[#9BA1AE]">
+                        <Loader2 className="w-5 h-5 animate-spin text-[#D4A853]" />
+                        <span className="text-[12px]">正在匹配本地专辑...</span>
+                      </div>
+                    ) : !smartEval || smartEval.albums.length === 0 ? (
+                      <div className="rounded-xl bg-[#121419] border border-white/[0.07] py-16 text-center space-y-1.5 text-[#636978]">
+                        <Disc3 className="w-8 h-8 mx-auto opacity-35" />
+                        <p className="text-[13px] font-medium text-[#ECEEF2]">暂无匹配专辑</p>
+                        <p className="text-[12px]">当前专题规则未命中本地曲库中的专辑</p>
+                      </div>
+                    ) : (
+                      <div className="rounded-xl bg-[#121419] border border-white/[0.07] divide-y divide-white/[0.05] overflow-hidden">
+                        {smartEval.albums.map((album) => {
+                          const coverSrc = resolveCoverSrc(album.coverPath, album.coverUpdatedAt);
+                          const onDap = isAlbumPresentOnDap(album, dapAlbums);
+                          const isSyncingAlbum = Boolean(dapSyncingKeys[`album:${album.id}`]);
+                          return (
+                            <div
+                              key={album.id}
+                              onClick={() => void handleSelectAlbum(album)}
+                              onContextMenu={(e) => openAlbumContextMenu(e, album)}
+                              className="group px-4 py-2.5 flex items-center gap-3.5 cursor-pointer hover:bg-[#161920] transition-colors"
+                            >
+                              <div className="w-11 h-11 rounded-lg bg-[#0C0D10] border border-white/[0.07] overflow-hidden shrink-0">
+                                {coverSrc && !failedCoverUrls.has(coverSrc) ? (
+                                  <img
+                                    src={coverSrc}
+                                    alt={album.title}
+                                    loading="lazy"
+                                    onError={() => markCoverFailed(coverSrc)}
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : (
+                                  <VinylCoverPlaceholder className="w-full h-full" iconSize="sm" />
+                                )}
+                              </div>
+
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <p
+                                    title={album.title}
+                                    className="text-[13px] font-medium text-[#ECEEF2] group-hover:text-[#D4A853] truncate transition-colors"
+                                  >
+                                    {album.title}
+                                  </p>
+                                  {onDap && (
+                                    <span className="px-1.5 py-[1px] rounded text-[11px] font-mono bg-emerald-500/12 text-emerald-300 shrink-0">
+                                      已同步
+                                    </span>
+                                  )}
+                                </div>
+                                <p
+                                  title={album.artist || '未知艺人'}
+                                  className="text-[12px] text-[#9BA1AE] truncate"
+                                >
+                                  {album.artist || '未知艺人'}
+                                </p>
+                              </div>
+
+                              <span className="hidden md:inline-flex items-center gap-1.5 text-[11px] font-mono tabular-nums text-[#9BA1AE] shrink-0">
+                                <span>
+                                  {formatAudioSpec(
+                                    album.sampleRate,
+                                    album.bitDepth,
+                                    album.formatBadge,
+                                  )}
+                                </span>
+                                {album.officialDr != null && album.officialDr > 0 && (
+                                  <span
+                                    title={`实测动态范围 DR${album.officialDr}`}
+                                    className={`font-medium ${resolveAlbumDrClass(album.officialDr)}`}
+                                  >
+                                    DR{album.officialDr}
+                                  </span>
+                                )}
+                              </span>
+
+                              <span className="hidden sm:inline-block w-14 text-right text-[11px] font-mono tabular-nums text-[#636978] shrink-0">
+                                {album.trackCount} 首
+                              </span>
+
+                              <div
+                                className="flex items-center gap-1 shrink-0"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => void playAlbum(album.id)}
+                                  title="播放专辑"
+                                  className="p-1.5 rounded-lg text-[#9BA1AE] hover:text-[#111215] hover:bg-[#D4A853] transition-colors"
+                                >
+                                  <Play className="w-3.5 h-3.5 fill-current" />
+                                </button>
+                                {dapConnected && (
+                                  <button
+                                    type="button"
+                                    disabled={isSyncingAlbum}
+                                    onClick={() => void syncAlbumToDap(album.id)}
+                                    title={`同步到${dapLabel}`}
+                                    className="p-1.5 rounded-lg text-[#9BA1AE] hover:text-emerald-300 hover:bg-emerald-500/10 transition-colors disabled:opacity-50"
+                                  >
+                                    {isSyncingAlbum ? (
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D4A853]" />
+                                    ) : (
+                                      <Smartphone className="w-3.5 h-3.5" />
+                                    )}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )
+                  ) : (
+                    <>
+                      <BatchActionBar
+                        count={smartTrackSelection.selectedCount}
+                        unitLabel="首曲目"
+                        allSelected={smartTrackSelection.allVisibleSelected}
+                        onToggleSelectAll={smartTrackSelection.toggleAllVisible}
+                        onInvertSelection={smartTrackSelection.invertVisible}
+                        onClear={smartTrackSelection.clearSelection}
+                        actions={smartTracksBatchActions}
+                      />
+
+                      <LibraryTrackTable
+                        tracks={smartTracks}
+                        loading={smartEvalLoading}
+                        currentPlayingTrackId={currentPlayingTrackId}
+                        isAudioPlaying={isAudioPlaying}
+                        dapSyncingKeys={dapSyncingKeys}
+                        dapLabel={dapLabel}
+                        albumTitleById={albumTitleById}
+                        resetScrollKey={`smart-${selectedSmartId}-${smartEvalTick}`}
+                        scrollPositionRef={persistedLibraryVirtualScroll.smartTracks}
+                        className="h-[calc(100vh-310px)] min-h-[380px] overflow-auto"
+                        emptyMessage="暂无匹配曲目"
+                        emptyHint="当前动态专题规则未命中本地曲库曲目，可调整规则或完成整专声学测量后重试"
+                        selectable
+                        selectedTrackIds={smartTrackSelection.selectedSet}
+                        allSelected={smartTrackSelection.allVisibleSelected}
+                        someSelected={smartTrackSelection.someVisibleSelected}
+                        onToggleSelectTrack={(track, idx, shiftKey) =>
+                          smartTrackSelection.toggleItem(track.id, idx, shiftKey)
+                        }
+                        onToggleSelectAll={smartTrackSelection.toggleAllVisible}
+                        onPlayTrack={handlePlaySmartTrackFromTable}
+                        onPlayNext={handlePlayNextFromTable}
+                        onAppendQueue={handleAppendQueueFromTable}
+                        onSyncTrackToDap={handleSyncTrackFromTable}
+                        onToggleFavorite={handleToggleTrackFavoriteFromTable}
+                        onDeleteTrack={handleDeleteTrackFromTable}
+                        onContextMenu={handleSmartTrackContextMenu}
+                      />
+                    </>
+                  )}
+                </>
+              ) : !selectedPlaylistId ? (
                 <div className="rounded-xl bg-[#121419] border border-white/[0.07] py-20 text-center space-y-2 text-[#636978]">
                   <ListMusic className="w-8 h-8 mx-auto opacity-35" />
                   <p className="text-[15px] font-medium text-[#ECEEF2]">未选择歌单</p>
@@ -5169,7 +5880,7 @@ export const LibraryPage: React.FC = () => {
                           </div>
                           <div className="flex items-center justify-between gap-1.5 pt-0.5 text-[11px] font-mono tabular-nums text-[#9BA1AE]">
                             <span
-                              title={`${formatAudioSpec(album.sampleRate, album.bitDepth, album.formatBadge)}${editionTag ? ` · ${editionTag}` : ''}`}
+                              title={`${formatAudioSpec(album.sampleRate, album.bitDepth, album.formatBadge)}${editionTag ? ` · ${editionTag}` : ''}${album.officialDr && album.officialDr > 0 ? ` · DR${album.officialDr}` : ''}`}
                               className="truncate"
                             >
                               {formatAudioSpec(
@@ -5179,7 +5890,17 @@ export const LibraryPage: React.FC = () => {
                               )}
                               {editionTag ? ` · ${editionTag}` : ''}
                             </span>
-                            <span className="text-[#636978] shrink-0">{album.trackCount}首</span>
+                            <span className="inline-flex items-center gap-1.5 shrink-0">
+                              {album.officialDr != null && album.officialDr > 0 && (
+                                <span
+                                  title={`实测动态范围 DR${album.officialDr}`}
+                                  className={`font-medium ${resolveAlbumDrClass(album.officialDr)}`}
+                                >
+                                  DR{album.officialDr}
+                                </span>
+                              )}
+                              <span className="text-[#636978]">{album.trackCount}首</span>
+                            </span>
                           </div>
                         </div>
                       </div>
@@ -6441,7 +7162,7 @@ export const LibraryPage: React.FC = () => {
                               </div>
                               <div className="flex items-center justify-between gap-1.5 pt-0.5 text-[11px] font-mono tabular-nums text-[#9BA1AE]">
                                 <span
-                                  title={`${formatAudioSpec(album.sampleRate, album.bitDepth, album.formatBadge)}${editionTag ? ` · ${editionTag}` : ''}`}
+                                  title={`${formatAudioSpec(album.sampleRate, album.bitDepth, album.formatBadge)}${editionTag ? ` · ${editionTag}` : ''}${album.officialDr && album.officialDr > 0 ? ` · DR${album.officialDr}` : ''}`}
                                   className="truncate"
                                 >
                                   {formatAudioSpec(
@@ -6451,8 +7172,16 @@ export const LibraryPage: React.FC = () => {
                                   )}
                                   {editionTag ? ` · ${editionTag}` : ''}
                                 </span>
-                                <span className="text-[#636978] shrink-0">
-                                  {album.trackCount}首
+                                <span className="inline-flex items-center gap-1.5 shrink-0">
+                                  {album.officialDr != null && album.officialDr > 0 && (
+                                    <span
+                                      title={`实测动态范围 DR${album.officialDr}`}
+                                      className={`font-medium ${resolveAlbumDrClass(album.officialDr)}`}
+                                    >
+                                      DR{album.officialDr}
+                                    </span>
+                                  )}
+                                  <span className="text-[#636978]">{album.trackCount}首</span>
                                 </span>
                               </div>
                             </div>
@@ -6583,9 +7312,19 @@ export const LibraryPage: React.FC = () => {
                               </p>
                             </div>
 
-                            <span className="hidden md:inline-block text-[11px] font-mono tabular-nums text-[#9BA1AE] shrink-0">
-                              {formatAudioSpec(album.sampleRate, album.bitDepth, album.formatBadge)}
-                              {editionTag ? ` · ${editionTag}` : ''}
+                            <span className="hidden md:inline-flex items-center gap-1.5 text-[11px] font-mono tabular-nums text-[#9BA1AE] shrink-0">
+                              <span>
+                                {formatAudioSpec(album.sampleRate, album.bitDepth, album.formatBadge)}
+                                {editionTag ? ` · ${editionTag}` : ''}
+                              </span>
+                              {album.officialDr != null && album.officialDr > 0 && (
+                                <span
+                                  title={`实测动态范围 DR${album.officialDr}`}
+                                  className={`font-medium ${resolveAlbumDrClass(album.officialDr)}`}
+                                >
+                                  DR{album.officialDr}
+                                </span>
+                              )}
                             </span>
 
                             <span className="hidden sm:inline-block w-14 text-right text-[11px] font-mono tabular-nums text-[#636978] shrink-0">
@@ -6727,6 +7466,21 @@ export const LibraryPage: React.FC = () => {
         selectedAlbums={selectedAlbumsList}
         totalAlbumCount={localAlbums.length}
         missingCoverCount={missingCoverCount}
+      />
+
+      {/* Dynamic Smart Collection Modal */}
+      <SmartPlaylistModal
+        open={smartModalOpen}
+        editingPlaylist={editingSmartPlaylist}
+        onClose={() => {
+          setSmartModalOpen(false);
+          setEditingSmartPlaylist(null);
+        }}
+        onSaved={(saved) => {
+          setSelectedSmartId(saved.id);
+          setSelectedPlaylistId(null);
+          setSmartEvalTick((t) => t + 1);
+        }}
       />
 
       {/* Quick Batch Add-To-Playlist Modal */}

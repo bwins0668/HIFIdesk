@@ -42,6 +42,7 @@ use crate::error::{AppError, AppResult};
 use crate::models::{
     CollectionJournalBundle, JournalMergeSummary, LanHandoffRequest, LanHandoffResult,
     LanNowPlayingSnapshot, LanTransportCommand, LocalAlbum, LocalTrack, PcLanServerStatus,
+    RemoteBookletCatalog, RemoteBookletFileItem, RemoteLyricsResponse,
 };
 
 pub const PC_LAN_HTTP_PORT: u16 = 28930;
@@ -1033,6 +1034,22 @@ async fn handle_http_connection(
             )
             .await
         }
+        ("GET" | "HEAD", "/api/lyrics") => {
+            handle_api_lyrics(reader.get_mut(), &ctx, &head.query, head_only).await
+        }
+        ("GET" | "HEAD", "/api/booklet") => {
+            handle_api_booklet(reader.get_mut(), &ctx, &head.query, head_only).await
+        }
+        ("GET" | "HEAD", "/api/booklet/file") => {
+            handle_api_booklet_file(
+                reader.get_mut(),
+                &ctx,
+                &head.query,
+                head.range_header.as_deref(),
+                head_only,
+            )
+            .await
+        }
         ("GET" | "HEAD", "/api/playlists") => {
             handle_api_playlists(reader.get_mut(), &ctx, head_only).await
         }
@@ -1064,6 +1081,9 @@ async fn handle_http_connection(
             | "/api/album"
             | "/api/cover"
             | "/api/stream"
+            | "/api/lyrics"
+            | "/api/booklet"
+            | "/api/booklet/file"
             | "/api/playlists"
             | "/api/now-playing"
             | "/api/pause"
@@ -1123,6 +1143,7 @@ struct ApiAlbumSummary {
     label: String,
     catalog_no: String,
     release_year: u32,
+    official_dr: Option<u8>,
 }
 
 #[derive(Serialize)]
@@ -1742,6 +1763,7 @@ fn to_api_album_summary(
         label: album.label,
         catalog_no: album.catalog_no,
         release_year: album.release_year,
+        official_dr: (album.official_dr > 0).then_some(album.official_dr),
     }
 }
 
@@ -2858,6 +2880,7 @@ fn journal_summary_has_changes(summary: &JournalMergeSummary) -> bool {
         || summary.updated_album_play_stats > 0
         || summary.updated_track_play_stats > 0
         || summary.updated_lyric_offsets > 0
+        || summary.updated_album_dr_scores > 0
 }
 
 async fn handle_api_journal_sync(
@@ -2879,18 +2902,19 @@ async fn handle_api_journal_sync(
         Err(err) => return Err(err),
     };
 
-    let incoming: CollectionJournalBundle = match serde_json::from_slice(&body_bytes) {
-        Ok(bundle) => bundle,
-        Err(_) => {
-            return write_error_json(
-                reader.get_mut(),
-                "400 Bad Request",
-                "invalid_journal_payload",
-                false,
-            )
-            .await;
-        }
-    };
+    let incoming: CollectionJournalBundle =
+        match crate::journal_sync::parse_incoming_journal_bundle(&body_bytes) {
+            Ok(bundle) => bundle,
+            Err(_) => {
+                return write_error_json(
+                    reader.get_mut(),
+                    "400 Bad Request",
+                    "invalid_journal_payload",
+                    false,
+                )
+                .await;
+            }
+        };
 
     let db = ctx.db.clone();
     let device_name = ctx.device_name.clone();
@@ -2939,7 +2963,8 @@ async fn handle_api_journal_sync(
         &serde_json::json!({
             "ok": true,
             "summary": summary,
-            "journal": merged_bundle,
+            "journal": &merged_bundle,
+            "bundle": &merged_bundle,
         }),
         false,
     )
@@ -3404,6 +3429,353 @@ async fn handle_api_cover(
             finish_response(stream).await
         }
     }
+}
+
+// ============================================================================
+// HiRes Remote v2 Couch Reading Routes
+// (`GET` / `HEAD` `/api/lyrics`, `/api/booklet`, `/api/booklet/file`)
+// ============================================================================
+
+async fn handle_api_lyrics(
+    stream: &mut TcpStream,
+    ctx: &ConnectionContext,
+    query: &str,
+    head_only: bool,
+) -> AppResult<()> {
+    let track_id = extract_query_param(query, "trackId")
+        .or_else(|| extract_query_param(query, "id"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let Some(track_id) = track_id else {
+        return write_error_json(stream, "400 Bad Request", "missing_track_id", head_only).await;
+    };
+
+    let db = ctx.db.clone();
+    let payload_opt = tokio::task::spawn_blocking(move || -> AppResult<Option<RemoteLyricsResponse>> {
+        let Some(track) = db.get_local_track(&track_id)? else {
+            return Ok(None);
+        };
+        let assets = crate::audio::media_assets::load_track_media_assets_with_db(
+            &db,
+            &track.id,
+            Path::new(&track.file_path),
+            None,
+        );
+        let has_lyrics = !assets.synced_lyrics.is_empty() || assets.plain_lyrics.is_some();
+        Ok(Some(RemoteLyricsResponse {
+            ok: true,
+            track_id: track.id,
+            has_lyrics,
+            lyric_source: assets.lyric_source,
+            lyric_offset_ms: assets.lyric_offset_ms,
+            synced_lyrics: assets.synced_lyrics,
+            plain_lyrics: assets.plain_lyrics,
+        }))
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("查询曲目歌词失败: {e}")))??;
+
+    match payload_opt {
+        Some(payload) => write_json_response(stream, "200 OK", &payload, head_only).await,
+        None => write_error_json(stream, "404 Not Found", "track_not_found", head_only).await,
+    }
+}
+
+struct EnumeratedBookletEntry {
+    kind: &'static str,
+    path: PathBuf,
+    file_name: String,
+    size_bytes: u64,
+    mime_type: &'static str,
+}
+
+fn booklet_image_mime_from_path(path: &Path) -> &'static str {
+    let mut prefix = [0u8; 16];
+    if let Some(n) = read_file_magic_prefix(path, &mut prefix) {
+        if let Some(mime) = detect_image_mime(path, &prefix[..n]) {
+            return mime;
+        }
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        _ => "image/jpeg",
+    }
+}
+
+/// Deterministic booklet file enumeration shared identically by `/api/booklet` and
+/// `/api/booklet/file`: `booklet_pdfs` sorted by path first, then `booklet_images` sorted by path.
+fn enumerate_album_booklet_entries(album_folder: &Path) -> Vec<EnumeratedBookletEntry> {
+    let mut assets = crate::audio::media_assets::scan_album_booklets(album_folder);
+    assets.booklet_pdfs.sort_by(|a, b| a.path.cmp(&b.path));
+    assets.booklet_images.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let mut entries =
+        Vec::with_capacity(assets.booklet_pdfs.len() + assets.booklet_images.len());
+    for pdf in assets.booklet_pdfs {
+        entries.push(EnumeratedBookletEntry {
+            kind: "pdf",
+            path: PathBuf::from(&pdf.path),
+            file_name: pdf.file_name,
+            size_bytes: pdf.size_bytes,
+            mime_type: "application/pdf",
+        });
+    }
+    for img in assets.booklet_images {
+        let img_path = PathBuf::from(&img.path);
+        let mime_type = booklet_image_mime_from_path(&img_path);
+        entries.push(EnumeratedBookletEntry {
+            kind: "image",
+            path: img_path,
+            file_name: img.file_name,
+            size_bytes: img.size_bytes,
+            mime_type,
+        });
+    }
+    entries
+}
+
+async fn handle_api_booklet(
+    stream: &mut TcpStream,
+    ctx: &ConnectionContext,
+    query: &str,
+    head_only: bool,
+) -> AppResult<()> {
+    let album_id = extract_query_param(query, "albumId")
+        .or_else(|| extract_query_param(query, "id"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let Some(album_id) = album_id else {
+        return write_error_json(stream, "400 Bad Request", "missing_album_id", head_only).await;
+    };
+
+    let db = ctx.db.clone();
+    let catalog_opt = tokio::task::spawn_blocking(move || -> AppResult<Option<RemoteBookletCatalog>> {
+        let Some(album) = db.get_local_album(&album_id)? else {
+            return Ok(None);
+        };
+
+        let encoded_album_id = urlencoding::encode(&album.id);
+        let entries = enumerate_album_booklet_entries(Path::new(&album.folder_path));
+        let files: Vec<RemoteBookletFileItem> = entries
+            .into_iter()
+            .enumerate()
+            .map(|(idx, item)| RemoteBookletFileItem {
+                index: idx,
+                kind: item.kind.to_string(),
+                file_name: item.file_name,
+                size_bytes: item.size_bytes,
+                mime_type: item.mime_type.to_string(),
+                url: format!("/api/booklet/file?albumId={encoded_album_id}&index={idx}"),
+            })
+            .collect();
+
+        let mut rip_logs =
+            crate::audio::media_assets::read_rip_logs(&album.folder_path).unwrap_or_default();
+        for log in &mut rip_logs {
+            log.path = log.file_name.clone();
+        }
+
+        Ok(Some(RemoteBookletCatalog {
+            ok: true,
+            album_id: album.id,
+            album_title: album.title,
+            files,
+            rip_logs,
+        }))
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("查询专辑画册与日志失败: {e}")))??;
+
+    match catalog_opt {
+        Some(catalog) => write_json_response(stream, "200 OK", &catalog, head_only).await,
+        None => write_error_json(stream, "404 Not Found", "album_not_found", head_only).await,
+    }
+}
+
+enum BookletFileLookup {
+    AlbumNotFound,
+    IndexOutOfBounds,
+    Found {
+        album_folder: PathBuf,
+        target_path: PathBuf,
+        mime_type: &'static str,
+    },
+}
+
+async fn handle_api_booklet_file(
+    stream: &mut TcpStream,
+    ctx: &ConnectionContext,
+    query: &str,
+    range_hdr: Option<&str>,
+    head_only: bool,
+) -> AppResult<()> {
+    let album_id = extract_query_param(query, "albumId")
+        .or_else(|| extract_query_param(query, "id"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let Some(album_id) = album_id else {
+        return write_error_json(stream, "400 Bad Request", "missing_album_id", head_only).await;
+    };
+
+    let Some(index) = extract_query_param(query, "index")
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+    else {
+        return write_error_json(stream, "400 Bad Request", "invalid_booklet_index", head_only)
+            .await;
+    };
+
+    let db = ctx.db.clone();
+    let lookup = tokio::task::spawn_blocking(move || -> AppResult<BookletFileLookup> {
+        let Some(album) = db.get_local_album(&album_id)? else {
+            return Ok(BookletFileLookup::AlbumNotFound);
+        };
+        let album_folder = PathBuf::from(&album.folder_path);
+        let mut entries = enumerate_album_booklet_entries(&album_folder);
+        if index >= entries.len() {
+            return Ok(BookletFileLookup::IndexOutOfBounds);
+        }
+        let chosen = entries.swap_remove(index);
+        Ok(BookletFileLookup::Found {
+            album_folder,
+            target_path: chosen.path,
+            mime_type: chosen.mime_type,
+        })
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("查询专辑画册文件失败: {e}")))??;
+
+    let (album_folder, target_path, mime_type) = match lookup {
+        BookletFileLookup::AlbumNotFound => {
+            return write_error_json(stream, "404 Not Found", "album_not_found", head_only).await;
+        }
+        BookletFileLookup::IndexOutOfBounds => {
+            return write_error_json(
+                stream,
+                "404 Not Found",
+                "booklet_file_not_found",
+                head_only,
+            )
+            .await;
+        }
+        BookletFileLookup::Found {
+            album_folder,
+            target_path,
+            mime_type,
+        } => (album_folder, target_path, mime_type),
+    };
+
+    // SECURITY CHECK: prevent symlink escapes outside the album directory.
+    let Ok(canon_folder) = fs::canonicalize(&album_folder).await else {
+        return write_error_json(stream, "404 Not Found", "album_not_found", head_only).await;
+    };
+    let Ok(canon_target) = fs::canonicalize(&target_path).await else {
+        return write_error_json(
+            stream,
+            "404 Not Found",
+            "booklet_file_not_found",
+            head_only,
+        )
+        .await;
+    };
+    if !canon_target.starts_with(&canon_folder) {
+        return write_error_json(
+            stream,
+            "403 Forbidden",
+            "booklet_path_forbidden",
+            head_only,
+        )
+        .await;
+    }
+
+    let Ok(meta) = fs::metadata(&canon_target).await else {
+        return write_error_json(
+            stream,
+            "404 Not Found",
+            "booklet_file_not_found",
+            head_only,
+        )
+        .await;
+    };
+    if !meta.is_file() {
+        return write_error_json(
+            stream,
+            "404 Not Found",
+            "booklet_file_not_found",
+            head_only,
+        )
+        .await;
+    }
+
+    let total_len = meta.len();
+    let (status_line, start, send_len, content_range_hdr) =
+        match parse_http_byte_range(range_hdr, total_len) {
+            ByteRangeOutcome::Unsatisfiable => {
+                return write_416_range_not_satisfiable(stream, total_len).await;
+            }
+            ByteRangeOutcome::Full => ("200 OK", 0u64, total_len, String::new()),
+            ByteRangeOutcome::Partial { start, end } => (
+                "206 Partial Content",
+                start,
+                end.saturating_sub(start).saturating_add(1),
+                format!("Content-Range: bytes {start}-{end}/{total_len}\r\n"),
+            ),
+        };
+
+    let mut file_opt = if !head_only && send_len > 0 {
+        let Ok(mut file) = File::open(&canon_target).await else {
+            return write_error_json(
+                stream,
+                "404 Not Found",
+                "booklet_file_not_found",
+                head_only,
+            )
+            .await;
+        };
+        if start > 0 {
+            file.seek(SeekFrom::Start(start)).await?;
+        }
+        Some(file)
+    } else {
+        None
+    };
+
+    let header = format!(
+        "HTTP/1.1 {status_line}\r\n\
+         Content-Type: {mime_type}\r\n\
+         Content-Length: {send_len}\r\n\
+         Accept-Ranges: bytes\r\n\
+         {content_range_hdr}\
+         Cache-Control: private, max-age=3600\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Expose-Headers: Accept-Ranges, Content-Range, Content-Length\r\n\
+         Connection: close\r\n\r\n"
+    );
+    write_all_with_timeout(stream, header.as_bytes()).await?;
+
+    if let Some(ref mut file) = file_opt {
+        let mut remaining = send_len;
+        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+        while remaining > 0 {
+            let want = (remaining as usize).min(buf.len());
+            let n = file.read(&mut buf[..want]).await?;
+            if n == 0 {
+                break;
+            }
+            write_all_with_timeout(stream, &buf[..n]).await?;
+            remaining = remaining.saturating_sub(n as u64);
+        }
+    }
+
+    finish_response(stream).await
 }
 
 // ============================================================================
@@ -6257,6 +6629,7 @@ mod tests {
             label: "Deutsche Grammophon".to_string(),
             catalog_no: "479 1234".to_string(),
             release_year: 1995,
+            ..Default::default()
         })
         .expect("upsert tier1 album");
         db.replace_album_tracks(
@@ -6966,12 +7339,14 @@ mod tests {
             relative_hint: "Kind_Of_Blue".to_string(),
             title: "Kind of Blue".to_string(),
             artist: "Miles Davis".to_string(),
+            ..Default::default()
         };
         let j_alb2 = crate::models::JournalAlbumEntry {
             album_leaf: "Time_Out".to_string(),
             relative_hint: "Time_Out".to_string(),
             title: "Time Out".to_string(),
             artist: "Dave Brubeck Quartet".to_string(),
+            ..Default::default()
         };
         let j_trk1 = crate::models::JournalTrackEntry {
             album_leaf: "Kind_Of_Blue".to_string(),
@@ -7035,6 +7410,7 @@ mod tests {
                 offset_ms: -450,
                 updated_at: now + 20,
             }],
+            ..Default::default()
         };
 
         let resp = client
@@ -7158,6 +7534,722 @@ mod tests {
             .lyric_offsets
             .iter()
             .any(|o| o.track.title == "Take Five" && o.offset_ms == -450));
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn api_journal_sync_accepts_android_bundle_folder_leaf_and_returns_dual_journal_and_bundle_with_dr() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Database::new_in_memory().expect("in-memory db");
+        let now = Utc::now().timestamp();
+
+        let koln_dir = tmp.path().join("ECM 1064 - Keith Jarrett");
+        let preset_dir = tmp.path().join("Blue Note - Somethin Else");
+        std::fs::create_dir_all(&koln_dir).expect("create koln_dir");
+        std::fs::create_dir_all(&preset_dir).expect("create preset_dir");
+        let koln_track = koln_dir.join("01_part_i.flac");
+        let preset_track = preset_dir.join("01_autumn_leaves.flac");
+        std::fs::write(&koln_track, b"fLaC1064").expect("write koln_track");
+        std::fs::write(&preset_track, b"fLaC1595").expect("write preset_track");
+
+        db.upsert_local_album(&LocalAlbum {
+            id: "alb-ecm-1064".to_string(),
+            title: "The Koln Concert".to_string(),
+            artist: "Keith Jarrett".to_string(),
+            format_badge: "FLAC 24bit/96kHz".to_string(),
+            sample_rate: 96_000,
+            bit_depth: 24,
+            folder_path: koln_dir.to_string_lossy().into_owned(),
+            track_count: 1,
+            total_duration_secs: 1560.0,
+            is_favorite: false,
+            added_at: now,
+            official_dr: 0,
+            ..Default::default()
+        })
+        .expect("upsert alb-ecm-1064");
+
+        db.upsert_local_album(&LocalAlbum {
+            id: "alb-bn-1595".to_string(),
+            title: "Somethin' Else".to_string(),
+            artist: "Cannonball Adderley".to_string(),
+            format_badge: "FLAC 24bit/192kHz".to_string(),
+            sample_rate: 192_000,
+            bit_depth: 24,
+            folder_path: preset_dir.to_string_lossy().into_owned(),
+            track_count: 1,
+            total_duration_secs: 655.0,
+            is_favorite: false,
+            added_at: now - 5,
+            official_dr: 13,
+            ..Default::default()
+        })
+        .expect("upsert alb-bn-1595");
+
+        db.replace_album_tracks(
+            "alb-ecm-1064",
+            &[LocalTrack {
+                id: "trk-koln-1".to_string(),
+                album_id: "alb-ecm-1064".to_string(),
+                disc_no: 1,
+                track_no: 1,
+                title: "Koln, January 24, 1975 Part I".to_string(),
+                artist: "Keith Jarrett".to_string(),
+                file_path: koln_track.to_string_lossy().into_owned(),
+                duration_secs: 1560.0,
+                format: "FLAC".to_string(),
+                sample_rate: 96_000,
+                bit_depth: 24,
+                channels: 2,
+                ..Default::default()
+            }],
+        )
+        .expect("insert trk-koln-1");
+
+        db.replace_album_tracks(
+            "alb-bn-1595",
+            &[LocalTrack {
+                id: "trk-bn-1".to_string(),
+                album_id: "alb-bn-1595".to_string(),
+                disc_no: 1,
+                track_no: 1,
+                title: "Autumn Leaves".to_string(),
+                artist: "Cannonball Adderley".to_string(),
+                file_path: preset_track.to_string_lossy().into_owned(),
+                duration_secs: 655.0,
+                format: "FLAC".to_string(),
+                sample_rate: 192_000,
+                bit_depth: 24,
+                channels: 2,
+                ..Default::default()
+            }],
+        )
+        .expect("insert trk-bn-1");
+
+        let bridge = Arc::new(MockPcLanBridge::new(LanNowPlayingSnapshot::default()));
+        let server = PcLanServer::new(db.clone());
+        server.set_bridge(Arc::clone(&bridge) as Arc<dyn PcLanBridge>);
+        let status = server.start_on_ports(0, 0).await.expect("start server");
+        let base = format!("http://127.0.0.1:{}", status.http_port);
+        let client = test_http_client();
+
+        // Pre-sync: /api/library exposes officialDr=13 on preset album and null on unmeasured album
+        let pre_lib: Value = client
+            .get(format!("{base}/api/library"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("pre-sync /api/library")
+            .json()
+            .await
+            .expect("pre-sync library json");
+        let pre_albums = pre_lib["albums"].as_array().expect("pre albums");
+        assert!(
+            pre_albums
+                .iter()
+                .find(|a| a["id"] == "alb-ecm-1064")
+                .expect("koln in pre library")["officialDr"]
+                .is_null()
+        );
+        assert_eq!(
+            pre_albums
+                .iter()
+                .find(|a| a["id"] == "alb-bn-1595")
+                .expect("bn in pre library")["officialDr"],
+            13
+        );
+
+        // Real Android v11/v12 envelope: `{"bundle": ...}` using `folderLeaf` and optional fields omitted
+        let android_envelope = serde_json::json!({
+            "bundle": {
+                "formatVersion": 1,
+                "deviceName": "FiiO M15S",
+                "deviceId": "android-dap-v12",
+                "favoriteAlbums": [
+                    {
+                        "folderLeaf": "ECM 1064 - Keith Jarrett",
+                        "title": "The Koln Concert",
+                        "artist": "Keith Jarrett"
+                    }
+                ],
+                "albumDrScores": [
+                    {
+                        "album": {
+                            "folderLeaf": "ECM 1064 - Keith Jarrett",
+                            "title": "The Koln Concert",
+                            "artist": "Keith Jarrett"
+                        },
+                        "officialDr": 14
+                    }
+                ]
+            }
+        });
+
+        let resp = client
+            .post(format!("{base}/api/journal/sync"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .json(&android_envelope)
+            .send()
+            .await
+            .expect("post android journal bundle");
+        assert_eq!(resp.status().as_u16(), 200);
+
+        let body: Value = resp.json().await.expect("parse dual envelope json");
+        assert_eq!(body["ok"], true);
+        assert!(body.get("journal").is_some(), "response must contain 'journal'");
+        assert!(body.get("bundle").is_some(), "response must contain 'bundle'");
+        assert_eq!(
+            body["journal"], body["bundle"],
+            "'journal' and 'bundle' envelopes must be identical"
+        );
+
+        let summary: JournalMergeSummary =
+            serde_json::from_value(body["summary"].clone()).expect("parse summary");
+        assert_eq!(summary.added_favorite_albums, 1);
+        assert_eq!(summary.updated_album_dr_scores, 1);
+        assert_eq!(bridge.library_changed_count(), 1);
+
+        // Verify persisted into Desktop SQLite
+        let persisted_koln = db
+            .get_local_album("alb-ecm-1064")
+            .expect("query alb-ecm-1064")
+            .expect("alb-ecm-1064 exists");
+        assert!(persisted_koln.is_favorite);
+        assert_eq!(persisted_koln.official_dr, 14);
+
+        // Verify returned merged bundle carries DR scores for both albums
+        let returned_bundle: CollectionJournalBundle =
+            serde_json::from_value(body["bundle"].clone()).expect("parse returned bundle");
+        assert!(returned_bundle
+            .album_dr_scores
+            .iter()
+            .any(|e| e.album.title == "The Koln Concert" && e.official_dr == 14));
+        assert!(returned_bundle
+            .album_dr_scores
+            .iter()
+            .any(|e| e.album.title == "Somethin' Else" && e.official_dr == 13));
+
+        // Verify `/api/library` and `/api/album` now expose persisted `officialDr: 14`
+        let post_lib: Value = client
+            .get(format!("{base}/api/library"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("post-sync /api/library")
+            .json()
+            .await
+            .expect("post-sync library json");
+        assert_eq!(
+            post_lib["albums"]
+                .as_array()
+                .expect("post albums")
+                .iter()
+                .find(|a| a["id"] == "alb-ecm-1064")
+                .expect("koln in post library")["officialDr"],
+            14
+        );
+
+        let post_alb: Value = client
+            .get(format!("{base}/api/album?id=alb-ecm-1064"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("post-sync /api/album")
+            .json()
+            .await
+            .expect("post-sync album json");
+        assert_eq!(post_alb["album"]["officialDr"], 14);
+
+        // Also verify `{"journal": ...}` wrapper is accepted idempotently
+        let wrapped_journal = serde_json::json!({
+            "journal": {
+                "formatVersion": 1,
+                "favoriteAlbums": [
+                    {
+                        "folderLeaf": "ECM 1064 - Keith Jarrett",
+                        "title": "The Koln Concert",
+                        "artist": "Keith Jarrett"
+                    }
+                ]
+            }
+        });
+        let resp2 = client
+            .post(format!("{base}/api/journal/sync"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .json(&wrapped_journal)
+            .send()
+            .await
+            .expect("post journal-wrapped bundle");
+        assert_eq!(resp2.status().as_u16(), 200);
+        let body2: Value = resp2.json().await.expect("parse resp2 json");
+        assert_eq!(body2["journal"], body2["bundle"]);
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn api_lyrics_returns_synced_lrc_and_offset_and_404_for_unknown_track() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Database::new_in_memory().expect("in-memory db");
+        let now = Utc::now().timestamp();
+
+        let album_dir = tmp.path().join("Lyrics_Test_Album");
+        std::fs::create_dir_all(&album_dir).expect("create album_dir");
+
+        let flac_with_lrc = album_dir.join("01_midnight_song.flac");
+        let lrc_path = album_dir.join("01_midnight_song.lrc");
+        let flac_no_lrc = album_dir.join("02_instrumental.flac");
+        std::fs::write(&flac_with_lrc, b"fLaC0001").expect("write flac1");
+        std::fs::write(&flac_no_lrc, b"fLaC0002").expect("write flac2");
+        std::fs::write(
+            &lrc_path,
+            "[ti:Midnight Song]\n[00:05.50]First synced lyric line\n[00:12.25]Second synced lyric line\n",
+        )
+        .expect("write sibling lrc");
+
+        db.upsert_local_album(&LocalAlbum {
+            id: "alb-lrc".to_string(),
+            title: "Midnight Lyrics".to_string(),
+            artist: "Nocturne Quartet".to_string(),
+            format_badge: "FLAC 24bit/96kHz".to_string(),
+            sample_rate: 96_000,
+            bit_depth: 24,
+            folder_path: album_dir.to_string_lossy().into_owned(),
+            track_count: 2,
+            total_duration_secs: 420.0,
+            is_favorite: false,
+            added_at: now,
+            ..Default::default()
+        })
+        .expect("upsert alb-lrc");
+
+        db.replace_album_tracks(
+            "alb-lrc",
+            &[
+                LocalTrack {
+                    id: "trk-lrc-1".to_string(),
+                    album_id: "alb-lrc".to_string(),
+                    disc_no: 1,
+                    track_no: 1,
+                    title: "Midnight Song".to_string(),
+                    artist: "Nocturne Quartet".to_string(),
+                    file_path: flac_with_lrc.to_string_lossy().into_owned(),
+                    duration_secs: 210.0,
+                    format: "FLAC".to_string(),
+                    sample_rate: 96_000,
+                    bit_depth: 24,
+                    channels: 2,
+                    ..Default::default()
+                },
+                LocalTrack {
+                    id: "trk-lrc-2".to_string(),
+                    album_id: "alb-lrc".to_string(),
+                    disc_no: 1,
+                    track_no: 2,
+                    title: "Instrumental".to_string(),
+                    artist: "Nocturne Quartet".to_string(),
+                    file_path: flac_no_lrc.to_string_lossy().into_owned(),
+                    duration_secs: 210.0,
+                    format: "FLAC".to_string(),
+                    sample_rate: 96_000,
+                    bit_depth: 24,
+                    channels: 2,
+                    ..Default::default()
+                },
+            ],
+        )
+        .expect("insert lrc tracks");
+
+        db.set_lyric_offset("trk-lrc-1", -350)
+            .expect("persist lyric offset");
+
+        let server = PcLanServer::new(db);
+        let status = server.start_on_ports(0, 0).await.expect("start server");
+        let base = format!("http://127.0.0.1:{}", status.http_port);
+        let client = test_http_client();
+
+        // 1. Missing PIN -> 401
+        let unauth = client
+            .get(format!("{base}/api/lyrics?trackId=trk-lrc-1"))
+            .send()
+            .await
+            .expect("unauth lyrics");
+        assert_eq!(unauth.status().as_u16(), 401);
+
+        // 2. Missing trackId -> 400; POST -> 405
+        let bad_req = client
+            .get(format!("{base}/api/lyrics"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("missing trackId");
+        assert_eq!(bad_req.status().as_u16(), 400);
+
+        let wrong_method = client
+            .post(format!("{base}/api/lyrics?trackId=trk-lrc-1"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("post lyrics");
+        assert_eq!(wrong_method.status().as_u16(), 405);
+
+        // 3. Unknown trackId / path traversal string -> 404
+        let not_found = client
+            .get(format!("{base}/api/lyrics?trackId=unknown-track"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("unknown track lyrics");
+        assert_eq!(not_found.status().as_u16(), 404);
+
+        let traversal = client
+            .get(format!("{base}/api/lyrics?trackId=../../etc/passwd"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("traversal lyrics");
+        assert_eq!(traversal.status().as_u16(), 404);
+
+        // 4. Known track with sibling .lrc + SQLite offset -> 200 OK with synced lines and offset
+        let ok_resp = client
+            .get(format!("{base}/api/lyrics?trackId=trk-lrc-1"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get lyrics trk-lrc-1");
+        assert_eq!(ok_resp.status().as_u16(), 200);
+        let parsed: RemoteLyricsResponse = ok_resp.json().await.expect("parse RemoteLyricsResponse");
+        assert!(parsed.ok);
+        assert_eq!(parsed.track_id, "trk-lrc-1");
+        assert!(parsed.has_lyrics);
+        assert_eq!(parsed.lyric_source.as_deref(), Some("lrcFile"));
+        assert_eq!(parsed.lyric_offset_ms, -350);
+        assert_eq!(parsed.synced_lyrics.len(), 2);
+        assert!((parsed.synced_lyrics[0].time_secs - 5.5).abs() < 1e-3);
+        assert_eq!(parsed.synced_lyrics[0].text, "First synced lyric line");
+        assert!((parsed.synced_lyrics[1].time_secs - 12.25).abs() < 1e-3);
+        assert_eq!(parsed.synced_lyrics[1].text, "Second synced lyric line");
+        assert!(parsed.plain_lyrics.is_none());
+
+        // 5. Known track without lyrics -> 200 OK with has_lyrics = false
+        let no_lrc_resp = client
+            .get(format!("{base}/api/lyrics?trackId=trk-lrc-2"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get lyrics trk-lrc-2");
+        assert_eq!(no_lrc_resp.status().as_u16(), 200);
+        let no_lrc: RemoteLyricsResponse = no_lrc_resp.json().await.expect("parse empty lyrics");
+        assert!(no_lrc.ok);
+        assert_eq!(no_lrc.track_id, "trk-lrc-2");
+        assert!(!no_lrc.has_lyrics);
+        assert!(no_lrc.synced_lyrics.is_empty());
+        assert!(no_lrc.plain_lyrics.is_none());
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn api_booklet_and_booklet_file_support_pdf_image_riplog_range_206_and_zero_path_leak() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Database::new_in_memory().expect("in-memory db");
+        let now = Utc::now().timestamp();
+
+        let album_dir = tmp.path().join("Blue_Note_Booklet_Album");
+        let scans_dir = album_dir.join("scans");
+        std::fs::create_dir_all(&scans_dir).expect("create scans_dir");
+
+        // Real `%PDF-1.4` digital booklet >= 512 bytes (MIN_BOOKLET_PDF_BYTES)
+        let pdf_path = album_dir.join("Booklet.pdf");
+        let mut pdf_bytes = Vec::with_capacity(1024);
+        pdf_bytes.extend_from_slice(b"%PDF-1.4\n%HiResDesk Digital Booklet\n");
+        while pdf_bytes.len() < 1024 {
+            pdf_bytes.push(((pdf_bytes.len() * 17 + 3) % 251) as u8);
+        }
+        std::fs::write(&pdf_path, &pdf_bytes).expect("write Booklet.pdf");
+
+        // Valid PNG scan image >= 5 KiB (MIN_BOOKLET_IMAGE_BYTES) inside `scans/`
+        let png_path = scans_dir.join("page_01.png");
+        let mut png_bytes = Vec::with_capacity(6144);
+        png_bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        while png_bytes.len() < 6144 {
+            png_bytes.push(((png_bytes.len() * 29 + 11) % 251) as u8);
+        }
+        std::fs::write(&png_path, &png_bytes).expect("write page_01.png");
+
+        // EAC rip `.log`
+        let log_path = album_dir.join("rip_eac.log");
+        let log_content = "Exact Audio Copy V1.6 from 23. October 2020\n\
+            EAC extraction logfile\n\
+            All tracks accurately ripped\n\
+            No errors occurred\n\
+            End of status report\n";
+        std::fs::write(&log_path, log_content).expect("write rip_eac.log");
+
+        db.upsert_local_album(&LocalAlbum {
+            id: "alb-booklet".to_string(),
+            title: "Blue Note Booklet Edition".to_string(),
+            artist: "Art Blakey".to_string(),
+            format_badge: "FLAC 24bit/192kHz".to_string(),
+            sample_rate: 192_000,
+            bit_depth: 24,
+            folder_path: album_dir.to_string_lossy().into_owned(),
+            track_count: 1,
+            total_duration_secs: 600.0,
+            is_favorite: false,
+            added_at: now,
+            ..Default::default()
+        })
+        .expect("upsert alb-booklet");
+
+        let server = PcLanServer::new(db);
+        let status = server.start_on_ports(0, 0).await.expect("start server");
+        let base = format!("http://127.0.0.1:{}", status.http_port);
+        let client = test_http_client();
+
+        // 1. Auth, missing params, and 405 checks
+        let unauth_cat = client
+            .get(format!("{base}/api/booklet?albumId=alb-booklet"))
+            .send()
+            .await
+            .expect("unauth booklet");
+        assert_eq!(unauth_cat.status().as_u16(), 401);
+
+        let unauth_file = client
+            .get(format!("{base}/api/booklet/file?albumId=alb-booklet&index=0"))
+            .send()
+            .await
+            .expect("unauth booklet file");
+        assert_eq!(unauth_file.status().as_u16(), 401);
+
+        let post_cat = client
+            .post(format!("{base}/api/booklet?albumId=alb-booklet"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("post booklet");
+        assert_eq!(post_cat.status().as_u16(), 405);
+
+        let post_file = client
+            .post(format!("{base}/api/booklet/file?albumId=alb-booklet&index=0"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("post booklet file");
+        assert_eq!(post_file.status().as_u16(), 405);
+
+        let bad_idx = client
+            .get(format!("{base}/api/booklet/file?albumId=alb-booklet&index=abc"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("invalid index");
+        assert_eq!(bad_idx.status().as_u16(), 400);
+
+        let missing_alb = client
+            .get(format!("{base}/api/booklet?albumId=no-such-album"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("missing album booklet");
+        assert_eq!(missing_alb.status().as_u16(), 404);
+
+        // 2. GET /api/booklet?albumId=alb-booklet -> lists PDF, PNG, and sanitized rip log with ZERO path leak
+        let cat_resp = client
+            .get(format!("{base}/api/booklet?albumId=alb-booklet"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get /api/booklet");
+        assert_eq!(cat_resp.status().as_u16(), 200);
+        let cat_text = cat_resp.text().await.expect("booklet response text");
+
+        let raw_folder = album_dir.to_string_lossy().into_owned();
+        let fwd_folder = raw_folder.replace('\\', "/");
+        let escaped_folder = raw_folder.replace('\\', "\\\\");
+        assert!(
+            !cat_text.contains(&raw_folder)
+                && !cat_text.contains(&fwd_folder)
+                && !cat_text.contains(&escaped_folder),
+            "GET /api/booklet must NEVER leak raw album folder paths (got: {cat_text})"
+        );
+        assert!(
+            !cat_text.contains(":\\\\") && !cat_text.contains(":/"),
+            "GET /api/booklet must NEVER leak Windows drive paths (got: {cat_text})"
+        );
+
+        let catalog: RemoteBookletCatalog =
+            serde_json::from_str(&cat_text).expect("parse RemoteBookletCatalog");
+        assert!(catalog.ok);
+        assert_eq!(catalog.album_id, "alb-booklet");
+        assert_eq!(catalog.album_title, "Blue Note Booklet Edition");
+        assert_eq!(catalog.files.len(), 2);
+
+        assert_eq!(catalog.files[0].index, 0);
+        assert_eq!(catalog.files[0].kind, "pdf");
+        assert_eq!(catalog.files[0].file_name, "Booklet.pdf");
+        assert_eq!(catalog.files[0].size_bytes, pdf_bytes.len() as u64);
+        assert_eq!(catalog.files[0].mime_type, "application/pdf");
+        assert_eq!(
+            catalog.files[0].url,
+            "/api/booklet/file?albumId=alb-booklet&index=0"
+        );
+
+        assert_eq!(catalog.files[1].index, 1);
+        assert_eq!(catalog.files[1].kind, "image");
+        assert_eq!(catalog.files[1].file_name, "page_01.png");
+        assert_eq!(catalog.files[1].size_bytes, png_bytes.len() as u64);
+        assert_eq!(catalog.files[1].mime_type, "image/png");
+        assert_eq!(
+            catalog.files[1].url,
+            "/api/booklet/file?albumId=alb-booklet&index=1"
+        );
+
+        assert_eq!(catalog.rip_logs.len(), 1);
+        assert_eq!(catalog.rip_logs[0].file_name, "rip_eac.log");
+        assert_eq!(catalog.rip_logs[0].path, "rip_eac.log");
+        assert_eq!(catalog.rip_logs[0].tool_hint, "EAC");
+        assert!(catalog.rip_logs[0].content.contains("Exact Audio Copy"));
+
+        // 3. GET /api/booklet/file?albumId=alb-booklet&index=0 -> 200 OK exact PDF bytes
+        let pdf_full = client
+            .get(format!("{base}/api/booklet/file?albumId=alb-booklet&index=0"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get booklet pdf 200");
+        assert_eq!(pdf_full.status().as_u16(), 200);
+        assert_eq!(
+            pdf_full
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/pdf")
+        );
+        assert_eq!(
+            pdf_full
+                .headers()
+                .get("accept-ranges")
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+        assert_eq!(
+            pdf_full
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
+            Some(pdf_bytes.len().to_string().as_str())
+        );
+        assert_eq!(
+            pdf_full.bytes().await.expect("pdf full body").as_ref(),
+            pdf_bytes.as_slice()
+        );
+
+        // 4. Range: bytes=0-7 -> 206 Partial Content exact bytes (`%PDF-1.4`) + application/pdf
+        let pdf_206 = client
+            .get(format!("{base}/api/booklet/file?albumId=alb-booklet&index=0"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .header("Range", "bytes=0-7")
+            .send()
+            .await
+            .expect("get booklet pdf 206");
+        assert_eq!(pdf_206.status().as_u16(), 206);
+        assert_eq!(
+            pdf_206
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/pdf")
+        );
+        assert_eq!(
+            pdf_206
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("bytes 0-7/{}", pdf_bytes.len()).as_str())
+        );
+        assert_eq!(
+            pdf_206
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
+            Some("8")
+        );
+        assert_eq!(
+            pdf_206.bytes().await.expect("pdf 206 body").as_ref(),
+            &pdf_bytes[0..=7]
+        );
+
+        // 5. Out-of-bounds Range -> 416 Range Not Satisfiable
+        let pdf_416 = client
+            .get(format!("{base}/api/booklet/file?albumId=alb-booklet&index=0"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .header("Range", format!("bytes={}-", pdf_bytes.len()))
+            .send()
+            .await
+            .expect("get booklet pdf 416");
+        assert_eq!(pdf_416.status().as_u16(), 416);
+
+        // 6. HEAD returns accurate headers only with empty body
+        let pdf_head = client
+            .head(format!("{base}/api/booklet/file?albumId=alb-booklet&index=0"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("head booklet pdf");
+        assert_eq!(pdf_head.status().as_u16(), 200);
+        assert_eq!(
+            pdf_head
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/pdf")
+        );
+        assert_eq!(
+            pdf_head
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
+            Some(pdf_bytes.len().to_string().as_str())
+        );
+        assert_eq!(
+            pdf_head
+                .headers()
+                .get("accept-ranges")
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+        assert!(pdf_head.bytes().await.expect("head body").is_empty());
+
+        // 7. GET /api/booklet/file?albumId=alb-booklet&index=1 -> 200 OK exact PNG bytes
+        let png_full = client
+            .get(format!("{base}/api/booklet/file?albumId=alb-booklet&index=1"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get booklet png 200");
+        assert_eq!(png_full.status().as_u16(), 200);
+        assert_eq!(
+            png_full
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        assert_eq!(
+            png_full.bytes().await.expect("png full body").as_ref(),
+            png_bytes.as_slice()
+        );
+
+        // 8. Out-of-range index=99 -> 404 Not Found
+        let oob_idx = client
+            .get(format!("{base}/api/booklet/file?albumId=alb-booklet&index=99"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get booklet index 99");
+        assert_eq!(oob_idx.status().as_u16(), 404);
 
         server.stop().await;
     }

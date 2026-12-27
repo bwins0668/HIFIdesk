@@ -170,6 +170,9 @@ export const App: React.FC = () => {
       tauriApi.onRepackageProgress((ev) => {
         useAppStore.getState().handleRepackageProgress(ev);
       }),
+      tauriApi.onIntegrityProgress((ev) => {
+        useAppStore.getState().handleIntegrityProgress(ev);
+      }),
     ];
 
     return () => {

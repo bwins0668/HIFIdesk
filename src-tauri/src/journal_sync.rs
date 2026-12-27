@@ -10,9 +10,9 @@ use uuid::Uuid;
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    CollectionJournalBundle, JournalAlbumEntry, JournalAlbumPlayStat, JournalExportResult,
-    JournalLyricOffsetEntry, JournalMergeSummary, JournalPlaylistEntry, JournalTrackEntry,
-    JournalTrackPlayStat, LocalAlbum, LocalTrack,
+    CollectionJournalBundle, JournalAlbumDrEntry, JournalAlbumEntry, JournalAlbumPlayStat,
+    JournalExportResult, JournalLyricOffsetEntry, JournalMergeSummary, JournalPlaylistEntry,
+    JournalTrackEntry, JournalTrackPlayStat, LocalAlbum, LocalTrack,
 };
 
 pub const JOURNAL_FORMAT_VERSION: u32 = 1;
@@ -83,13 +83,71 @@ fn norm_path_lookup_key(raw: &str) -> String {
         .to_lowercase()
 }
 
+/// Parse an incoming Collection Journal JSON payload from LAN sync or `.hiressnap.json` import.
+///
+/// Accepts three wire shapes:
+/// - Android / v12 wrapped envelope: `{"bundle": { ... }}`
+/// - Desktop wrapped envelope: `{"journal": { ... }}`
+/// - Bare `CollectionJournalBundle` JSON object
+///
+/// Rejects empty, non-object, or malformed JSON cleanly with `AppError::Parse`.
+pub fn parse_incoming_journal_bundle(bytes: &[u8]) -> AppResult<CollectionJournalBundle> {
+    let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if !slice.iter().copied().any(|b| !b.is_ascii_whitespace()) {
+        return Err(AppError::Parse("典藏同步数据为空".to_string()));
+    }
+
+    let value: serde_json::Value = serde_json::from_slice(slice)
+        .map_err(|err| AppError::Parse(format!("典藏同步 JSON 解析失败: {err}")))?;
+
+    let target = match value {
+        serde_json::Value::Object(mut map) => {
+            if map.contains_key("bundle") || map.contains_key("journal") {
+                match (map.remove("bundle"), map.remove("journal")) {
+                    (Some(inner), _) if !inner.is_null() => {
+                        if !inner.is_object() {
+                            return Err(AppError::Parse(
+                                "bundle 字段必须是 JSON 对象".to_string(),
+                            ));
+                        }
+                        inner
+                    }
+                    (_, Some(inner)) if !inner.is_null() => {
+                        if !inner.is_object() {
+                            return Err(AppError::Parse(
+                                "journal 字段必须是 JSON 对象".to_string(),
+                            ));
+                        }
+                        inner
+                    }
+                    _ => {
+                        return Err(AppError::Parse("典藏同步载体不能为空".to_string()));
+                    }
+                }
+            } else {
+                serde_json::Value::Object(map)
+            }
+        }
+        _ => {
+            return Err(AppError::Parse(
+                "典藏同步 JSON 根结构必须是对象".to_string(),
+            ));
+        }
+    };
+
+    serde_json::from_value::<CollectionJournalBundle>(target)
+        .map_err(|err| AppError::Parse(format!("典藏同步数据结构无效: {err}")))
+}
+
 fn album_to_journal_entry(album: &LocalAlbum) -> JournalAlbumEntry {
-    let album_leaf = path_last_segment(&album.folder_path);
+    let leaf = path_last_segment(&album.folder_path);
     JournalAlbumEntry {
-        relative_hint: album_leaf.clone(),
-        album_leaf,
+        album_leaf: leaf.clone(),
+        folder_leaf: leaf.clone(),
+        relative_hint: leaf,
         title: album.title.clone(),
         artist: album.artist.clone(),
+        official_dr: (album.official_dr > 0).then_some(album.official_dr.min(24)),
     }
 }
 
@@ -223,6 +281,15 @@ pub fn export_journal_bundle(
         }
     }
 
+    let album_dr_scores: Vec<JournalAlbumDrEntry> = albums
+        .iter()
+        .filter(|a| a.official_dr > 0)
+        .map(|a| JournalAlbumDrEntry {
+            album: album_to_journal_entry(a),
+            official_dr: a.official_dr.min(24),
+        })
+        .collect();
+
     Ok(CollectionJournalBundle {
         format_version: JOURNAL_FORMAT_VERSION,
         exported_at: Utc::now().timestamp(),
@@ -234,6 +301,7 @@ pub fn export_journal_bundle(
         album_play_stats,
         track_play_stats,
         lyric_offsets,
+        album_dr_scores,
     })
 }
 
@@ -243,6 +311,7 @@ struct LocalAlbumRow {
     artist: String,
     folder_path: String,
     is_favorite: bool,
+    official_dr: u8,
 }
 
 struct LocalTrackRow {
@@ -273,18 +342,20 @@ impl LocalLibraryMatcher {
         let mut albums = Vec::new();
         {
             let mut stmt = tx.prepare(
-                "SELECT id, title, artist, folder_path, is_favorite
+                "SELECT id, title, artist, folder_path, is_favorite, official_dr
                  FROM local_albums
                  ORDER BY added_at DESC, id ASC",
             )?;
             let rows = stmt.query_map([], |row| {
                 let fav: i64 = row.get(4)?;
+                let official_dr: i64 = row.get(5)?;
                 Ok(LocalAlbumRow {
                     id: row.get(0)?,
                     title: row.get(1)?,
                     artist: row.get(2)?,
                     folder_path: row.get(3)?,
                     is_favorite: fav != 0,
+                    official_dr: official_dr.clamp(0, 24) as u8,
                 })
             })?;
             for row in rows {
@@ -404,7 +475,7 @@ impl LocalLibraryMatcher {
 
     fn match_album(&self, entry: &JournalAlbumEntry) -> Option<usize> {
         let leaf = {
-            let direct = norm_seg(&entry.album_leaf);
+            let direct = norm_seg(entry.effective_leaf());
             if !direct.is_empty() {
                 direct
             } else {
@@ -820,6 +891,71 @@ pub fn merge_journal_bundle(
             }
         }
 
+        // 5. Measured Album DR Scores (fill unmeasured local albums where official_dr == 0)
+        {
+            let mut update_dr_stmt = tx.prepare(
+                "UPDATE local_albums SET official_dr = ?1 WHERE id = ?2 AND official_dr = 0",
+            )?;
+
+            let mut apply_album_dr = |matcher: &mut LocalLibraryMatcher,
+                                      entry: &JournalAlbumEntry,
+                                      raw_dr: u8,
+                                      updated_count: &mut u32|
+             -> AppResult<()> {
+                let dr = raw_dr.min(24);
+                if dr == 0 {
+                    return Ok(());
+                }
+                let Some(aidx) = matcher.match_album(entry) else {
+                    return Ok(());
+                };
+                if matcher.albums[aidx].official_dr != 0 {
+                    return Ok(());
+                }
+                let affected =
+                    update_dr_stmt.execute(params![dr as i64, matcher.albums[aidx].id])?;
+                matcher.albums[aidx].official_dr = dr;
+                if affected > 0 {
+                    *updated_count = updated_count.saturating_add(1);
+                }
+                Ok(())
+            };
+
+            for dr_entry in &bundle.album_dr_scores {
+                let effective_dr = if dr_entry.official_dr > 0 {
+                    dr_entry.official_dr
+                } else {
+                    dr_entry.album.official_dr.unwrap_or(0)
+                };
+                apply_album_dr(
+                    &mut matcher,
+                    &dr_entry.album,
+                    effective_dr,
+                    &mut summary.updated_album_dr_scores,
+                )?;
+            }
+            for fav_entry in &bundle.favorite_albums {
+                if let Some(dr) = fav_entry.official_dr {
+                    apply_album_dr(
+                        &mut matcher,
+                        fav_entry,
+                        dr,
+                        &mut summary.updated_album_dr_scores,
+                    )?;
+                }
+            }
+            for stat in &bundle.album_play_stats {
+                if let Some(dr) = stat.album.official_dr {
+                    apply_album_dr(
+                        &mut matcher,
+                        &stat.album,
+                        dr,
+                        &mut summary.updated_album_dr_scores,
+                    )?;
+                }
+            }
+        }
+
         Ok(summary)
     })
 }
@@ -956,8 +1092,7 @@ pub fn import_journal_snapshot_from_path(
         ));
     }
 
-    let slice = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
-    let bundle: CollectionJournalBundle = serde_json::from_slice(slice)?;
+    let bundle = parse_incoming_journal_bundle(&raw)?;
     if bundle.format_version > JOURNAL_FORMAT_VERSION {
         return Err(AppError::InvalidInput(format!(
             "不支持的典藏快照版本: v{}",
@@ -1114,12 +1249,14 @@ mod tests {
             relative_hint: "/storage/emulated/0/Music/Miles Davis - Kind of Blue".to_string(),
             title: "Kind of Blue".to_string(),
             artist: "Miles Davis".to_string(),
+            ..Default::default()
         };
         let android_mahler_album = JournalAlbumEntry {
             album_leaf: "Karajan - Mahler 5".to_string(),
             relative_hint: "/storage/SD01/Music/Karajan - Mahler 5".to_string(),
             title: "Symphony No. 5".to_string(),
             artist: "Berliner Philharmoniker".to_string(),
+            ..Default::default()
         };
         let android_sowhat = JournalTrackEntry {
             album_leaf: "Miles Davis - Kind of Blue".to_string(),
@@ -1213,6 +1350,7 @@ mod tests {
                     updated_at: 1_700_001_000,
                 },
             ],
+            ..Default::default()
         };
 
         let summary = merge_journal_bundle(&db, &bundle).unwrap();
@@ -1424,5 +1562,206 @@ mod tests {
             import_journal_snapshot_from_path(&db2, &future_path),
             Err(AppError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn v12_android_bundle_envelope_folder_leaf_dr_merge_and_dual_leaf_export() {
+        let tmp = TempDir::new().unwrap();
+        let db = Database::new_in_memory().unwrap();
+        seed_windows_library(&db);
+
+        // 1. Verify parser rejects empty, malformed, non-object, and invalid envelope shapes cleanly
+        assert!(matches!(
+            parse_incoming_journal_bundle(b""),
+            Err(AppError::Parse(_))
+        ));
+        assert!(matches!(
+            parse_incoming_journal_bundle(b"   \r\n\t "),
+            Err(AppError::Parse(_))
+        ));
+        assert!(matches!(
+            parse_incoming_journal_bundle(b"{not-json"),
+            Err(AppError::Parse(_))
+        ));
+        assert!(matches!(
+            parse_incoming_journal_bundle(b"[1, 2, 3]"),
+            Err(AppError::Parse(_))
+        ));
+        assert!(matches!(
+            parse_incoming_journal_bundle(b"{\"bundle\": \"bad\"}"),
+            Err(AppError::Parse(_))
+        ));
+        assert!(matches!(
+            parse_incoming_journal_bundle(b"{\"journal\": null}"),
+            Err(AppError::Parse(_))
+        ));
+
+        // 2. Real Android v11.0 JSON fixture:
+        //    - Wrapped in `{"bundle": {...}}` envelope
+        //    - Uses `"folderLeaf"` ONLY (NO `"albumLeaf"`, NO `"relativeHint"`)
+        //    - Omits optional arrays (`playlists`, `trackPlayStats`, `lyricOffsets`, `deviceId`)
+        //    - Uses different title/artist on `albumDrScores` to PROVE Tier-1 `folderLeaf` match!
+        //    - Includes `officialDr: 14` in `albumDrScores` AND `officialDr: 13` on `favoriteAlbums`
+        let android_v11_fixture = r#"{
+            "bundle": {
+                "formatVersion": 1,
+                "exportedAt": 1735000000,
+                "deviceName": "FiiO M15S",
+                "favoriteAlbums": [
+                    {
+                        "folderLeaf": "Karajan - Mahler 5",
+                        "title": "Different Title On DAP",
+                        "artist": "Different Artist"
+                    },
+                    {
+                        "folderLeaf": "Miles Davis - Kind of Blue",
+                        "title": "Kind of Blue",
+                        "artist": "Miles Davis",
+                        "officialDr": 13
+                    }
+                ],
+                "albumPlayStats": [
+                    {
+                        "album": {
+                            "folderLeaf": "Karajan - Mahler 5",
+                            "title": "Mahler 5",
+                            "artist": "BPO"
+                        },
+                        "playCount": 6,
+                        "lastPlayedAt": 1735000100
+                    }
+                ],
+                "albumDrScores": [
+                    {
+                        "album": {
+                            "folderLeaf": "Karajan - Mahler 5",
+                            "title": "Android Local Tag Title",
+                            "artist": "Android Local Tag Artist"
+                        },
+                        "officialDr": 14
+                    }
+                ]
+            }
+        }"#;
+
+        // Also test BOM + `"journal"` envelope and bare JSON parsing
+        let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
+        bom_bytes.extend_from_slice(android_v11_fixture.as_bytes());
+        let parsed = parse_incoming_journal_bundle(&bom_bytes).unwrap();
+        assert_eq!(parsed.device_name, "FiiO M15S");
+        assert_eq!(parsed.favorite_albums.len(), 2);
+        assert_eq!(parsed.favorite_albums[0].album_leaf, "");
+        assert_eq!(parsed.favorite_albums[0].folder_leaf, "Karajan - Mahler 5");
+        assert_eq!(
+            parsed.favorite_albums[0].effective_leaf(),
+            "Karajan - Mahler 5"
+        );
+        assert_eq!(parsed.album_dr_scores.len(), 1);
+        assert_eq!(parsed.album_dr_scores[0].official_dr, 14);
+
+        let journal_wrapped =
+            parse_incoming_journal_bundle(br#"{"journal":{"formatVersion":1,"deviceName":"PC"}}"#)
+                .unwrap();
+        assert_eq!(journal_wrapped.device_name, "PC");
+
+        let bare_parsed =
+            parse_incoming_journal_bundle(br#"{"formatVersion":1,"deviceName":"Bare"}"#).unwrap();
+        assert_eq!(bare_parsed.device_name, "Bare");
+
+        // 3. Merge Android fixture into Desktop SQLite and verify Tier-1 `folderLeaf` match + DR persistence
+        let summary = merge_journal_bundle(&db, &parsed).unwrap();
+        assert_eq!(summary.added_favorite_albums, 1); // mahler newly favorited; kob already fav
+        assert_eq!(summary.updated_album_play_stats, 1); // mahler play stats merged via folderLeaf
+        assert_eq!(summary.updated_album_dr_scores, 2); // mahler=14 (albumDrScores) + kob=13 (favoriteAlbums)
+
+        let mahler = db.get_local_album("win-alb-mahler").unwrap().unwrap();
+        assert!(mahler.is_favorite);
+        assert_eq!(mahler.official_dr, 14);
+
+        let kob = db.get_local_album("win-alb-kob").unwrap().unwrap();
+        assert_eq!(kob.official_dr, 13);
+
+        // Idempotent re-merge must produce zero DR/favorite/stat updates and preserve existing DR
+        let summary2 = merge_journal_bundle(&db, &parsed).unwrap();
+        assert_eq!(summary2.added_favorite_albums, 0);
+        assert_eq!(summary2.updated_album_play_stats, 0);
+        assert_eq!(summary2.updated_album_dr_scores, 0);
+
+        // 4. Verify `import_journal_snapshot_from_path` accepts wrapped Android `{"bundle": ...}` file
+        let db_import = Database::new_in_memory().unwrap();
+        seed_windows_library(&db_import);
+        let android_snap = tmp.path().join("android_wrapped.hiressnap.json");
+        fs::write(&android_snap, android_v11_fixture).unwrap();
+        let imported = import_journal_snapshot_from_path(&db_import, &android_snap).unwrap();
+        assert_eq!(imported.updated_album_dr_scores, 2);
+        assert_eq!(
+            db_import
+                .get_local_album("win-alb-mahler")
+                .unwrap()
+                .unwrap()
+                .official_dr,
+            14
+        );
+
+        // 5. Verify Desktop export emits BOTH `albumLeaf` and `folderLeaf` + `albumDrScores`
+        //    (including unfavorited & unplayed albums with measured DR!) with ZERO secrets!
+        let db_exp = Database::new_in_memory().unwrap();
+        seed_windows_library(&db_exp);
+        db_exp.set_secret("pc_lan_pin", "739104").unwrap();
+        db_exp
+            .set_secret("site_cookie", "BDUSS=TOP_SECRET_V12_COOKIE")
+            .unwrap();
+        assert!(db_exp.set_album_official_dr("win-alb-mahler", 14).unwrap());
+        assert!(db_exp.set_album_official_dr("win-alb-kob", 12).unwrap());
+
+        let exported = export_journal_bundle(&db_exp, "HiResDesk-PC", "pc-v12").unwrap();
+        assert_eq!(exported.favorite_albums.len(), 1);
+        assert_eq!(
+            exported.favorite_albums[0].album_leaf,
+            "Miles Davis - Kind of Blue"
+        );
+        assert_eq!(
+            exported.favorite_albums[0].folder_leaf,
+            "Miles Davis - Kind of Blue"
+        );
+        assert_eq!(exported.favorite_albums[0].official_dr, Some(12));
+
+        // Both measured albums exported in `album_dr_scores`, including unfavorited/unplayed mahler!
+        assert_eq!(exported.album_dr_scores.len(), 2);
+        let mahler_dr = exported
+            .album_dr_scores
+            .iter()
+            .find(|e| e.album.folder_leaf == "Karajan - Mahler 5")
+            .expect("unfavorited measured album must appear in album_dr_scores");
+        assert_eq!(mahler_dr.album.album_leaf, "Karajan - Mahler 5");
+        assert_eq!(mahler_dr.album.folder_leaf, "Karajan - Mahler 5");
+        assert_eq!(mahler_dr.official_dr, 14);
+        assert_eq!(mahler_dr.album.official_dr, Some(14));
+
+        let exported_json = serde_json::to_string(&exported).unwrap();
+        let exported_val: serde_json::Value = serde_json::from_str(&exported_json).unwrap();
+        assert_eq!(
+            exported_val["favoriteAlbums"][0]["albumLeaf"],
+            "Miles Davis - Kind of Blue"
+        );
+        assert_eq!(
+            exported_val["favoriteAlbums"][0]["folderLeaf"],
+            "Miles Davis - Kind of Blue"
+        );
+        assert_eq!(exported_val["favoriteAlbums"][0]["officialDr"], 12);
+        assert_eq!(exported_val["albumDrScores"].as_array().unwrap().len(), 2);
+
+        for forbidden in [
+            "739104",
+            "BDUSS",
+            "TOP_SECRET_V12_COOKIE",
+            "kv_secrets",
+            r"D:\HiRes",
+        ] {
+            assert!(
+                !exported_json.contains(forbidden),
+                "Exported v12 journal leaked forbidden string: {forbidden}"
+            );
+        }
     }
 }

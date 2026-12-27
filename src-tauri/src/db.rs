@@ -2,7 +2,8 @@ use crate::crypto;
 use crate::error::{AppError, AppResult};
 use crate::models::{
     AppSettings, CachedDapTrackMeta, DapLibrarySnapshot, DownloadTask, LibraryPlayHistorySnapshot,
-    LocalAlbum, LocalTrack, Playlist, TaskStage,
+    LocalAlbum, LocalTrack, Playlist, SmartPlaylistEvaluation, SmartPlaylistRecord,
+    SmartPlaylistRules, SmartPlaylistUpsertRequest, TaskStage,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -163,7 +164,8 @@ impl Database {
                 composer TEXT NOT NULL DEFAULT '',
                 label TEXT NOT NULL DEFAULT '',
                 catalog_no TEXT NOT NULL DEFAULT '',
-                release_year INTEGER NOT NULL DEFAULT 0
+                release_year INTEGER NOT NULL DEFAULT 0,
+                official_dr INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS cover_fetch_attempts (
@@ -283,6 +285,16 @@ impl Database {
                 cache_file TEXT,
                 updated_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS smart_playlists (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                rules_json TEXT NOT NULL,
+                sort_order TEXT NOT NULL DEFAULT 'recent',
+                is_builtin INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
             "#,
         )?;
 
@@ -363,6 +375,11 @@ impl Database {
             "release_year",
             "ALTER TABLE local_albums ADD COLUMN release_year INTEGER NOT NULL DEFAULT 0",
         )?;
+        add_column_if_missing(
+            &album_cols,
+            "official_dr",
+            "ALTER TABLE local_albums ADD COLUMN official_dr INTEGER NOT NULL DEFAULT 0",
+        )?;
 
         let mut track_cols = std::collections::HashSet::new();
         {
@@ -384,7 +401,9 @@ impl Database {
              CREATE INDEX IF NOT EXISTS idx_local_albums_label
                 ON local_albums(label COLLATE NOCASE);
              CREATE INDEX IF NOT EXISTS idx_local_albums_year
-                ON local_albums(release_year);",
+                ON local_albums(release_year);
+             CREATE INDEX IF NOT EXISTS idx_local_albums_dr
+                ON local_albums(official_dr);",
         )?;
 
         crate::audio::history::ensure_play_stats_schema(&conn)?;
@@ -392,6 +411,56 @@ impl Database {
             "CREATE INDEX IF NOT EXISTS idx_local_album_play_stats_ranking
              ON local_album_play_stats(last_played_at DESC, play_count DESC, album_id ASC);",
         )?;
+
+        let seed_now = Utc::now().timestamp();
+        let builtin_presets: [(&str, &str, SmartPlaylistRules, &str); 4] = [
+            (
+                "builtin-high-dr",
+                "高动态典藏 (DR12+)",
+                SmartPlaylistRules {
+                    min_dr: Some(12),
+                    ..Default::default()
+                },
+                "drDesc",
+            ),
+            (
+                "builtin-master-hires",
+                "母带高解析 (24-bit/96k+ & DSD)",
+                SmartPlaylistRules {
+                    master_hires_or_dsd: true,
+                    ..Default::default()
+                },
+                "qualityDesc",
+            ),
+            (
+                "builtin-unplayed-30d",
+                "尘封未听 (收录满30天未播)",
+                SmartPlaylistRules {
+                    unplayed_older_than_days: Some(30),
+                    ..Default::default()
+                },
+                "oldestAdded",
+            ),
+            (
+                "builtin-recent-frequent",
+                "近期常听",
+                SmartPlaylistRules {
+                    min_play_count: Some(1),
+                    played_within_days: Some(30),
+                    ..Default::default()
+                },
+                "mostPlayed",
+            ),
+        ];
+        for (id, name, rules, sort_order) in builtin_presets {
+            let rules_json = serde_json::to_string(&rules)?;
+            conn.execute(
+                "INSERT OR IGNORE INTO smart_playlists (
+                    id, name, rules_json, sort_order, is_builtin, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
+                params![id, name, rules_json, sort_order, seed_now, seed_now],
+            )?;
+        }
 
         Ok(())
     }
@@ -787,8 +856,8 @@ impl Database {
             INSERT INTO local_albums (
                 id, title, artist, format_badge, sample_rate, bit_depth,
                 cover_path, cover_updated_at, folder_path, track_count, total_duration_secs,
-                is_favorite, added_at, composer, label, catalog_no, release_year
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                is_favorite, added_at, composer, label, catalog_no, release_year, official_dr
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
             ON CONFLICT(folder_path) DO UPDATE SET
                 title = excluded.title,
                 artist = excluded.artist,
@@ -807,7 +876,8 @@ impl Database {
                 composer = CASE WHEN excluded.composer != '' THEN excluded.composer ELSE local_albums.composer END,
                 label = CASE WHEN excluded.label != '' THEN excluded.label ELSE local_albums.label END,
                 catalog_no = CASE WHEN excluded.catalog_no != '' THEN excluded.catalog_no ELSE local_albums.catalog_no END,
-                release_year = CASE WHEN excluded.release_year > 0 THEN excluded.release_year ELSE local_albums.release_year END
+                release_year = CASE WHEN excluded.release_year > 0 THEN excluded.release_year ELSE local_albums.release_year END,
+                official_dr = CASE WHEN excluded.official_dr > 0 THEN excluded.official_dr ELSE local_albums.official_dr END
             "#,
             params![
                 album.id,
@@ -827,9 +897,24 @@ impl Database {
                 album.label.trim(),
                 album.catalog_no.trim(),
                 album.release_year as i64,
+                album.official_dr.min(24) as i64,
             ],
         )?;
         Ok(())
+    }
+
+    pub fn set_album_official_dr(&self, album_id: &str, official_dr: u8) -> AppResult<bool> {
+        let trimmed = album_id.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput("专辑 ID 不能为空".to_string()));
+        }
+        let clamped = official_dr.min(24) as i64;
+        let conn = self.lock()?;
+        let affected = conn.execute(
+            "UPDATE local_albums SET official_dr = ?1 WHERE id = ?2",
+            params![clamped, trimmed],
+        )?;
+        Ok(affected > 0)
     }
 
     fn row_to_album(row: &rusqlite::Row<'_>) -> rusqlite::Result<LocalAlbum> {
@@ -838,6 +923,7 @@ impl Database {
         let tc: i64 = row.get(9)?;
         let fav: i64 = row.get(11)?;
         let release_year: i64 = row.get(16)?;
+        let official_dr: i64 = row.get(17)?;
         Ok(LocalAlbum {
             id: row.get(0)?,
             title: row.get(1)?,
@@ -856,6 +942,7 @@ impl Database {
             label: row.get(14)?,
             catalog_no: row.get(15)?,
             release_year: release_year.max(0) as u32,
+            official_dr: official_dr.clamp(0, 24) as u8,
         })
     }
 
@@ -865,7 +952,7 @@ impl Database {
             .query_row(
                 "SELECT id, title, artist, format_badge, sample_rate, bit_depth,
                         cover_path, cover_updated_at, folder_path, track_count, total_duration_secs,
-                        is_favorite, added_at, composer, label, catalog_no, release_year
+                        is_favorite, added_at, composer, label, catalog_no, release_year, official_dr
                  FROM local_albums WHERE id = ?1",
                 params![id],
                 Self::row_to_album,
@@ -880,7 +967,7 @@ impl Database {
             .query_row(
                 "SELECT id, title, artist, format_badge, sample_rate, bit_depth,
                         cover_path, cover_updated_at, folder_path, track_count, total_duration_secs,
-                        is_favorite, added_at, composer, label, catalog_no, release_year
+                        is_favorite, added_at, composer, label, catalog_no, release_year, official_dr
                  FROM local_albums WHERE folder_path = ?1",
                 params![folder_path],
                 Self::row_to_album,
@@ -899,7 +986,7 @@ impl Database {
         let mut sql = String::from(
             "SELECT id, title, artist, format_badge, sample_rate, bit_depth,
                     cover_path, cover_updated_at, folder_path, track_count, total_duration_secs,
-                    is_favorite, added_at, composer, label, catalog_no, release_year
+                    is_favorite, added_at, composer, label, catalog_no, release_year, official_dr
              FROM local_albums WHERE 1=1",
         );
         let mut bind_values: Vec<String> = Vec::new();
@@ -1013,7 +1100,7 @@ impl Database {
         let updated = tx.query_row(
             "SELECT id, title, artist, format_badge, sample_rate, bit_depth,
                     cover_path, cover_updated_at, folder_path, track_count, total_duration_secs,
-                    is_favorite, added_at, composer, label, catalog_no, release_year
+                    is_favorite, added_at, composer, label, catalog_no, release_year, official_dr
              FROM local_albums WHERE id = ?1",
             params![album_id],
             Self::row_to_album,
@@ -1159,7 +1246,7 @@ impl Database {
         let updated = tx.query_row(
             "SELECT id, title, artist, format_badge, sample_rate, bit_depth,
                     cover_path, cover_updated_at, folder_path, track_count, total_duration_secs,
-                    is_favorite, added_at, composer, label, catalog_no, release_year
+                    is_favorite, added_at, composer, label, catalog_no, release_year, official_dr
              FROM local_albums WHERE id = ?1",
             params![album_id],
             Self::row_to_album,
@@ -2514,6 +2601,541 @@ impl Database {
         }
         tx.commit()?;
         Ok(deleted)
+    }
+
+    // -------------------------------------------------------------------------
+    // Dynamic Smart Collections (`smart_playlists`)
+    // -------------------------------------------------------------------------
+
+    fn normalize_smart_playlist_sort_order(raw: Option<&str>) -> String {
+        match raw
+            .map(str::trim)
+            .unwrap_or("recent")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "drdesc" => "drDesc".to_string(),
+            "qualitydesc" => "qualityDesc".to_string(),
+            "oldestadded" => "oldestAdded".to_string(),
+            "mostplayed" => "mostPlayed".to_string(),
+            "title" => "title".to_string(),
+            _ => "recent".to_string(),
+        }
+    }
+
+    fn sanitize_smart_playlist_rules(rules: &SmartPlaylistRules) -> SmartPlaylistRules {
+        let formats: Vec<String> = rules
+            .formats
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        SmartPlaylistRules {
+            formats,
+            min_sample_rate: rules.min_sample_rate,
+            min_bit_depth: rules.min_bit_depth,
+            min_dr: rules.min_dr.map(|v| v.min(24)),
+            master_hires_or_dsd: rules.master_hires_or_dsd,
+            composer_keyword: rules
+                .composer_keyword
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            label_keyword: rules
+                .label_keyword
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            year_from: rules.year_from.filter(|&y| y > 0),
+            year_to: rules.year_to.filter(|&y| y > 0),
+            favorites_only: rules.favorites_only,
+            unplayed_only: rules.unplayed_only,
+            unplayed_older_than_days: rules.unplayed_older_than_days,
+            min_play_count: rules.min_play_count,
+            played_within_days: rules.played_within_days,
+            limit: rules.limit.filter(|&n| n > 0),
+        }
+    }
+
+    fn row_to_smart_playlist(row: &rusqlite::Row<'_>) -> rusqlite::Result<SmartPlaylistRecord> {
+        let rules_json: String = row.get(2)?;
+        let sort_order_raw: String = row.get(3)?;
+        let is_builtin: i64 = row.get(4)?;
+        let rules: SmartPlaylistRules = serde_json::from_str(&rules_json).unwrap_or_default();
+        Ok(SmartPlaylistRecord {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            rules,
+            sort_order: Self::normalize_smart_playlist_sort_order(Some(&sort_order_raw)),
+            is_builtin: is_builtin != 0,
+            created_at: row.get(5)?,
+            updated_at: row.get(6)?,
+        })
+    }
+
+    fn is_album_dsd(album: &LocalAlbum) -> bool {
+        if album.sample_rate >= 2_822_400 {
+            return true;
+        }
+        let badge = album.format_badge.to_ascii_lowercase();
+        badge.contains("dsd")
+            || badge.contains("dsf")
+            || badge.contains("dff")
+            || badge.contains("sacd")
+    }
+
+    fn is_album_master_hires_or_dsd(album: &LocalAlbum) -> bool {
+        (album.bit_depth >= 24 && album.sample_rate >= 96_000) || Self::is_album_dsd(album)
+    }
+
+    fn album_quality_rank(album: &LocalAlbum) -> (u8, u32, u16) {
+        let dsd_tier = if Self::is_album_dsd(album) { 1u8 } else { 0u8 };
+        (dsd_tier, album.sample_rate, album.bit_depth)
+    }
+
+    fn album_matches_smart_rules(
+        album: &LocalAlbum,
+        track_formats: Option<&[String]>,
+        play_count: u32,
+        last_played_at: i64,
+        rules: &SmartPlaylistRules,
+        now: i64,
+    ) -> bool {
+        let active_formats: Vec<String> = rules
+            .formats
+            .iter()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !active_formats.is_empty() {
+            let badge_lower = album.format_badge.to_lowercase();
+            let matched_fmt = active_formats.iter().any(|needle| {
+                if badge_lower.contains(needle) {
+                    return true;
+                }
+                if needle == "dsd" && Self::is_album_dsd(album) {
+                    return true;
+                }
+                if let Some(tfmts) = track_formats {
+                    if tfmts.iter().any(|tf| {
+                        let tf_lower = tf.to_lowercase();
+                        tf_lower.contains(needle)
+                            || (needle == "dsd"
+                                && (tf_lower.contains("dsf")
+                                    || tf_lower.contains("dff")
+                                    || tf_lower.contains("sacd")))
+                    }) {
+                        return true;
+                    }
+                }
+                false
+            });
+            if !matched_fmt {
+                return false;
+            }
+        }
+
+        if let Some(min_sr) = rules.min_sample_rate {
+            if album.sample_rate < min_sr {
+                return false;
+            }
+        }
+
+        if let Some(min_bd) = rules.min_bit_depth {
+            if album.bit_depth < min_bd {
+                return false;
+            }
+        }
+
+        if let Some(min_dr) = rules.min_dr {
+            if album.official_dr < min_dr {
+                return false;
+            }
+        }
+
+        if rules.master_hires_or_dsd && !Self::is_album_master_hires_or_dsd(album) {
+            return false;
+        }
+
+        if let Some(kw) = rules
+            .composer_keyword
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let needle = kw.to_lowercase();
+            if !album.composer.to_lowercase().contains(&needle) {
+                return false;
+            }
+        }
+
+        if let Some(kw) = rules
+            .label_keyword
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let needle = kw.to_lowercase();
+            let label_hit = album.label.to_lowercase().contains(&needle);
+            let catalog_hit = album.catalog_no.to_lowercase().contains(&needle);
+            if !label_hit && !catalog_hit {
+                return false;
+            }
+        }
+
+        if let Some(y_from) = rules.year_from.filter(|&y| y > 0) {
+            if album.release_year == 0 || album.release_year < y_from {
+                return false;
+            }
+        }
+
+        if let Some(y_to) = rules.year_to.filter(|&y| y > 0) {
+            if album.release_year == 0 || album.release_year > y_to {
+                return false;
+            }
+        }
+
+        if rules.favorites_only && !album.is_favorite {
+            return false;
+        }
+
+        if rules.unplayed_only && play_count > 0 {
+            return false;
+        }
+
+        if let Some(days) = rules.unplayed_older_than_days {
+            let cutoff = now.saturating_sub(i64::from(days).saturating_mul(86_400));
+            if play_count > 0 || album.added_at > cutoff {
+                return false;
+            }
+        }
+
+        if let Some(min_plays) = rules.min_play_count {
+            if play_count < min_plays {
+                return false;
+            }
+        }
+
+        if let Some(days) = rules.played_within_days {
+            let cutoff = now.saturating_sub(i64::from(days).saturating_mul(86_400));
+            if last_played_at <= 0 || last_played_at < cutoff {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    pub fn list_smart_playlists(&self) -> AppResult<Vec<SmartPlaylistRecord>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, rules_json, sort_order, is_builtin, created_at, updated_at
+             FROM smart_playlists
+             ORDER BY is_builtin DESC,
+                      CASE id
+                          WHEN 'builtin-high-dr' THEN 0
+                          WHEN 'builtin-master-hires' THEN 1
+                          WHEN 'builtin-unplayed-30d' THEN 2
+                          WHEN 'builtin-recent-frequent' THEN 3
+                          ELSE 99
+                      END ASC,
+                      created_at DESC,
+                      name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], Self::row_to_smart_playlist)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_smart_playlist(
+        &self,
+        req: &SmartPlaylistUpsertRequest,
+    ) -> AppResult<SmartPlaylistRecord> {
+        let name = req.name.trim();
+        if name.is_empty() {
+            return Err(AppError::InvalidInput("专题名称不能为空".to_string()));
+        }
+
+        let rules = Self::sanitize_smart_playlist_rules(&req.rules);
+        let sort_order = Self::normalize_smart_playlist_sort_order(req.sort_order.as_deref());
+        let rules_json = serde_json::to_string(&rules)?;
+        let now = Utc::now().timestamp();
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        if let Some(req_id) = req.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if req_id.starts_with("builtin-") {
+                return Err(AppError::InvalidInput("内置专题不可修改".to_string()));
+            }
+            let existing: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT is_builtin, created_at FROM smart_playlists WHERE id = ?1",
+                    params![req_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+
+            if let Some((is_builtin, created_at)) = existing {
+                if is_builtin != 0 {
+                    return Err(AppError::InvalidInput("内置专题不可修改".to_string()));
+                }
+                tx.execute(
+                    "UPDATE smart_playlists
+                     SET name = ?1, rules_json = ?2, sort_order = ?3, updated_at = ?4
+                     WHERE id = ?5 AND is_builtin = 0",
+                    params![name, rules_json, sort_order, now, req_id],
+                )?;
+                tx.commit()?;
+                return Ok(SmartPlaylistRecord {
+                    id: req_id.to_string(),
+                    name: name.to_string(),
+                    rules,
+                    sort_order,
+                    is_builtin: false,
+                    created_at,
+                    updated_at: now,
+                });
+            }
+        }
+
+        let new_id = format!("smart-{}", Uuid::new_v4());
+        tx.execute(
+            "INSERT INTO smart_playlists (
+                 id, name, rules_json, sort_order, is_builtin, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
+            params![new_id, name, rules_json, sort_order, now, now],
+        )?;
+        tx.commit()?;
+
+        Ok(SmartPlaylistRecord {
+            id: new_id,
+            name: name.to_string(),
+            rules,
+            sort_order,
+            is_builtin: false,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub fn delete_smart_playlist(&self, smart_id: &str) -> AppResult<bool> {
+        let id = smart_id.trim();
+        if id.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.lock()?;
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT is_builtin FROM smart_playlists WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match existing {
+            None => {
+                if id.starts_with("builtin-") {
+                    return Err(AppError::InvalidInput("内置专题不可删除".to_string()));
+                }
+                Ok(false)
+            }
+            Some(is_builtin) if is_builtin != 0 => {
+                Err(AppError::InvalidInput("内置专题不可删除".to_string()))
+            }
+            Some(_) => {
+                let affected = conn.execute(
+                    "DELETE FROM smart_playlists WHERE id = ?1 AND is_builtin = 0",
+                    params![id],
+                )?;
+                Ok(affected > 0)
+            }
+        }
+    }
+
+    pub fn evaluate_smart_playlist(&self, smart_id: &str) -> AppResult<SmartPlaylistEvaluation> {
+        let id = smart_id.trim();
+        if id.is_empty() {
+            return Err(AppError::InvalidInput("专题 ID 不能为空".to_string()));
+        }
+
+        let now = Utc::now().timestamp();
+        let conn = self.lock()?;
+
+        let playlist: SmartPlaylistRecord = conn
+            .query_row(
+                "SELECT id, name, rules_json, sort_order, is_builtin, created_at, updated_at
+                 FROM smart_playlists
+                 WHERE id = ?1",
+                params![id],
+                Self::row_to_smart_playlist,
+            )
+            .optional()?
+            .ok_or_else(|| AppError::NotFound(format!("未找到动态专题: {id}")))?;
+
+        let has_format_filter = playlist.rules.formats.iter().any(|f| !f.trim().is_empty());
+        let mut track_formats_by_album: HashMap<String, Vec<String>> = HashMap::new();
+        if has_format_filter {
+            let mut fmt_stmt = conn.prepare(
+                "SELECT DISTINCT album_id, format
+                 FROM local_tracks
+                 WHERE TRIM(format) != ''",
+            )?;
+            let rows = fmt_stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (album_id, fmt) = row?;
+                track_formats_by_album.entry(album_id).or_default().push(fmt);
+            }
+        }
+
+        struct CandidateAlbum {
+            album: LocalAlbum,
+            play_count: u32,
+            last_played_at: i64,
+        }
+
+        let mut candidates: Vec<CandidateAlbum> = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT la.id, la.title, la.artist, la.format_badge, la.sample_rate, la.bit_depth,
+                        la.cover_path, la.cover_updated_at, la.folder_path, la.track_count,
+                        la.total_duration_secs, la.is_favorite, la.added_at, la.composer,
+                        la.label, la.catalog_no, la.release_year, la.official_dr,
+                        COALESCE(ps.play_count, 0) AS play_count,
+                        COALESCE(ps.last_played_at, 0) AS last_played_at
+                 FROM local_albums la
+                 LEFT JOIN local_album_play_stats ps ON ps.album_id = la.id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let album = Self::row_to_album(row)?;
+                let raw_play_count: i64 = row.get(18)?;
+                let last_played_at: i64 = row.get(19)?;
+                Ok(CandidateAlbum {
+                    album,
+                    play_count: raw_play_count.clamp(0, i64::from(u32::MAX)) as u32,
+                    last_played_at,
+                })
+            })?;
+            for row in rows {
+                let cand = row?;
+                let tfmts = track_formats_by_album.get(&cand.album.id).map(Vec::as_slice);
+                if Self::album_matches_smart_rules(
+                    &cand.album,
+                    tfmts,
+                    cand.play_count,
+                    cand.last_played_at,
+                    &playlist.rules,
+                    now,
+                ) {
+                    candidates.push(cand);
+                }
+            }
+        }
+
+        match playlist.sort_order.as_str() {
+            "drDesc" => candidates.sort_by(|a, b| {
+                b.album
+                    .official_dr
+                    .cmp(&a.album.official_dr)
+                    .then_with(|| {
+                        Self::album_quality_rank(&b.album).cmp(&Self::album_quality_rank(&a.album))
+                    })
+                    .then_with(|| b.album.added_at.cmp(&a.album.added_at))
+                    .then_with(|| a.album.title.to_lowercase().cmp(&b.album.title.to_lowercase()))
+            }),
+            "qualityDesc" => candidates.sort_by(|a, b| {
+                Self::album_quality_rank(&b.album)
+                    .cmp(&Self::album_quality_rank(&a.album))
+                    .then_with(|| b.album.official_dr.cmp(&a.album.official_dr))
+                    .then_with(|| b.album.added_at.cmp(&a.album.added_at))
+                    .then_with(|| a.album.title.to_lowercase().cmp(&b.album.title.to_lowercase()))
+            }),
+            "oldestAdded" => candidates.sort_by(|a, b| {
+                a.album
+                    .added_at
+                    .cmp(&b.album.added_at)
+                    .then_with(|| a.album.title.to_lowercase().cmp(&b.album.title.to_lowercase()))
+            }),
+            "mostPlayed" => candidates.sort_by(|a, b| {
+                b.play_count
+                    .cmp(&a.play_count)
+                    .then_with(|| b.last_played_at.cmp(&a.last_played_at))
+                    .then_with(|| b.album.added_at.cmp(&a.album.added_at))
+                    .then_with(|| a.album.title.to_lowercase().cmp(&b.album.title.to_lowercase()))
+            }),
+            "title" => candidates.sort_by(|a, b| {
+                a.album
+                    .title
+                    .to_lowercase()
+                    .cmp(&b.album.title.to_lowercase())
+                    .then_with(|| {
+                        a.album
+                            .artist
+                            .to_lowercase()
+                            .cmp(&b.album.artist.to_lowercase())
+                    })
+            }),
+            _ => candidates.sort_by(|a, b| {
+                b.album
+                    .added_at
+                    .cmp(&a.album.added_at)
+                    .then_with(|| a.album.title.to_lowercase().cmp(&b.album.title.to_lowercase()))
+            }),
+        }
+
+        if let Some(lim) = playlist.rules.limit.filter(|&n| n > 0) {
+            candidates.truncate(lim as usize);
+        }
+
+        let albums: Vec<LocalAlbum> = candidates.into_iter().map(|c| c.album).collect();
+        let mut tracks: Vec<LocalTrack> = Vec::new();
+        let mut total_duration_secs: f64 = 0.0;
+
+        if !albums.is_empty() {
+            let mut trk_stmt = conn.prepare(
+                "SELECT lt.id, lt.album_id, lt.disc_no, lt.track_no, lt.title, lt.artist,
+                        lt.file_path, lt.cue_path, lt.start_secs, lt.end_secs, lt.duration_secs,
+                        lt.format, lt.sample_rate, lt.bit_depth, lt.channels, lt.bitrate_kbps,
+                        lt.is_favorite, la.cover_path, lt.composer
+                 FROM local_tracks lt
+                 LEFT JOIN local_albums la ON la.id = lt.album_id
+                 WHERE lt.album_id = ?1
+                 ORDER BY lt.disc_no ASC, lt.track_no ASC, lt.title COLLATE NOCASE ASC",
+            )?;
+            for album in &albums {
+                let rows = trk_stmt.query_map(params![album.id], Self::row_to_track)?;
+                let mut album_tracks_count = 0usize;
+                let mut album_tracks_dur = 0.0_f64;
+                for row in rows {
+                    let track = row?;
+                    if track.duration_secs.is_finite() && track.duration_secs > 0.0 {
+                        album_tracks_dur += track.duration_secs;
+                    }
+                    tracks.push(track);
+                    album_tracks_count += 1;
+                }
+                if album_tracks_count > 0 {
+                    total_duration_secs += album_tracks_dur;
+                } else if album.total_duration_secs.is_finite() && album.total_duration_secs > 0.0 {
+                    total_duration_secs += album.total_duration_secs;
+                }
+            }
+        }
+
+        Ok(SmartPlaylistEvaluation {
+            playlist,
+            album_count: albums.len() as u32,
+            track_count: tracks.len() as u32,
+            total_duration_secs,
+            albums,
+            tracks,
+        })
     }
 
     // -------------------------------------------------------------------------
@@ -4996,5 +5618,517 @@ mod tests {
             db.get_local_album("alb-norm").unwrap().unwrap().label,
             "Columbia"
         );
+    }
+
+    #[test]
+    fn v12_official_dr_migration_rescan_preservation_and_smart_playlists_crud_eval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("legacy_v11.db");
+
+        // 1. Seed a legacy v11.0 SQLite DB WITHOUT `official_dr` or `smart_playlists`
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE local_albums (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    artist TEXT NOT NULL,
+                    format_badge TEXT NOT NULL,
+                    sample_rate INTEGER NOT NULL DEFAULT 0,
+                    bit_depth INTEGER NOT NULL DEFAULT 0,
+                    cover_path TEXT,
+                    cover_updated_at INTEGER NOT NULL DEFAULT 0,
+                    folder_path TEXT NOT NULL UNIQUE,
+                    track_count INTEGER NOT NULL DEFAULT 0,
+                    total_duration_secs REAL NOT NULL DEFAULT 0.0,
+                    is_favorite INTEGER NOT NULL DEFAULT 0,
+                    added_at INTEGER NOT NULL,
+                    composer TEXT NOT NULL DEFAULT '',
+                    label TEXT NOT NULL DEFAULT '',
+                    catalog_no TEXT NOT NULL DEFAULT '',
+                    release_year INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO local_albums (
+                    id, title, artist, format_badge, sample_rate, bit_depth,
+                    folder_path, track_count, total_duration_secs, is_favorite, added_at
+                ) VALUES (
+                    'legacy-v11', 'Legacy V11', 'Artist', 'FLAC 24bit/96kHz', 96000, 24,
+                    'C:\Music\LegacyV11', 1, 300.0, 0, 1000
+                );
+                "#,
+            )
+            .unwrap();
+        }
+
+        // Open twice to prove idempotent migration, index creation, and preset seeding
+        let db1 = Database::open(&db_path).unwrap();
+        drop(db1);
+        let db = Database::open(&db_path).unwrap();
+
+        {
+            let conn = db.lock().unwrap();
+            let dr_idx_exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(1) FROM sqlite_master WHERE type = 'index' AND name = 'idx_local_albums_dr'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(dr_idx_exists, 1, "missing idx_local_albums_dr");
+        }
+
+        // 2. Verify `set_album_official_dr` clamping + CRITICAL preservation across rescan upserts!
+        assert_eq!(db.get_local_album("legacy-v11").unwrap().unwrap().official_dr, 0);
+        assert!(db.set_album_official_dr("legacy-v11", 14).unwrap());
+        assert_eq!(db.get_local_album("legacy-v11").unwrap().unwrap().official_dr, 14);
+        assert_eq!(
+            db.get_local_album_by_folder(r"C:\Music\LegacyV11")
+                .unwrap()
+                .unwrap()
+                .official_dr,
+            14
+        );
+        assert_eq!(db.list_local_albums(None, None, false).unwrap()[0].official_dr, 14);
+
+        // Routine library rescan passes `official_dr: 0` -> MUST NOT wipe measured DR14!
+        db.upsert_local_album(&LocalAlbum {
+            id: "legacy-v11-new-id".to_string(),
+            title: "Legacy V11 Rescanned".to_string(),
+            artist: "Artist".to_string(),
+            format_badge: "FLAC 24bit/96kHz".to_string(),
+            sample_rate: 96_000,
+            bit_depth: 24,
+            folder_path: r"C:\Music\LegacyV11".to_string(),
+            track_count: 2,
+            total_duration_secs: 600.0,
+            is_favorite: false,
+            added_at: 2000,
+            official_dr: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        let after_rescan = db
+            .get_local_album_by_folder(r"C:\Music\LegacyV11")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_rescan.title, "Legacy V11 Rescanned");
+        assert_eq!(
+            after_rescan.official_dr, 14,
+            "routine rescan with official_dr=0 must preserve measured DR"
+        );
+
+        // Explicit positive DR in upsert updates it, and > 24 clamps to 24
+        db.upsert_local_album(&LocalAlbum {
+            official_dr: 30,
+            ..after_rescan.clone()
+        })
+        .unwrap();
+        assert_eq!(
+            db.get_local_album(&after_rescan.id).unwrap().unwrap().official_dr,
+            24
+        );
+        assert!(!db.set_album_official_dr("missing-alb", 12).unwrap());
+        assert!(matches!(
+            db.set_album_official_dr("   ", 12),
+            Err(AppError::InvalidInput(_))
+        ));
+
+        // Remove legacy row so smart playlist assertions have exact fixture counts
+        db.delete_local_album(&after_rescan.id).unwrap();
+
+        // 3. Verify all 4 built-in smart playlists are seeded in exact canonical order
+        let builtins = db.list_smart_playlists().unwrap();
+        assert_eq!(builtins.len(), 4);
+        assert_eq!(
+            builtins.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec![
+                "builtin-high-dr",
+                "builtin-master-hires",
+                "builtin-unplayed-30d",
+                "builtin-recent-frequent",
+            ]
+        );
+        assert_eq!(builtins[0].name, "高动态典藏 (DR12+)");
+        assert_eq!(builtins[0].rules.min_dr, Some(12));
+        assert_eq!(builtins[0].sort_order, "drDesc");
+        assert!(builtins.iter().all(|p| p.is_builtin));
+
+        // 4. Seed 5 diverse albums, tracks, and play stats for smart playlist evaluation
+        let now = Utc::now().timestamp();
+        let day = 86_400_i64;
+
+        let albums_fixture = [
+            LocalAlbum {
+                id: "sp-mahler".to_string(),
+                title: "Symphony No. 5".to_string(),
+                artist: "Berliner Philharmoniker".to_string(),
+                format_badge: "FLAC 24bit/192kHz".to_string(),
+                sample_rate: 192_000,
+                bit_depth: 24,
+                folder_path: r"C:\Music\SP\Mahler5".to_string(),
+                track_count: 2,
+                total_duration_secs: 900.0,
+                is_favorite: true,
+                added_at: now - 45 * day,
+                composer: "Gustav Mahler".to_string(),
+                label: "Deutsche Grammophon".to_string(),
+                catalog_no: "DG 477 5569".to_string(),
+                release_year: 1973,
+                official_dr: 15,
+                ..Default::default()
+            },
+            LocalAlbum {
+                id: "sp-dsd".to_string(),
+                title: "The Koln Concert".to_string(),
+                artist: "Keith Jarrett".to_string(),
+                format_badge: "DSD64".to_string(),
+                sample_rate: 2_822_400,
+                bit_depth: 1,
+                folder_path: r"C:\Music\SP\Koln".to_string(),
+                track_count: 1,
+                total_duration_secs: 1560.0,
+                is_favorite: false,
+                added_at: now - 5 * day,
+                composer: "Keith Jarrett".to_string(),
+                label: "ECM Records".to_string(),
+                catalog_no: "ECM 1064/65".to_string(),
+                release_year: 1975,
+                official_dr: 12,
+                ..Default::default()
+            },
+            LocalAlbum {
+                id: "sp-cd".to_string(),
+                title: "Kind of Blue".to_string(),
+                artist: "Miles Davis".to_string(),
+                format_badge: "FLAC 16bit/44.1kHz".to_string(),
+                sample_rate: 44_100,
+                bit_depth: 16,
+                folder_path: r"C:\Music\SP\KOB".to_string(),
+                track_count: 1,
+                total_duration_secs: 562.0,
+                is_favorite: false,
+                added_at: now - 60 * day,
+                composer: "Miles Davis".to_string(),
+                label: "Columbia".to_string(),
+                catalog_no: "CS 8163".to_string(),
+                release_year: 1959,
+                official_dr: 8,
+                ..Default::default()
+            },
+            LocalAlbum {
+                id: "sp-wav".to_string(),
+                title: "Goldberg Variations".to_string(),
+                artist: "Glenn Gould".to_string(),
+                format_badge: "WAV 24bit/96kHz".to_string(),
+                sample_rate: 96_000,
+                bit_depth: 24,
+                folder_path: r"C:\Music\SP\Goldberg".to_string(),
+                track_count: 1,
+                total_duration_secs: 420.0,
+                is_favorite: true,
+                added_at: now - 10 * day,
+                composer: "Johann Sebastian Bach".to_string(),
+                label: "Sony Classical".to_string(),
+                catalog_no: "SMK 52619".to_string(),
+                release_year: 1981,
+                official_dr: 10,
+                ..Default::default()
+            },
+            LocalAlbum {
+                id: "sp-alac".to_string(),
+                title: "Acoustic Sessions".to_string(),
+                artist: "Indie Trio".to_string(),
+                format_badge: "ALAC 16bit/44.1kHz".to_string(),
+                sample_rate: 44_100,
+                bit_depth: 16,
+                folder_path: r"C:\Music\SP\Sessions".to_string(),
+                track_count: 1,
+                total_duration_secs: 240.0,
+                is_favorite: false,
+                added_at: now - 2 * day,
+                release_year: 0,
+                official_dr: 0,
+                ..Default::default()
+            },
+        ];
+
+        for alb in &albums_fixture {
+            db.upsert_local_album(alb).unwrap();
+        }
+
+        db.replace_album_tracks(
+            "sp-mahler",
+            &[
+                LocalTrack {
+                    id: "sp-t-m1".to_string(),
+                    album_id: "sp-mahler".to_string(),
+                    disc_no: 1,
+                    track_no: 1,
+                    title: "I. Trauermarsch".to_string(),
+                    artist: "Berliner Philharmoniker".to_string(),
+                    file_path: r"C:\Music\SP\Mahler5\01.flac".to_string(),
+                    duration_secs: 480.0,
+                    format: "FLAC".to_string(),
+                    sample_rate: 192_000,
+                    bit_depth: 24,
+                    channels: 2,
+                    ..Default::default()
+                },
+                LocalTrack {
+                    id: "sp-t-m2".to_string(),
+                    album_id: "sp-mahler".to_string(),
+                    disc_no: 1,
+                    track_no: 2,
+                    title: "II. Stürmisch bewegt".to_string(),
+                    artist: "Berliner Philharmoniker".to_string(),
+                    file_path: r"C:\Music\SP\Mahler5\02.flac".to_string(),
+                    duration_secs: 420.0,
+                    format: "FLAC".to_string(),
+                    sample_rate: 192_000,
+                    bit_depth: 24,
+                    channels: 2,
+                    ..Default::default()
+                },
+            ],
+        )
+        .unwrap();
+        db.replace_album_tracks(
+            "sp-dsd",
+            &[LocalTrack {
+                id: "sp-t-dsd".to_string(),
+                album_id: "sp-dsd".to_string(),
+                disc_no: 1,
+                track_no: 1,
+                title: "Part I".to_string(),
+                artist: "Keith Jarrett".to_string(),
+                file_path: r"C:\Music\SP\Koln\01.dsf".to_string(),
+                duration_secs: 1560.0,
+                format: "DSF".to_string(),
+                sample_rate: 2_822_400,
+                bit_depth: 1,
+                channels: 2,
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        db.replace_album_tracks(
+            "sp-cd",
+            &[LocalTrack {
+                id: "sp-t-cd".to_string(),
+                album_id: "sp-cd".to_string(),
+                disc_no: 1,
+                track_no: 1,
+                title: "So What".to_string(),
+                artist: "Miles Davis".to_string(),
+                file_path: r"C:\Music\SP\KOB\01.flac".to_string(),
+                duration_secs: 562.0,
+                format: "FLAC".to_string(),
+                sample_rate: 44_100,
+                bit_depth: 16,
+                channels: 2,
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        db.replace_album_tracks(
+            "sp-wav",
+            &[LocalTrack {
+                id: "sp-t-wav".to_string(),
+                album_id: "sp-wav".to_string(),
+                disc_no: 1,
+                track_no: 1,
+                title: "Aria".to_string(),
+                artist: "Glenn Gould".to_string(),
+                file_path: r"C:\Music\SP\Goldberg\01.wav".to_string(),
+                duration_secs: 420.0,
+                format: "WAV".to_string(),
+                sample_rate: 96_000,
+                bit_depth: 24,
+                channels: 2,
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        db.replace_album_tracks(
+            "sp-alac",
+            &[LocalTrack {
+                id: "sp-t-alac".to_string(),
+                album_id: "sp-alac".to_string(),
+                disc_no: 1,
+                track_no: 1,
+                title: "Warmup".to_string(),
+                artist: "Indie Trio".to_string(),
+                file_path: r"C:\Music\SP\Sessions\01.m4a".to_string(),
+                duration_secs: 240.0,
+                format: "ALAC".to_string(),
+                sample_rate: 44_100,
+                bit_depth: 16,
+                channels: 2,
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+
+        // Seed play stats:
+        // - sp-dsd: 5 plays, 2 days ago (recent frequent!)
+        // - sp-alac: 2 plays, 1 day ago (recent frequent!)
+        // - sp-wav: 4 plays, 40 days ago (outside 30d window!)
+        // - sp-mahler & sp-cd: 0 plays, added >30d ago (unplayed 30d!)
+        db.with_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO local_album_play_stats (album_id, play_count, last_played_at)
+                 VALUES (?1, 5, ?2), (?3, 2, ?4), (?5, 4, ?6)",
+                params![
+                    "sp-dsd",
+                    now - 2 * day,
+                    "sp-alac",
+                    now - day,
+                    "sp-wav",
+                    now - 40 * day
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        // Evaluate Built-in 1: High DR (DR12+, drDesc)
+        let eval_dr = db.evaluate_smart_playlist("builtin-high-dr").unwrap();
+        assert_eq!(eval_dr.album_count, 2);
+        assert_eq!(eval_dr.track_count, 3);
+        assert!((eval_dr.total_duration_secs - 2460.0).abs() < 1e-6);
+        assert_eq!(
+            eval_dr.albums.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            vec!["sp-mahler", "sp-dsd"]
+        );
+        assert_eq!(
+            eval_dr.tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["sp-t-m1", "sp-t-m2", "sp-t-dsd"]
+        );
+
+        // Evaluate Built-in 2: Master Hi-Res (24/96+ & DSD, qualityDesc)
+        let eval_hires = db.evaluate_smart_playlist("builtin-master-hires").unwrap();
+        assert_eq!(
+            eval_hires
+                .albums
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["sp-dsd", "sp-mahler", "sp-wav"]
+        );
+
+        // Evaluate Built-in 3: Unplayed 30d (oldestAdded)
+        let eval_unplayed = db.evaluate_smart_playlist("builtin-unplayed-30d").unwrap();
+        assert_eq!(
+            eval_unplayed
+                .albums
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["sp-cd", "sp-mahler"]
+        );
+
+        // Evaluate Built-in 4: Recent Frequent (mostPlayed within 30d)
+        let eval_recent = db.evaluate_smart_playlist("builtin-recent-frequent").unwrap();
+        assert_eq!(
+            eval_recent
+                .albums
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["sp-dsd", "sp-alac"]
+        );
+
+        // 5. Built-in protection & validation guards
+        assert!(matches!(
+            db.upsert_smart_playlist(&SmartPlaylistUpsertRequest {
+                id: None,
+                name: "   ".to_string(),
+                rules: SmartPlaylistRules::default(),
+                sort_order: None,
+            }),
+            Err(AppError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            db.upsert_smart_playlist(&SmartPlaylistUpsertRequest {
+                id: Some("builtin-high-dr".to_string()),
+                name: "Hijack".to_string(),
+                rules: SmartPlaylistRules::default(),
+                sort_order: None,
+            }),
+            Err(AppError::InvalidInput(_))
+        ));
+        let del_builtin_err = db.delete_smart_playlist("builtin-high-dr").unwrap_err();
+        assert!(
+            del_builtin_err.to_string().contains("内置专题不可删除"),
+            "unexpected builtin delete error: {del_builtin_err}"
+        );
+
+        // 6. Custom smart playlist CRUD + combined rules (composer / label / catalog / year / formats / favorites / limit)
+        let custom = db
+            .upsert_smart_playlist(&SmartPlaylistUpsertRequest {
+                id: None,
+                name: "  DG 70年代马勒典藏 ".to_string(),
+                rules: SmartPlaylistRules {
+                    formats: vec!["FLAC".to_string()],
+                    min_sample_rate: Some(96_000),
+                    min_bit_depth: Some(24),
+                    min_dr: Some(12),
+                    composer_keyword: Some("mahler".to_string()),
+                    label_keyword: Some("dg 477".to_string()),
+                    year_from: Some(1970),
+                    year_to: Some(1980),
+                    favorites_only: true,
+                    unplayed_only: true,
+                    ..Default::default()
+                },
+                sort_order: Some("drDesc".to_string()),
+            })
+            .unwrap();
+        assert!(custom.id.starts_with("smart-"));
+        assert_eq!(custom.name, "DG 70年代马勒典藏");
+        assert!(!custom.is_builtin);
+
+        let eval_custom = db.evaluate_smart_playlist(&custom.id).unwrap();
+        assert_eq!(eval_custom.album_count, 1);
+        assert_eq!(eval_custom.albums[0].id, "sp-mahler");
+        assert_eq!(eval_custom.track_count, 2);
+
+        // Update existing custom playlist in-place (matching `DSF` via track format & year range + limit)
+        let updated = db
+            .upsert_smart_playlist(&SmartPlaylistUpsertRequest {
+                id: Some(custom.id.clone()),
+                name: "70年代爵士与古典".to_string(),
+                rules: SmartPlaylistRules {
+                    formats: vec!["DSF".to_string(), "WAV".to_string()],
+                    year_from: Some(1970),
+                    year_to: Some(1985),
+                    limit: Some(1),
+                    ..Default::default()
+                },
+                sort_order: Some("title".to_string()),
+            })
+            .unwrap();
+        assert_eq!(updated.id, custom.id);
+        assert_eq!(updated.created_at, custom.created_at);
+        assert_eq!(updated.sort_order, "title");
+
+        let eval_updated = db.evaluate_smart_playlist(&updated.id).unwrap();
+        assert_eq!(eval_updated.album_count, 1);
+        // "Goldberg Variations" < "The Koln Concert" alphabetically, truncated by limit=1
+        assert_eq!(eval_updated.albums[0].id, "sp-wav");
+
+        // List order: 4 built-ins first, then custom playlist
+        let listed = db.list_smart_playlists().unwrap();
+        assert_eq!(listed.len(), 5);
+        assert_eq!(listed[4].id, custom.id);
+
+        // Delete custom smart playlist
+        assert!(db.delete_smart_playlist(&custom.id).unwrap());
+        assert!(!db.delete_smart_playlist(&custom.id).unwrap());
+        assert!(matches!(
+            db.evaluate_smart_playlist(&custom.id),
+            Err(AppError::NotFound(_))
+        ));
     }
 }

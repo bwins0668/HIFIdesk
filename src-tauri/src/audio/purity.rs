@@ -3307,6 +3307,10 @@ pub fn measure_album_dr(db: &Database, album_id: &str) -> AppResult<AlbumDrRepor
         None
     };
 
+    if let Some(dr) = official_dr.filter(|&v| v > 0) {
+        let _ = db.set_album_official_dr(&album.id, dr);
+    }
+
     let format_summary = if !album.format_badge.trim().is_empty() {
         album.format_badge.clone()
     } else if let Some(first) = measured_entries.first() {
@@ -4252,6 +4256,10 @@ mod tests {
         assert!(dr2 >= 10, "expected high DR for dynamic track 2, got DR{dr2}");
         let expected_official = (((dr1 as f64) + (dr2 as f64)) / 2.0).round() as u8;
         assert_eq!(report.official_dr, Some(expected_official));
+        assert_eq!(
+            db.get_local_album(&album.id).unwrap().unwrap().official_dr,
+            expected_official
+        );
         assert!(report.report_text.contains("Number of tracks:  2"));
         assert!(report
             .report_text

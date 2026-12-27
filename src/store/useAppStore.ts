@@ -52,6 +52,7 @@ import type {
   DownloadTask,
   EnqueueTaskRequest,
   GracefulStopMode,
+  IntegrityProgressEvent,
   JournalSyncResult,
   LanDiscoveredDap,
   LanFavoritesSyncResult,
@@ -84,6 +85,8 @@ import type {
   SacdExportProgressEvent,
   SacdExportResult,
   SiteAuthStatus,
+  SmartPlaylistRecord,
+  SmartPlaylistUpsertRequest,
   TrackMediaAssets,
   UpdateLocalAlbumMetaRequest,
   WaveformEnvelope,
@@ -636,13 +639,14 @@ interface AppStoreState {
   nowPlayingOpen: boolean;
   commandPaletteOpen: boolean;
   purityModalOpen: boolean;
-  purityModalTab: 'analysis' | 'riplog' | 'albumDr';
+  purityModalTab: 'analysis' | 'albumDr' | 'integrity' | 'riplog';
   purityAlbumId: string | null;
   purityTargetPath: string | null;
   purityLoading: boolean;
   purityReport: MasterPurityReport | null;
   purityError: string | null;
   purityTrackTitle: string | null;
+  integrityProgress: IntegrityProgressEvent | null;
   repackageModalOpen: boolean;
   repackageAlbumId: string | null;
   repackageAlbumTitle: string | null;
@@ -673,6 +677,7 @@ interface AppStoreState {
   pruningLibrary: boolean;
   libraryScanProgress: LibraryScanProgressEvent | null;
   playlists: Playlist[];
+  smartPlaylists: SmartPlaylistRecord[];
   albumTracksById: Record<string, LocalTrack[]>;
   albumPlayStats: Record<string, AlbumPlayStat>;
   playHistory: LibraryPlayHistorySnapshot;
@@ -757,8 +762,10 @@ interface AppStoreState {
   setBatchPurityModalOpen: (open: boolean) => void;
   setDuplicateEditionsModalOpen: (open: boolean) => void;
   setCoverRematchModalOpen: (open: boolean) => void;
-  setPurityModalTab: (tab: 'analysis' | 'riplog' | 'albumDr') => void;
+  setPurityModalTab: (tab: 'analysis' | 'albumDr' | 'integrity' | 'riplog') => void;
   openAlbumDrModal: (albumId: string, folderPath: string, title?: string) => void;
+  openIntegrityModal: (albumId: string, folderPath: string, title?: string) => void;
+  handleIntegrityProgress: (ev: IntegrityProgressEvent) => void;
   openRipLogModal: (targetPath: string, title?: string, albumId?: string | null) => void;
   inspectTrackPurity: (
     filePath: string,
@@ -823,6 +830,11 @@ interface AppStoreState {
   pruneMissingLibrary: () => Promise<LibraryPruneResult | null>;
   addLibraryFolder: (folderPath: string) => Promise<void>;
   refreshPlaylists: () => Promise<void>;
+  loadSmartPlaylists: () => Promise<SmartPlaylistRecord[]>;
+  upsertSmartPlaylist: (
+    req: SmartPlaylistUpsertRequest,
+  ) => Promise<SmartPlaylistRecord | null>;
+  deleteSmartPlaylist: (smartId: string) => Promise<boolean>;
   exportPlaylistM3u8: (playlistId: string, playlistName?: string) => Promise<void>;
   importPlaylistM3u8: () => Promise<M3uImportResult | null>;
   loadCurrentTrackMediaAssets: (trackIdOrPath?: string | null) => Promise<void>;
@@ -876,6 +888,7 @@ interface AppStoreState {
   ) => Promise<AlbumCoverUpdateResult | null>;
   extractLocalAlbumCover: (albumId: string) => Promise<AlbumCoverUpdateResult | null>;
   updateLocalAlbumMeta: (req: UpdateLocalAlbumMetaRequest) => Promise<LocalAlbum | null>;
+  updateLocalAlbumOfficialDr: (albumId: string, officialDr: number) => void;
   handleLibraryCoverUpdated: (res: AlbumCoverUpdateResult) => void;
   handleLibraryCoverProgress: (ev: CoverAutoProgressEvent) => void;
   handleLibraryCoverRematchProgress: (ev: CoverRematchProgressEvent) => void;
@@ -1154,6 +1167,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   purityReport: null,
   purityError: null,
   purityTrackTitle: null,
+  integrityProgress: null,
   repackageModalOpen: false,
   repackageAlbumId: null,
   repackageAlbumTitle: null,
@@ -1182,6 +1196,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   pruningLibrary: false,
   libraryScanProgress: null,
   playlists: [],
+  smartPlaylists: [],
   albumTracksById: {},
   albumPlayStats: {},
   playHistory: DEFAULT_PLAY_HISTORY,
@@ -1316,6 +1331,31 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       purityReport: null,
       purityError: null,
     });
+  },
+
+  openIntegrityModal: (albumId, folderPath, title) => {
+    const trimmedAlbumId = (albumId || '').trim();
+    const trimmedFolder = (folderPath || '').trim();
+    const cleanTitle = title?.trim() || null;
+    purityRequestSeq += 1;
+    set((s) => ({
+      purityModalOpen: true,
+      purityModalTab: 'integrity',
+      purityAlbumId: trimmedAlbumId || null,
+      purityTargetPath: trimmedFolder || null,
+      purityTrackTitle: cleanTitle,
+      purityLoading: false,
+      purityReport: null,
+      purityError: null,
+      integrityProgress:
+        s.integrityProgress?.running && s.integrityProgress.albumId === trimmedAlbumId
+          ? s.integrityProgress
+          : null,
+    }));
+  },
+
+  handleIntegrityProgress: (ev) => {
+    set({ integrityProgress: ev.running ? ev : null });
   },
 
   openRipLogModal: (targetPath, title, albumId) => {
@@ -1532,6 +1572,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       get().refreshPlayHistory(),
       get().refreshFavoriteTracks(),
       get().refreshPlaylists(),
+      get().loadSmartPlaylists(),
       get().refreshDapSnapshot(),
       get().refreshPlayerState(),
       get().refreshAudioDevices(),
@@ -2291,6 +2332,38 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       resolvedPath = state.playback.currentTrack.filePath;
     }
 
+    const trimmedPath = resolvedPath.trim();
+    const isWirelessLanDapTrack =
+      resolvedTrackId.startsWith('dap::') && /^https?:\/\//i.test(trimmedPath);
+
+    if (isWirelessLanDapTrack && isTauriRuntime()) {
+      const seq = ++mediaAssetsRequestSeq;
+      onlineLyricsRequestSeq += 1;
+      set({ mediaAssetsLoading: true, onlineLyricsLoading: false });
+      try {
+        const remote = await tauriApi.dapRemoteGetLyrics(resolvedTrackId);
+        if (mediaAssetsRequestSeq !== seq) return;
+        const syncedLyrics = Array.isArray(remote.syncedLyrics) ? remote.syncedLyrics : [];
+        const plainLyrics = remote.plainLyrics ?? null;
+        set({
+          currentMediaAssets: {
+            trackId: resolvedTrackId,
+            syncedLyrics,
+            plainLyrics,
+            lyricSource: remote.lyricSource ?? null,
+            lyricOffsetMs: remote.lyricOffsetMs ?? 0,
+            bookletImages: [],
+            bookletPdfs: [],
+          },
+          mediaAssetsLoading: false,
+        });
+      } catch {
+        if (mediaAssetsRequestSeq !== seq) return;
+        set({ currentMediaAssets: null, mediaAssetsLoading: false });
+      }
+      return;
+    }
+
     if (!isReadableLocalPath(resolvedPath) || !isTauriRuntime()) {
       mediaAssetsRequestSeq += 1;
       onlineLyricsRequestSeq += 1;
@@ -2302,7 +2375,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       return;
     }
 
-    const filePath = resolvedPath.trim();
+    const filePath = trimmedPath;
     const seq = ++mediaAssetsRequestSeq;
     onlineLyricsRequestSeq += 1;
     set({ mediaAssetsLoading: true, onlineLyricsLoading: false });
@@ -2693,6 +2766,76 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       set({ playlists });
     } catch {
       // ignore
+    }
+  },
+
+  loadSmartPlaylists: async () => {
+    if (!isTauriRuntime()) return get().smartPlaylists;
+    try {
+      const list = await tauriApi.smartPlaylistsList();
+      const next = Array.isArray(list) ? list : [];
+      set({ smartPlaylists: next });
+      return next;
+    } catch {
+      return get().smartPlaylists;
+    }
+  },
+
+  upsertSmartPlaylist: async (req) => {
+    if (!isTauriRuntime()) return null;
+    try {
+      const saved = await tauriApi.smartPlaylistUpsert(req);
+      const refreshed = await tauriApi.smartPlaylistsList().catch(() => null);
+      if (Array.isArray(refreshed)) {
+        set({ smartPlaylists: refreshed });
+      } else {
+        set((s) => {
+          const exists = s.smartPlaylists.some((sp) => sp.id === saved.id);
+          return {
+            smartPlaylists: exists
+              ? s.smartPlaylists.map((sp) => (sp.id === saved.id ? saved : sp))
+              : [...s.smartPlaylists, saved],
+          };
+        });
+      }
+      get().pushToast({
+        tone: 'success',
+        title: req.id ? '动态专题已更新' : '已创建动态专题',
+        description: saved.name,
+      });
+      return saved;
+    } catch (err) {
+      get().pushToast({
+        tone: 'error',
+        title: req.id ? '更新动态专题失败' : '创建动态专题失败',
+        description: parseIpcError(err).message,
+      });
+      return null;
+    }
+  },
+
+  deleteSmartPlaylist: async (smartId) => {
+    const trimmedId = (smartId || '').trim();
+    if (!trimmedId || !isTauriRuntime()) return false;
+    try {
+      const deleted = await tauriApi.smartPlaylistDelete(trimmedId);
+      if (deleted) {
+        set((s) => ({
+          smartPlaylists: s.smartPlaylists.filter((sp) => sp.id !== trimmedId),
+        }));
+        get().pushToast({
+          tone: 'info',
+          title: '已删除动态专题',
+        });
+      }
+      return deleted;
+    } catch (err) {
+      get().pushToast({
+        tone: 'error',
+        title: '删除动态专题失败',
+        description: parseIpcError(err).message,
+      });
+      return false;
     }
   },
 
@@ -3767,6 +3910,22 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       });
       return null;
     }
+  },
+
+  updateLocalAlbumOfficialDr: (albumId, officialDr) => {
+    const trimmedId = (albumId || '').trim();
+    if (!trimmedId || !Number.isFinite(officialDr)) return;
+    const clampedDr = Math.max(0, Math.min(24, Math.round(officialDr)));
+    set((s) => {
+      let changed = false;
+      const nextAlbums = s.localAlbums.map((album) => {
+        if (album.id !== trimmedId) return album;
+        if ((album.officialDr ?? 0) === clampedDr) return album;
+        changed = true;
+        return { ...album, officialDr: clampedDr };
+      });
+      return changed ? { localAlbums: nextAlbums } : s;
+    });
   },
 
   // --- Portable DAP / Player Actions ---
