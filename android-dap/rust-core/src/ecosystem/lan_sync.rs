@@ -47,8 +47,11 @@ pub const DISCOVER_PROBE_MAGIC: &str = "HIRESDESK_DISCOVER_V1";
 /// Unauthenticated UDP discovery reply magic returned by Android DAP (NEVER contains `pairingPin`).
 pub const DISCOVER_REPLY_MAGIC: &str = "HIRESDESK_DAP_V1";
 
-/// Wireless Direct protocol version (`v4` adds `/api/album`, `/api/cover`, `/api/stream` HTTP 206, `/api/favorites/sync`).
-pub const LAN_PROTOCOL_VERSION: u32 = 4;
+/// Wireless Direct protocol version (`v5` adds `/api/playlists`, `/api/now-playing`, `/api/handoff`, `/api/pause`).
+pub const LAN_PROTOCOL_VERSION: u32 = 5;
+
+/// Event topic emitted whenever a remote peer hands off playback (`POST /api/handoff`).
+pub const PLAYBACK_HANDOFF_RECEIVED_EVENT: &str = "playback:handoff-received";
 
 /// Event topic emitted whenever `POST /api/playlists/sync` creates or updates local playlists.
 pub const LIBRARY_PLAYLISTS_SYNCED_EVENT: &str = "library:playlists-synced";
@@ -887,10 +890,108 @@ struct ActiveLanHandle {
     debouncer: Arc<AlbumImportDebouncer>,
 }
 
+const fn default_handoff_disc_one() -> u32 {
+    1
+}
+
+const fn default_handoff_auto_play() -> bool {
+    true
+}
+
+/// Wire track descriptor shared by `GET /api/now-playing`, `POST /api/handoff`, and `GET /api/playlists`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffTrackWire {
+    #[serde(default, alias = "trackId", alias = "track_id")]
+    pub id: String,
+    #[serde(default, alias = "album_id")]
+    pub album_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default, alias = "track_no")]
+    pub track_no: u32,
+    #[serde(default = "default_handoff_disc_one", alias = "disc_no")]
+    pub disc_no: u32,
+    #[serde(default, alias = "relative_path", alias = "path")]
+    pub relative_path: String,
+    #[serde(default, alias = "file_name")]
+    pub file_name: String,
+    #[serde(default)]
+    pub format: String,
+    #[serde(default, alias = "sample_rate")]
+    pub sample_rate: u32,
+    #[serde(default, alias = "bit_depth")]
+    pub bit_depth: u16,
+    #[serde(default, alias = "duration_secs")]
+    pub duration_secs: f64,
+    #[serde(default, alias = "size_bytes")]
+    pub size_bytes: u64,
+    #[serde(default, alias = "stream_url")]
+    pub stream_url: String,
+    #[serde(default, alias = "cover_url")]
+    pub cover_url: Option<String>,
+}
+
+/// Live playback state snapshot served by `GET /api/now-playing` for cross-device HiRes Handoff.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NowPlayingWireSnapshot {
+    pub ok: bool,
+    pub is_playing: bool,
+    pub position_secs: f64,
+    pub loop_mode: String,
+    #[serde(default)]
+    pub queue_index: usize,
+    #[serde(default)]
+    pub device_name: String,
+    pub current_track: Option<HandoffTrackWire>,
+    #[serde(default)]
+    pub queue: Vec<HandoffTrackWire>,
+}
+
+/// Incoming cross-device playback handoff payload accepted by `POST /api/handoff`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffRequestWire {
+    #[serde(default, alias = "position_secs")]
+    pub position_secs: f64,
+    #[serde(default = "default_handoff_auto_play", alias = "auto_play")]
+    pub auto_play: bool,
+    #[serde(default, alias = "loop_mode")]
+    pub loop_mode: Option<String>,
+    #[serde(default, alias = "queue_index")]
+    pub queue_index: Option<usize>,
+    #[serde(default, alias = "source_base_url")]
+    pub source_base_url: Option<String>,
+    #[serde(default, alias = "source_pin")]
+    pub source_pin: Option<String>,
+    #[serde(default, alias = "current_track")]
+    pub current_track: Option<HandoffTrackWire>,
+    #[serde(default)]
+    pub queue: Vec<HandoffTrackWire>,
+}
+
+/// Playback handoff bridge injected by `AppCore` into `LanSyncServer` so `:28920` can read live
+/// playback state (`GET /api/now-playing`) and execute incoming handoffs (`POST /api/handoff`).
+pub trait LanHandoffBridge: Send + Sync {
+    fn snapshot_now_playing(&self, target_root: &Path, device_name: &str) -> NowPlayingWireSnapshot;
+    fn receive_handoff(
+        &self,
+        req: HandoffRequestWire,
+        target_root: &Path,
+    ) -> AppResult<serde_json::Value>;
+    fn pause_for_handoff(&self) -> AppResult<()>;
+}
+
 /// Thread-safe manager for the LAN Gigabit Wi-Fi Diff-Sync HTTP/1.1 receiver + UDP `:28921` discovery.
 pub struct LanSyncServer {
     sink: Arc<dyn EventSink>,
     db: Mutex<Option<Database>>,
+    handoff_bridge: Mutex<Option<Arc<dyn LanHandoffBridge>>>,
     metrics: Arc<Mutex<SyncMetrics>>,
     active: Mutex<Option<ActiveLanHandle>>,
     scan_debounce: Duration,
@@ -910,6 +1011,7 @@ impl LanSyncServer {
         Self {
             sink,
             db: Mutex::new(None),
+            handoff_bridge: Mutex::new(None),
             metrics: Arc::new(Mutex::new(SyncMetrics {
                 status: LanSyncStatus::default(),
                 last_client_ip: None,
@@ -930,6 +1032,15 @@ impl LanSyncServer {
     pub fn set_database(&self, db: Database) {
         let mut guard = self.db.lock().unwrap_or_else(|p| p.into_inner());
         *guard = Some(db);
+    }
+
+    /// Attach the cross-device playback handoff bridge powering `GET /api/now-playing` and `POST /api/handoff`.
+    pub fn set_handoff_bridge(&self, bridge: Arc<dyn LanHandoffBridge>) {
+        let mut guard = self
+            .handoff_bridge
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *guard = Some(bridge);
     }
 
     /// Configure the advertised LAN discovery device name (e.g. `"FiiO M21"`) and stable anonymous device ID.
@@ -1145,6 +1256,11 @@ impl LanSyncServer {
         let metrics = Arc::clone(&self.metrics);
         let sink = Arc::clone(&self.sink);
         let db_snapshot = self.db.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let handoff_snapshot = self
+            .handoff_bridge
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         let root = Arc::new(target_music_dir);
         let debouncer = AlbumImportDebouncer::new(
             self.scan_debounce,
@@ -1221,6 +1337,7 @@ impl LanSyncServer {
                                 let m = Arc::clone(&metrics);
                                 let s = Arc::clone(&sink);
                                 let db_opt = db_snapshot.clone();
+                                let hb_opt = handoff_snapshot.clone();
                                 let r = Arc::clone(&root);
                                 let d = Arc::clone(&debouncer_for_loop);
                                 let t = Arc::clone(&active_tmp_for_loop);
@@ -1230,7 +1347,7 @@ impl LanSyncServer {
                                     let Ok(_conn_permit) = c_sem.acquire_owned().await else {
                                         return;
                                     };
-                                    if let Err(err) = handle_http_connection(stream, peer_addr, r, m, s, db_opt, d, t, u_sem).await {
+                                    if let Err(err) = handle_http_connection(stream, peer_addr, r, m, s, db_opt, hb_opt, d, t, u_sem).await {
                                         warn!("LAN sync HTTP connection error: {err}");
                                     }
                                 });
@@ -1735,7 +1852,7 @@ fn build_lan_album_summary_json(
     })
 }
 
-fn compute_track_relative_path_for_lan(target_root: &Path, tr: &LocalTrack) -> String {
+pub(crate) fn compute_track_relative_path_for_lan(target_root: &Path, tr: &LocalTrack) -> String {
     let phys = crate::audio::scanner::extract_physical_path_from_uri_or_path(&tr.file_path);
     let rel_base = compute_relative_dir_for_lan(target_root, &phys.to_string_lossy());
     if tr.cue_path.is_some() || tr.file_path.starts_with("sacd-iso://") {
@@ -2909,6 +3026,70 @@ fn sync_lan_playlists_into_db(
     Ok(results)
 }
 
+fn build_lan_playlists_catalog(db: &Database, target_root: &Path) -> AppResult<Vec<serde_json::Value>> {
+    let playlists = db.list_playlists()?;
+    let albums = db.list_local_albums(None, None, false).unwrap_or_default();
+    let album_titles: HashMap<String, String> =
+        albums.into_iter().map(|a| (a.id, a.title)).collect();
+    let probe_sizes = db.load_local_probe_cache_map().unwrap_or_default();
+
+    let mut out = Vec::with_capacity(playlists.len());
+    for pl in playlists {
+        let tracks = db.get_playlist_tracks(&pl.id).unwrap_or_default();
+        let mut m3u8_lines = Vec::with_capacity(tracks.len() + 1);
+        m3u8_lines.push("#EXTM3U".to_string());
+        let mut track_items = Vec::with_capacity(tracks.len());
+        for tr in &tracks {
+            let rel = compute_track_relative_path_for_lan(target_root, tr);
+            if !rel.is_empty() {
+                m3u8_lines.push(rel.clone());
+            }
+            let phys = crate::audio::scanner::extract_physical_path_from_uri_or_path(&tr.file_path);
+            let phys_str = phys.to_string_lossy().into_owned();
+            let fsize = probe_sizes
+                .get(&phys_str)
+                .map(|(sz, _, _)| *sz)
+                .or_else(|| std::fs::metadata(&phys).ok().map(|m| m.len()))
+                .unwrap_or(0);
+            let file_name = Path::new(&rel)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&tr.title)
+                .to_string();
+            let album_title = album_titles
+                .get(&tr.album_id)
+                .cloned()
+                .unwrap_or_default();
+            track_items.push(serde_json::json!({
+                "id": tr.id,
+                "albumId": tr.album_id,
+                "title": tr.title,
+                "artist": tr.artist,
+                "album": album_title,
+                "trackNo": tr.track_no,
+                "discNo": tr.disc_no.max(1),
+                "relativePath": rel,
+                "fileName": file_name,
+                "format": tr.format,
+                "sampleRate": tr.sample_rate,
+                "bitDepth": tr.bit_depth,
+                "durationSecs": tr.duration_secs,
+                "sizeBytes": fsize,
+                "streamUrl": format!("/api/stream?trackId={}", urlencoding::encode(&tr.id)),
+            }));
+        }
+        out.push(serde_json::json!({
+            "id": pl.id,
+            "name": pl.name,
+            "trackCount": track_items.len(),
+            "createdAt": pl.created_at,
+            "m3u8": m3u8_lines.join("\n"),
+            "tracks": track_items,
+        }));
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_http_connection(
     stream: TcpStream,
@@ -2917,6 +3098,7 @@ async fn handle_http_connection(
     metrics: Arc<Mutex<SyncMetrics>>,
     sink: Arc<dyn EventSink>,
     db_opt: Option<Database>,
+    handoff_opt: Option<Arc<dyn LanHandoffBridge>>,
     debouncer: Arc<AlbumImportDebouncer>,
     active_tmp_paths: Arc<Mutex<HashSet<String>>>,
     upload_sem: Arc<Semaphore>,
@@ -3273,6 +3455,121 @@ async fn handle_http_connection(
             write_json_response(reader.get_mut(), "200 OK", &resp).await?;
         }
 
+        ("GET", "/api/playlists") => {
+            let Some(db_for_pl) = db_opt.clone() else {
+                write_error_response(
+                    reader.get_mut(),
+                    "503 Service Unavailable",
+                    "DB_UNAVAILABLE",
+                    "本地曲库数据库尚未就绪",
+                )
+                .await?;
+                return Ok(());
+            };
+            let root_clone = Arc::clone(&target_root);
+            let playlists = tokio::task::spawn_blocking(move || {
+                build_lan_playlists_catalog(&db_for_pl, &root_clone)
+            })
+            .await
+            .map_err(|e| AppError::Internal(format!("读取歌单清单失败: {e}")))??;
+            write_json_response(
+                reader.get_mut(),
+                "200 OK",
+                &serde_json::json!({
+                    "ok": true,
+                    "playlists": playlists,
+                }),
+            )
+            .await?;
+        }
+
+        ("GET", "/api/now-playing") => {
+            let dev_name = {
+                let mut m = metrics.lock().unwrap_or_else(|p| p.into_inner());
+                if m.last_client_ip.is_none() {
+                    m.last_client_ip = Some(peer_ip.clone());
+                }
+                m.device_name.clone()
+            };
+            let snap = if let Some(hb) = handoff_opt.clone() {
+                let root_clone = Arc::clone(&target_root);
+                tokio::task::spawn_blocking(move || hb.snapshot_now_playing(&root_clone, &dev_name))
+                    .await
+                    .map_err(|e| AppError::Internal(format!("读取当前播放状态失败: {e}")))?
+            } else {
+                NowPlayingWireSnapshot {
+                    ok: true,
+                    is_playing: false,
+                    position_secs: 0.0,
+                    loop_mode: "list".to_string(),
+                    queue_index: 0,
+                    device_name: dev_name,
+                    current_track: None,
+                    queue: Vec::new(),
+                }
+            };
+            write_json_response(reader.get_mut(), "200 OK", &snap).await?;
+        }
+
+        ("POST", "/api/handoff") => {
+            {
+                let mut m = metrics.lock().unwrap_or_else(|p| p.into_inner());
+                m.last_client_ip = Some(peer_ip.clone());
+            }
+            let Some(hb) = handoff_opt.clone() else {
+                write_error_response(
+                    reader.get_mut(),
+                    "503 Service Unavailable",
+                    "HANDOFF_UNAVAILABLE",
+                    "播放引擎尚未挂载接力通道",
+                )
+                .await?;
+                return Ok(());
+            };
+            let body_bytes = read_bounded_body(&mut reader, &head, MAX_DIFF_BODY_BYTES).await?;
+            let req: HandoffRequestWire = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(_) => {
+                    write_error_response(
+                        reader.get_mut(),
+                        "400 Bad Request",
+                        "PARSE",
+                        "无效的 /api/handoff JSON 请求体",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+            let root_clone = Arc::clone(&target_root);
+            let res = tokio::task::spawn_blocking(move || hb.receive_handoff(req, &root_clone))
+                .await
+                .map_err(|e| AppError::Internal(format!("执行跨端听歌接力失败: {e}")))?;
+            match res {
+                Ok(payload) => write_json_response(reader.get_mut(), "200 OK", &payload).await?,
+                Err(err) => {
+                    write_error_response(
+                        reader.get_mut(),
+                        "400 Bad Request",
+                        err.code(),
+                        &err.to_string(),
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        ("POST", "/api/pause") => {
+            if let Some(hb) = handoff_opt.clone() {
+                let _ = tokio::task::spawn_blocking(move || hb.pause_for_handoff()).await;
+            }
+            write_json_response(
+                reader.get_mut(),
+                "200 OK",
+                &serde_json::json!({ "ok": true }),
+            )
+            .await?;
+        }
+
         ("POST", "/api/playlists/sync") => {
             {
                 let mut m = metrics.lock().unwrap_or_else(|p| p.into_inner());
@@ -3320,8 +3617,11 @@ async fn handle_http_connection(
                 };
 
             let root_clone = Arc::clone(&target_root);
-            let synced = tokio::task::spawn_blocking(move || {
-                sync_lan_playlists_into_db(&db_for_sync, &root_clone, items)
+            let db_after = db_for_sync.clone();
+            let (synced, all_playlists) = tokio::task::spawn_blocking(move || {
+                let synced = sync_lan_playlists_into_db(&db_for_sync, &root_clone, items)?;
+                let all_pl = build_lan_playlists_catalog(&db_after, &root_clone).unwrap_or_default();
+                Ok::<_, AppError>((synced, all_pl))
             })
             .await
             .map_err(|e| AppError::Internal(format!("同步无线歌单失败: {e}")))??;
@@ -3344,6 +3644,7 @@ async fn handle_http_connection(
                 &serde_json::json!({
                     "ok": true,
                     "syncedPlaylists": synced,
+                    "playlists": all_playlists,
                 }),
             )
             .await?;

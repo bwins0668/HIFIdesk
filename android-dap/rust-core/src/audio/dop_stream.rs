@@ -308,6 +308,81 @@ impl DopSourceInfo {
     }
 }
 
+/// Underlying random-access byte reader for `.dsf` / `.dff` DSD streams: either a local
+/// `std::fs::File` or a blocking HTTP 206 `ProgressiveFileReader` for wireless/cloud DSD playback.
+pub enum DsdSourceReader {
+    File(File),
+    Progressive(crate::audio::progressive_source::ProgressiveFileReader),
+}
+
+impl std::fmt::Debug for DsdSourceReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File(file) => f.debug_tuple("File").field(file).finish(),
+            Self::Progressive(p) => f
+                .debug_struct("Progressive")
+                .field("total_bytes", &p.total_bytes())
+                .field("ready_bytes", &p.ready_bytes())
+                .finish(),
+        }
+    }
+}
+
+impl DsdSourceReader {
+    pub fn byte_len(&self) -> AppResult<u64> {
+        match self {
+            Self::File(f) => Ok(f.metadata()?.len()),
+            Self::Progressive(p) => Ok(p.total_bytes()),
+        }
+    }
+}
+
+impl Read for DsdSourceReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::File(f) => f.read(buf),
+            Self::Progressive(p) => p.read(buf),
+        }
+    }
+}
+
+impl Seek for DsdSourceReader {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Self::File(f) => f.seek(pos),
+            Self::Progressive(p) => p.seek(pos),
+        }
+    }
+}
+
+/// Open a `.dsf` or uncompressed `.dff` source (automatically attaching to an active
+/// `ProgressiveFileReader` when streaming `.part` files over Wi-Fi/cloud, with promoted-path
+/// fallback) and parse its container header once.
+pub fn open_and_parse_dsd_source_reader(path: &Path) -> AppResult<(DsdSourceReader, DopSourceInfo)> {
+    if let Some(prog) = crate::audio::progressive_source::open_active_progressive_reader(path) {
+        let mut reader = DsdSourceReader::Progressive(prog);
+        let info = parse_dsd_source_from_reader(path, &mut reader)?;
+        return Ok((reader, info));
+    }
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(first_err) => {
+            let fallback = path
+                .to_str()
+                .and_then(|s| s.strip_suffix(".part"))
+                .map(Path::new);
+            if let Some(promoted) = fallback {
+                File::open(promoted).map_err(|_| AppError::from(first_err))?
+            } else {
+                return Err(AppError::from(first_err));
+            }
+        }
+    };
+    let mut reader = DsdSourceReader::File(file);
+    let info = parse_dsd_source_from_reader(path, &mut reader)?;
+    Ok((reader, info))
+}
+
 /// Open a `.dsf` or uncompressed `.dff` file ONCE and parse its header into `(File, DopSourceInfo)`,
 /// eliminating double `File::open` + double header parsing during stream startup.
 pub fn open_and_parse_dsd_source(path: &Path) -> AppResult<(File, DopSourceInfo)> {
@@ -316,9 +391,26 @@ pub fn open_and_parse_dsd_source(path: &Path) -> AppResult<(File, DopSourceInfo)
     Ok((file, info))
 }
 
+/// Parse either a Sony `.dsf` or uncompressed Philips `.dff` from an already-opened `DsdSourceReader`.
+pub fn parse_dsd_source_from_reader(
+    path: &Path,
+    reader: &mut DsdSourceReader,
+) -> AppResult<DopSourceInfo> {
+    let file_len = reader.byte_len()?;
+    parse_dsd_source_with_len(path, reader, file_len)
+}
+
 /// Parse either a Sony `.dsf` or uncompressed Philips `.dff` from an already-opened `File`.
 pub fn parse_dsd_source_from_file(path: &Path, file: &mut File) -> AppResult<DopSourceInfo> {
     let file_len = file.metadata()?.len();
+    parse_dsd_source_with_len(path, file, file_len)
+}
+
+fn parse_dsd_source_with_len<R: Read + Seek>(
+    path: &Path,
+    file: &mut R,
+    file_len: u64,
+) -> AppResult<DopSourceInfo> {
     if file_len < 16 {
         return Err(AppError::InvalidInput(format!(
             "DSD file '{}' is too small ({} bytes)",
@@ -342,10 +434,10 @@ pub fn parse_dsd_source_from_file(path: &Path, file: &mut File) -> AppResult<Dop
 
 /// Parse either a Sony `.dsf` or uncompressed Philips `.dff` file into `DopSourceInfo`.
 pub fn parse_dsd_source(path: &Path) -> AppResult<DopSourceInfo> {
-    open_and_parse_dsd_source(path).map(|(_, info)| info)
+    open_and_parse_dsd_source_reader(path).map(|(_, info)| info)
 }
 
-fn parse_dsf_source(path: &Path, file: &mut File, file_len: u64) -> AppResult<DopSourceInfo> {
+fn parse_dsf_source<R: Read + Seek>(path: &Path, file: &mut R, file_len: u64) -> AppResult<DopSourceInfo> {
     if file_len < 92 {
         return Err(AppError::InvalidInput(format!(
             "Truncated DSF header in '{}' ({} bytes)",
@@ -548,7 +640,7 @@ fn parse_dsf_source(path: &Path, file: &mut File, file_len: u64) -> AppResult<Do
     })
 }
 
-fn parse_dff_source(path: &Path, file: &mut File, file_len: u64) -> AppResult<DopSourceInfo> {
+fn parse_dff_source<R: Read + Seek>(path: &Path, file: &mut R, file_len: u64) -> AppResult<DopSourceInfo> {
     let mut top = [0u8; 16];
     read_exact_at(file, 0, &mut top)?;
     if &top[0..4] != b"FRM8" || &top[12..16] != b"DSD " {
@@ -645,6 +737,12 @@ fn parse_dff_source(path: &Path, file: &mut File, file_len: u64) -> AppResult<Do
             b"DSD " => {
                 dsd_data_offset = Some(data_start);
                 dsd_data_bytes = Some(data_end.saturating_sub(data_start));
+                if sample_rate.is_some() && channels.is_some() {
+                    // Progressive streaming optimization: once PROP (FS/CHNL/CMPR) and the DSD
+                    // payload span are known, do NOT seek past the end of a multi-hundred-MB DSD
+                    // chunk just to skip optional trailing metadata chunks.
+                    break;
+                }
             }
             _ => {}
         }
@@ -731,7 +829,7 @@ fn parse_dff_source(path: &Path, file: &mut File, file_len: u64) -> AppResult<Do
     })
 }
 
-fn read_exact_at(file: &mut File, offset: u64, buf: &mut [u8]) -> AppResult<()> {
+fn read_exact_at<R: Read + Seek>(file: &mut R, offset: u64, buf: &mut [u8]) -> AppResult<()> {
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(buf)?;
     Ok(())
@@ -741,8 +839,8 @@ fn read_exact_at(file: &mut File, offset: u64, buf: &mut [u8]) -> AppResult<()> 
 /// seamlessly handling unpadded final partial superblocks (both compact `[Ch0: r][Ch1: r]` and
 /// fixed-stride `[Ch0: block_size][Ch1: r]` layouts) as well as short DSF files (`< 8192` bytes),
 /// while padding any sub-byte/sub-frame tail beyond `sample_count` with DSD silence (`0x69` MSB / `0x96` LSB).
-fn load_dsf_superblock_into(
-    file: &mut File,
+fn load_dsf_superblock_into<R: Read + Seek>(
+    file: &mut R,
     source: &DopSourceInfo,
     sb_idx: u64,
     dst_sb: &mut Vec<u8>,
@@ -894,7 +992,7 @@ pub(crate) fn linear_to_dbfs(amp: f32) -> f32 {
 #[derive(Debug)]
 pub struct DopDirectStream {
     source: DopSourceInfo,
-    file: File,
+    file: DsdSourceReader,
     current_frame: u64,
     next_marker_is_fa: bool,
     raw_buf: Vec<u8>,
@@ -906,21 +1004,19 @@ pub struct DopDirectStream {
 
 impl DopDirectStream {
     /// Open a `.dsf` or uncompressed `.dff` file for direct zero-overhead DoP v1.1 streaming
-    /// with a single `File::open` and single header parse.
+    /// with a single open and single header parse (supports active progressive streams).
     /// Rejects rates outside DoP v1.1 carrier support (e.g. DSD512).
     pub fn open(path: &Path) -> AppResult<Self> {
-        let (file, source) = open_and_parse_dsd_source(path)?;
+        let (reader, source) = open_and_parse_dsd_source_reader(path)?;
         dop_pcm_sample_rate(source.dsd_sample_rate)?;
-        Ok(Self::from_source_with_file(source, file))
+        Ok(Self::from_source_with_reader(source, reader))
     }
 
-    /// Construct directly from an already-opened `File` and parsed `DopSourceInfo`
-    /// (zero extra `File::open` or header re-parsing).
-    /// Callers must verify `dop_pcm_sample_rate(source.dsd_sample_rate).is_ok()` beforehand.
-    pub fn from_source_with_file(source: DopSourceInfo, file: File) -> Self {
+    /// Construct directly from an already-opened `DsdSourceReader` and parsed `DopSourceInfo`.
+    pub fn from_source_with_reader(source: DopSourceInfo, reader: DsdSourceReader) -> Self {
         Self {
             source,
-            file,
+            file: reader,
             current_frame: 0,
             next_marker_is_fa: false,
             raw_buf: Vec::new(),
@@ -929,6 +1025,13 @@ impl DopDirectStream {
             peak_meter: ReadOnlyPdmPeakMeter::default(),
             last_peaks_dbfs: (-96.0, -96.0),
         }
+    }
+
+    /// Construct directly from an already-opened `File` and parsed `DopSourceInfo`
+    /// (zero extra `File::open` or header re-parsing).
+    /// Callers must verify `dop_pcm_sample_rate(source.dsd_sample_rate).is_ok()` beforehand.
+    pub fn from_source_with_file(source: DopSourceInfo, file: File) -> Self {
+        Self::from_source_with_reader(source, DsdSourceReader::File(file))
     }
 
     /// Construct from already-parsed `DopSourceInfo`.
@@ -1270,7 +1373,7 @@ pub fn build_native_uac32_silence_frames(channels: u16, frame_count: usize) -> V
 #[derive(Debug)]
 pub struct DsdNativeUac32Stream {
     source: DopSourceInfo,
-    file: File,
+    file: DsdSourceReader,
     current_frame: u64,
     total_frames: u64,
     uac32_sample_rate: u32,
@@ -1285,12 +1388,15 @@ pub struct DsdNativeUac32Stream {
 impl DsdNativeUac32Stream {
     /// Open a `.dsf` or uncompressed `.dff` file for native 32-bit MSB-first UAC2 DSD streaming.
     pub fn open(path: &Path) -> AppResult<Self> {
-        let (file, source) = open_and_parse_dsd_source(path)?;
-        Self::from_source_with_file(source, file)
+        let (reader, source) = open_and_parse_dsd_source_reader(path)?;
+        Self::from_source_with_reader(source, reader)
     }
 
-    /// Construct directly from an already-opened `File` and parsed `DopSourceInfo`.
-    pub fn from_source_with_file(source: DopSourceInfo, file: File) -> AppResult<Self> {
+    /// Construct directly from an already-opened `DsdSourceReader` and parsed `DopSourceInfo`.
+    pub fn from_source_with_reader(
+        source: DopSourceInfo,
+        reader: DsdSourceReader,
+    ) -> AppResult<Self> {
         if source.dsd_sample_rate < 32 || source.dsd_sample_rate % 32 != 0 {
             return Err(AppError::InvalidInput(format!(
                 "Unsupported DSD sample rate for UAC2 DSD_U32_BE: {} Hz (must be divisible by 32)",
@@ -1306,7 +1412,7 @@ impl DsdNativeUac32Stream {
         };
         Ok(Self {
             source,
-            file,
+            file: reader,
             current_frame: 0,
             total_frames,
             uac32_sample_rate,
@@ -1317,6 +1423,11 @@ impl DsdNativeUac32Stream {
             peak_meter: ReadOnlyPdmPeakMeter::default(),
             last_peaks_dbfs: (-96.0, -96.0),
         })
+    }
+
+    /// Construct directly from an already-opened `File` and parsed `DopSourceInfo`.
+    pub fn from_source_with_file(source: DopSourceInfo, file: File) -> AppResult<Self> {
+        Self::from_source_with_reader(source, DsdSourceReader::File(file))
     }
 
     /// Construct from already-parsed `DopSourceInfo`.
@@ -1964,7 +2075,7 @@ impl DsdFir64Filter {
 #[derive(Debug)]
 pub struct DsdPcmDirectStream {
     source: DopSourceInfo,
-    file: File,
+    file: DsdSourceReader,
     fir: DsdFir64Filter,
     current_pcm_frame: u64,
     total_pcm_frames: u64,
@@ -1979,17 +2090,16 @@ pub struct DsdPcmDirectStream {
 
 impl DsdPcmDirectStream {
     /// Open a `.dsf` or uncompressed `.dff` file for linear-phase FIR DSD->PCM32 streaming
-    /// with a single `File::open` and single header parse.
+    /// with a single open and single header parse (supports active progressive streams).
     pub fn open(path: &Path, target_pcm_rate: u32) -> AppResult<Self> {
-        let (file, source) = open_and_parse_dsd_source(path)?;
-        Self::from_source_with_file(source, file, target_pcm_rate)
+        let (reader, source) = open_and_parse_dsd_source_reader(path)?;
+        Self::from_source_with_reader(source, reader, target_pcm_rate)
     }
 
-    /// Construct directly from an already-opened `File` and parsed `DopSourceInfo`
-    /// (zero extra `File::open` or header re-parsing).
-    pub fn from_source_with_file(
+    /// Construct directly from an already-opened `DsdSourceReader` and parsed `DopSourceInfo`.
+    pub fn from_source_with_reader(
         source: DopSourceInfo,
-        file: File,
+        reader: DsdSourceReader,
         target_pcm_rate: u32,
     ) -> AppResult<Self> {
         let fir = DsdFir64Filter::new(
@@ -2001,7 +2111,7 @@ impl DsdPcmDirectStream {
         let total_pcm_frames = source.valid_bytes_per_channel.div_ceil(dec_bytes);
         Ok(Self {
             source,
-            file,
+            file: reader,
             fir,
             current_pcm_frame: 0,
             total_pcm_frames,
@@ -2013,6 +2123,16 @@ impl DsdPcmDirectStream {
             dff_raw_buf: Vec::new(),
             last_peaks_dbfs: (-96.0, -96.0),
         })
+    }
+
+    /// Construct directly from an already-opened `File` and parsed `DopSourceInfo`
+    /// (zero extra `File::open` or header re-parsing).
+    pub fn from_source_with_file(
+        source: DopSourceInfo,
+        file: File,
+        target_pcm_rate: u32,
+    ) -> AppResult<Self> {
+        Self::from_source_with_reader(source, DsdSourceReader::File(file), target_pcm_rate)
     }
 
     pub fn from_source(source: DopSourceInfo, target_pcm_rate: u32) -> AppResult<Self> {

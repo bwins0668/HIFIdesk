@@ -33,6 +33,7 @@ pub mod ab_compare;
 pub mod cue;
 pub mod cue_splitter;
 pub mod decoder;
+pub mod dff_to_dsf;
 pub mod dop_stream;
 pub mod full_dedup;
 pub mod gapless_cue;
@@ -65,6 +66,11 @@ pub use cue_splitter::{
     CueSplitProgressEvent, CueSplitResult, CueSplitTrackItem,
 };
 pub use decoder::{AudioDecoder, DecoderOpenOptions, DecoderSpec, OutputSampleFormat};
+pub use dff_to_dsf::{
+    convert_dff_to_dsf, inspect_dff_source, DffRemuxControl, DffRemuxPreview,
+    DffRemuxProgressEvent, DffRemuxResult, DffRemuxTrackItem, DffRemuxTrackResult,
+    DFF_REMUX_PROGRESS_EVENT,
+};
 pub use dop_stream::{
     build_dop_silence_frames, dop_marker_for_frame, dop_pcm_sample_rate, dsd_tier_label,
     parse_dsd_source, should_engage_dop, DopDirectStream, DopPackingFormat, DopSourceInfo,

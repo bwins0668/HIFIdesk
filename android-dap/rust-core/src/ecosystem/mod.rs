@@ -24,16 +24,17 @@ pub use file_manager::{
     STORAGE_TRANSFER_PROGRESS_EVENT,
 };
 pub use lan_sync::{
-    detect_local_ipv4, sanitize_relative_sync_path, AutoScanCallback, LanAlbumImportedEvent,
-    LanDiffRequest, LanDiffResponse, LanSyncServer, LanSyncStatusSnapshot,
-    DEFAULT_ALBUM_SCAN_DEBOUNCE_MS, DEFAULT_LAN_DISCOVERY_UDP_PORT, DEFAULT_LAN_SYNC_PORT,
-    DISCOVER_PROBE_MAGIC, DISCOVER_REPLY_MAGIC, LAN_PROTOCOL_VERSION,
-    LIBRARY_FAVORITES_SYNCED_EVENT, LIBRARY_LAN_IMPORTED_EVENT, LIBRARY_PLAYLISTS_SYNCED_EVENT,
+    detect_local_ipv4, sanitize_relative_sync_path, AutoScanCallback, HandoffRequestWire,
+    HandoffTrackWire, LanAlbumImportedEvent, LanDiffRequest, LanDiffResponse, LanHandoffBridge,
+    LanSyncServer, LanSyncStatusSnapshot, NowPlayingWireSnapshot, DEFAULT_ALBUM_SCAN_DEBOUNCE_MS,
+    DEFAULT_LAN_DISCOVERY_UDP_PORT, DEFAULT_LAN_SYNC_PORT, DISCOVER_PROBE_MAGIC,
+    DISCOVER_REPLY_MAGIC, LAN_PROTOCOL_VERSION, LIBRARY_FAVORITES_SYNCED_EVENT,
+    LIBRARY_LAN_IMPORTED_EVENT, LIBRARY_PLAYLISTS_SYNCED_EVENT, PLAYBACK_HANDOFF_RECEIVED_EVENT,
 };
 pub use pc_home_client::{
     PcDiscoveredHost, PcDownloadAlbumResult, PcHomeLibraryClient, PcLibrarySnapshot,
-    PcRemoteAlbum, PcRemoteAlbumDetail, PcRemoteTrack, PcSavedPairing, PC_BEACON_MAGIC,
-    PC_DEFAULT_HTTP_PORT, PC_DISCOVERY_UDP_PORT, PC_DISCOVER_PROBE_MAGIC,
+    PcRemoteAlbum, PcRemoteAlbumDetail, PcRemotePlaylist, PcRemoteTrack, PcSavedPairing,
+    PC_BEACON_MAGIC, PC_DEFAULT_HTTP_PORT, PC_DISCOVERY_UDP_PORT, PC_DISCOVER_PROBE_MAGIC,
     PC_LIBRARY_DOWNLOAD_PROGRESS_EVENT, PC_PAIRING_SECRET_KEY,
 };
 pub use updater::{

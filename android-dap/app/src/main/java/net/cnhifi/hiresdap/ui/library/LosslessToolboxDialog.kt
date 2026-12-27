@@ -74,6 +74,9 @@ import net.cnhifi.hiresdap.state.AppViewModel
 import net.cnhifi.hiresdap.state.CueSplitPreview
 import net.cnhifi.hiresdap.state.CueSplitResult
 import net.cnhifi.hiresdap.state.CueSplitTrackItem
+import net.cnhifi.hiresdap.state.DffRemuxPreview
+import net.cnhifi.hiresdap.state.DffRemuxResult
+import net.cnhifi.hiresdap.state.DffRemuxTrackItem
 import net.cnhifi.hiresdap.state.DualStorageVolume
 import net.cnhifi.hiresdap.state.LibraryUiState
 import net.cnhifi.hiresdap.state.SacdExportResult
@@ -121,12 +124,16 @@ private data class ToolboxStaticState(
     val selectedAlbumFolderPath: String = "",
     val detectedCuePath: String = "",
     val detectedIsoPath: String = "",
+    val detectedDffPath: String = "",
     val cueSplitPreview: CueSplitPreview? = null,
     val lastCueSplitResult: CueSplitResult? = null,
     val sacdIsoInfo: SacdIsoInfo? = null,
     val lastSacdExportResult: SacdExportResult? = null,
+    val dffRemuxPreview: DffRemuxPreview? = null,
+    val lastDffRemuxResult: DffRemuxResult? = null,
     val cueRunning: Boolean = false,
     val sacdRunning: Boolean = false,
+    val dffRunning: Boolean = false,
 )
 
 private fun LibraryUiState.toToolboxStaticState(): ToolboxStaticState {
@@ -145,18 +152,28 @@ private fun LibraryUiState.toToolboxStaticState(): ToolboxStaticState {
             }
             ?.let { track -> normalizeSacdIsoPath(track.filePath) }
             .orEmpty()
+    val detectedDff = dffRemuxPreview?.inputPath?.takeIf { it.isNotBlank() }
+        ?: dffRemuxProgress.inputPath.takeIf { it.isNotBlank() }
+        ?: selectedAlbumTracks
+            .firstOrNull { it.filePath.endsWith(".dff", ignoreCase = true) }
+            ?.let { selectedAlbum?.folderPath?.takeIf { f -> f.isNotBlank() } ?: it.filePath }
+            .orEmpty()
     return ToolboxStaticState(
         toolboxOpen = toolboxOpen,
         toolboxMode = toolboxMode,
         selectedAlbumFolderPath = selectedAlbum?.folderPath.orEmpty(),
         detectedCuePath = detectedCue,
         detectedIsoPath = detectedIso,
+        detectedDffPath = detectedDff,
         cueSplitPreview = cueSplitPreview,
         lastCueSplitResult = lastCueSplitResult,
         sacdIsoInfo = sacdIsoInfo,
         lastSacdExportResult = lastSacdExportResult,
+        dffRemuxPreview = dffRemuxPreview,
+        lastDffRemuxResult = lastDffRemuxResult,
         cueRunning = cueSplitProgress.running,
         sacdRunning = sacdExportProgress.running,
+        dffRunning = dffRemuxProgress.running,
     )
 }
 
@@ -204,6 +221,8 @@ fun LosslessToolboxDialog(
         onExecuteCueSplit = viewModel::splitCueAlbum,
         onInspectSacdIso = viewModel::inspectSacdIso,
         onExecuteSacdExtract = viewModel::extractSacdIso,
+        onInspectDffRemux = viewModel::inspectDffRemux,
+        onExecuteDffRemux = viewModel::executeDffToDsfRemux,
         onRefreshLibrary = viewModel::refreshAlbums,
         cueProgressCard = { fallbackTotalTracks ->
             CueSplitProgressLeafCard(
@@ -219,7 +238,42 @@ fun LosslessToolboxDialog(
                 onCancel = viewModel::cancelSacdExtract,
             )
         },
+        dffProgressCard = { fallbackTotalTracks ->
+            DffRemuxProgressLeafCard(
+                viewModel = viewModel,
+                fallbackTotalTracks = fallbackTotalTracks,
+                onCancel = viewModel::cancelDffToDsfRemux,
+            )
+        },
     )
+}
+
+@Composable
+private fun DffRemuxProgressLeafCard(
+    viewModel: AppViewModel,
+    fallbackTotalTracks: Int,
+    onCancel: () -> Unit,
+) {
+    val initialProgress = remember(viewModel) { viewModel.libraryState.value.dffRemuxProgress }
+    val progress by remember(viewModel) {
+        viewModel.libraryState
+            .map { it.dffRemuxProgress }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = initialProgress)
+
+    if (!progress.running) return
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        ToolboxProgressCard(
+            title = progress.message.ifBlank { "正在 1-bit 无损封装 DSF..." },
+            currentTrack = progress.currentTrack.ifBlank { "保持 1-bit 采样位精确直通" },
+            done = progress.tracksDone,
+            total = progress.tracksTotal.takeIf { it > 0 } ?: fallbackTotalTracks,
+            ratio = resolveSafeProgress(progress.progress, progress.tracksDone, progress.tracksTotal),
+            onCancel = onCancel,
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+    }
 }
 
 @Composable
@@ -293,14 +347,18 @@ private fun LosslessToolboxDialogContent(
     onExecuteCueSplit: (cuePath: String, outputDir: String?) -> Unit,
     onInspectSacdIso: (isoPath: String) -> Unit,
     onExecuteSacdExtract: (isoPath: String, outputDir: String?) -> Unit,
+    onInspectDffRemux: (inputPath: String) -> Unit,
+    onExecuteDffRemux: (inputPath: String, outputDir: String?) -> Unit,
     onRefreshLibrary: () -> Unit,
     cueProgressCard: @Composable (fallbackTotalTracks: Int) -> Unit,
     sacdProgressCard: @Composable (fallbackTotalTracks: Int) -> Unit,
+    dffProgressCard: @Composable (fallbackTotalTracks: Int) -> Unit,
     storageVolumes: List<DualStorageVolume> = emptyList(),
     onProbeMountedRoots: () -> List<String> = { emptyList() },
 ) {
     val isSacdMode = state.toolboxMode.equals("sacd", ignoreCase = true)
-    val isBusy = state.cueRunning || state.sacdRunning
+    val isDffMode = state.toolboxMode.equals("dff", ignoreCase = true)
+    val isBusy = state.cueRunning || state.sacdRunning || state.dffRunning
 
     var cuePathInput by remember { mutableStateOf(state.detectedCuePath) }
     var cueOutputDir by remember { mutableStateOf(state.cueSplitPreview?.defaultOutputDir.orEmpty()) }
@@ -308,6 +366,9 @@ private fun LosslessToolboxDialogContent(
     var isoPathInput by remember { mutableStateOf(state.detectedIsoPath) }
     var isoOutputDir by remember { mutableStateOf("") }
     var isoOutputExpanded by remember { mutableStateOf(false) }
+    var dffPathInput by remember { mutableStateOf(state.detectedDffPath) }
+    var dffOutputDir by remember { mutableStateOf(state.dffRemuxPreview?.outputDir.orEmpty()) }
+    var dffOutputExpanded by remember { mutableStateOf(false) }
     var showFileBrowser by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.detectedCuePath) {
@@ -320,6 +381,11 @@ private fun LosslessToolboxDialogContent(
             isoPathInput = state.detectedIsoPath
         }
     }
+    LaunchedEffect(state.detectedDffPath) {
+        if (state.detectedDffPath.isNotBlank() && state.detectedDffPath != dffPathInput) {
+            dffPathInput = state.detectedDffPath
+        }
+    }
     LaunchedEffect(state.cueSplitPreview?.cuePath, state.cueSplitPreview?.defaultOutputDir) {
         state.cueSplitPreview?.let { preview ->
             if (preview.cuePath.isNotBlank()) cuePathInput = preview.cuePath
@@ -329,6 +395,12 @@ private fun LosslessToolboxDialogContent(
     LaunchedEffect(state.sacdIsoInfo?.isoPath) {
         state.sacdIsoInfo?.let { info ->
             if (info.isoPath.isNotBlank()) isoPathInput = info.isoPath
+        }
+    }
+    LaunchedEffect(state.dffRemuxPreview?.inputPath, state.dffRemuxPreview?.outputDir) {
+        state.dffRemuxPreview?.let { preview ->
+            if (preview.inputPath.isNotBlank()) dffPathInput = preview.inputPath
+            if (preview.outputDir.isNotBlank()) dffOutputDir = preview.outputDir
         }
     }
 
@@ -440,7 +512,7 @@ private fun LosslessToolboxDialogContent(
                     ) {
                         ToolboxModePill(
                             label = "CUE 分轨",
-                            selected = !isSacdMode,
+                            selected = !isSacdMode && !isDffMode,
                             enabled = !isBusy,
                             onClick = { onSwitchMode("cue") },
                             modifier = Modifier.weight(1f),
@@ -452,6 +524,13 @@ private fun LosslessToolboxDialogContent(
                             onClick = { onSwitchMode("sacd") },
                             modifier = Modifier.weight(1f),
                         )
+                        ToolboxModePill(
+                            label = "DFF 转 DSF",
+                            selected = isDffMode,
+                            enabled = !isBusy,
+                            onClick = { onSwitchMode("dff") },
+                            modifier = Modifier.weight(1f),
+                        )
                     }
                 }
 
@@ -459,27 +538,40 @@ private fun LosslessToolboxDialogContent(
 
                 if (showFileBrowser) {
                     ToolboxStorageBrowserBody(
-                        isSacdMode = isSacdMode,
-                        initialSeedPath = if (isSacdMode) {
-                            isoPathInput.ifBlank { state.selectedAlbumFolderPath }
-                        } else {
-                            cuePathInput.ifBlank { state.selectedAlbumFolderPath }
+                        preferredExt = when {
+                            isDffMode -> "dff"
+                            isSacdMode -> "iso"
+                            else -> "cue"
+                        },
+                        initialSeedPath = when {
+                            isDffMode -> dffPathInput.ifBlank { state.selectedAlbumFolderPath }
+                            isSacdMode -> isoPathInput.ifBlank { state.selectedAlbumFolderPath }
+                            else -> cuePathInput.ifBlank { state.selectedAlbumFolderPath }
                         },
                         storageVolumes = storageVolumes,
                         onProbeMountedRoots = onProbeMountedRoots,
                         onCloseBrowser = { showFileBrowser = false },
                         onFilePicked = { pickedFile ->
                             showFileBrowser = false
-                            if (pickedFile.extension.equals("iso", ignoreCase = true)) {
-                                isoPathInput = pickedFile.path
-                                isoOutputDir = ""
-                                if (!isSacdMode) onSwitchMode("sacd")
-                                onInspectSacdIso(pickedFile.path)
-                            } else {
-                                cuePathInput = pickedFile.path
-                                cueOutputDir = ""
-                                if (isSacdMode) onSwitchMode("cue")
-                                onPreviewCue(pickedFile.path)
+                            when {
+                                pickedFile.extension.equals("dff", ignoreCase = true) || pickedFile.isDir -> {
+                                    dffPathInput = pickedFile.path
+                                    dffOutputDir = ""
+                                    if (!isDffMode) onSwitchMode("dff")
+                                    onInspectDffRemux(pickedFile.path)
+                                }
+                                pickedFile.extension.equals("iso", ignoreCase = true) -> {
+                                    isoPathInput = pickedFile.path
+                                    isoOutputDir = ""
+                                    if (!isSacdMode) onSwitchMode("sacd")
+                                    onInspectSacdIso(pickedFile.path)
+                                }
+                                else -> {
+                                    cuePathInput = pickedFile.path
+                                    cueOutputDir = ""
+                                    if (isSacdMode || isDffMode) onSwitchMode("cue")
+                                    onPreviewCue(pickedFile.path)
+                                }
                             }
                         },
                         modifier = Modifier
@@ -494,7 +586,7 @@ private fun LosslessToolboxDialogContent(
                             .weight(1f, fill = false),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     ) {
-                        if (!isSacdMode) {
+                        if (!isSacdMode && !isDffMode) {
                             val preview = state.cueSplitPreview
                             item(key = "cue_controls", contentType = "controls") {
                                 ToolboxSourceControls(
@@ -561,7 +653,7 @@ private fun LosslessToolboxDialogContent(
                                     )
                                 }
                             }
-                        } else {
+                        } else if (isSacdMode) {
                             val info = state.sacdIsoInfo
                             item(key = "sacd_controls", contentType = "controls") {
                                 ToolboxSourceControls(
@@ -627,6 +719,76 @@ private fun LosslessToolboxDialogContent(
                                     )
                                 }
                             }
+                        } else if (isDffMode) {
+                            val dffPreview = state.dffRemuxPreview
+                            item(key = "dff_controls", contentType = "controls") {
+                                ToolboxSourceControls(
+                                    pathValue = dffPathInput,
+                                    onPathChange = { dffPathInput = it },
+                                    pathPlaceholder = "请选择或输入 .dff 文件或专辑目录",
+                                    parseLabel = "解析",
+                                    outputDirValue = dffOutputDir,
+                                    onOutputDirChange = { dffOutputDir = it },
+                                    outputPlaceholder = dffPreview?.outputDir?.ifBlank { "默认输出至同级 [DSF] 目录" }
+                                        ?: "默认输出至同级 [DSF] 目录",
+                                    outputExpanded = dffOutputExpanded,
+                                    onToggleOutputExpanded = { dffOutputExpanded = !dffOutputExpanded },
+                                    enabled = !state.dffRunning,
+                                    canParse = !state.dffRunning && dffPathInput.isNotBlank(),
+                                    onOpenFileBrowser = { if (!isBusy) showFileBrowser = true },
+                                    onParse = {
+                                        val trimmed = dffPathInput.trim()
+                                        if (trimmed.isNotEmpty()) onInspectDffRemux(trimmed)
+                                    },
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                            }
+
+                            if (state.dffRunning) {
+                                item(key = "dff_progress", contentType = "progress_card") {
+                                    dffProgressCard(dffPreview?.tracks?.size ?: 0)
+                                }
+                            }
+
+                            val lastDffResult = state.lastDffRemuxResult
+                            if (!state.dffRunning && lastDffResult != null && lastDffResult.tracksConverted > 0) {
+                                item(key = "dff_done", contentType = "done_card") {
+                                    val verifyTag = if (lastDffResult.allVerifiedBitExact) "1-bit 采样流校验一致" else "封装完成"
+                                    val hashTail = lastDffResult.tracks.firstOrNull()?.bitstreamHashHex?.take(12).orEmpty()
+                                    val coverTag = if (lastDffResult.coverEmbedded) " · 已内嵌封面" else ""
+                                    ToolboxDoneCard(
+                                        summary = "已封装 ${lastDffResult.tracksConverted} 首 .dsf（${formatBytesSize(lastDffResult.totalBytesWritten)}）· $verifyTag${if (hashTail.isNotBlank()) " ($hashTail)" else ""}$coverTag",
+                                        outputDir = lastDffResult.outputDir,
+                                        onRefreshLibrary = onRefreshLibrary,
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                }
+                            }
+
+                            if (dffPreview != null) {
+                                item(key = "dff_preview_header", contentType = "preview_header") {
+                                    DffPreviewHeaderCard(preview = dffPreview)
+                                }
+                                itemsIndexed(
+                                    items = dffPreview.tracks,
+                                    key = { idx, tr -> "dff_${tr.trackNo}_$idx" },
+                                    contentType = { _, _ -> "dff_track" },
+                                ) { idx, tr ->
+                                    DffPreviewTrackRow(
+                                        track = tr,
+                                        isLast = idx == dffPreview.tracks.lastIndex,
+                                    )
+                                }
+                            } else if (!state.dffRunning) {
+                                item(key = "dff_empty_hint", contentType = "empty_hint") {
+                                    ToolboxEmptyHintCard(
+                                        icon = Icons.Rounded.Album,
+                                        text = "选择单个 .dff 或整张 .dff 专辑目录，无损重封装为 4096 字节块 Sony .dsf（支持内嵌封面与标签并强制校验 1-bit 采样流一致）。",
+                                        enabled = !isBusy,
+                                        onClick = { if (!isBusy) showFileBrowser = true },
+                                    )
+                                }
+                            }
                         }
                     }
 
@@ -664,10 +826,10 @@ private fun LosslessToolboxDialogContent(
                             }
                         }
 
-                        val canExecute = if (!isSacdMode) {
-                            !isBusy && cuePathInput.isNotBlank()
-                        } else {
-                            !isBusy && isoPathInput.isNotBlank()
+                        val canExecute = when {
+                            isDffMode -> !isBusy && dffPathInput.isNotBlank()
+                            isSacdMode -> !isBusy && isoPathInput.isNotBlank()
+                            else -> !isBusy && cuePathInput.isNotBlank()
                         }
                         Surface(
                             modifier = Modifier
@@ -675,15 +837,18 @@ private fun LosslessToolboxDialogContent(
                                 .heightIn(min = 44.dp)
                                 .clip(RoundedCornerShape(9.dp))
                                 .clickable(enabled = canExecute) {
-                                    if (!isSacdMode) {
-                                        onExecuteCueSplit(
-                                            cuePathInput.trim(),
-                                            cueOutputDir.trim().ifBlank { null },
+                                    when {
+                                        isDffMode -> onExecuteDffRemux(
+                                            dffPathInput.trim(),
+                                            dffOutputDir.trim().ifBlank { null },
                                         )
-                                    } else {
-                                        onExecuteSacdExtract(
+                                        isSacdMode -> onExecuteSacdExtract(
                                             isoPathInput.trim(),
                                             isoOutputDir.trim().ifBlank { null },
+                                        )
+                                        else -> onExecuteCueSplit(
+                                            cuePathInput.trim(),
+                                            cueOutputDir.trim().ifBlank { null },
                                         )
                                     }
                                 },
@@ -699,8 +864,10 @@ private fun LosslessToolboxDialogContent(
                                     text = when {
                                         state.cueRunning -> "分轨执行中..."
                                         state.sacdRunning -> "DSF 提取中..."
-                                        !isSacdMode -> "开始分轨"
-                                        else -> "开始提取 DSF"
+                                        state.dffRunning -> "1-bit 封装中..."
+                                        isDffMode -> "开始封装 DSF"
+                                        isSacdMode -> "开始提取 DSF"
+                                        else -> "开始分轨"
                                     },
                                     color = if (canExecute) DapColors.bg else DapColors.textMuted,
                                     fontSize = 13.sp,
@@ -720,7 +887,7 @@ private fun LosslessToolboxDialogContent(
 
 @Composable
 private fun ToolboxStorageBrowserBody(
-    isSacdMode: Boolean,
+    preferredExt: String,
     initialSeedPath: String,
     storageVolumes: List<DualStorageVolume>,
     onProbeMountedRoots: () -> List<String>,
@@ -751,7 +918,7 @@ private fun ToolboxStorageBrowserBody(
     }
 
     // Walk directory on Dispatchers.IO whenever currentDir changes
-    LaunchedEffect(currentDir, rootShortcuts, isSacdMode) {
+    LaunchedEffect(currentDir, rootShortcuts, preferredExt) {
         val targetPath = currentDir.trim()
         if (targetPath.isEmpty()) return@LaunchedEffect
         loading = true
@@ -760,7 +927,7 @@ private fun ToolboxStorageBrowserBody(
             walkDirectoryForCueAndIso(
                 dirPath = targetPath,
                 roots = rootShortcuts.map { it.path },
-                preferIsoFirst = isSacdMode,
+                preferredExt = preferredExt,
             )
         }
         parentDir = result.parentPath
@@ -914,10 +1081,40 @@ private fun ToolboxStorageBrowserBody(
             CompactInputBox(
                 value = filterQuery,
                 onValueChange = { filterQuery = it },
-                placeholder = "过滤当前目录文件夹 / .cue / .iso",
+                placeholder = "过滤当前目录文件夹 / .cue / .iso / .dff",
                 leadingIcon = Icons.Rounded.Search,
                 imeAction = ImeAction.Search,
             )
+            if (preferredExt == "dff" && currentDir.isNotBlank() && entries.any { !it.isDir && it.extension == "dff" }) {
+                Surface(
+                    onClick = {
+                        onFilePicked(
+                            ToolboxFsEntry(
+                                name = File(currentDir).name.ifBlank { "DFF" },
+                                path = currentDir,
+                                isDir = true,
+                                extension = "dff",
+                                sizeBytes = 0L,
+                            ),
+                        )
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 40.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    color = DapColors.goldMuted,
+                    border = BorderStroke(0.75.dp, DapColors.gold.copy(alpha = 0.55f)),
+                ) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 8.dp)) {
+                        Text(
+                            text = "整目录封装当前专辑 (${entries.count { !it.isDir && it.extension == "dff" }} 首 .dff)",
+                            color = DapColors.gold,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
         }
 
         HorizontalDivider(thickness = 0.5.dp, color = DapColors.borderSubtle)
@@ -984,7 +1181,7 @@ private fun ToolboxStorageBrowserBody(
                             text = if (filterQuery.isNotBlank()) {
                                 "未匹配到包含「${filterQuery.trim()}」的目录或镜像"
                             } else {
-                                "当前目录下无子文件夹或 .cue / .iso 镜像文件"
+                                "当前目录下无子文件夹或 .cue / .iso / .dff 文件"
                             },
                             color = DapColors.textMuted,
                             fontSize = 12.sp,
@@ -1002,11 +1199,7 @@ private fun ToolboxStorageBrowserBody(
                         ) { item ->
                             ToolboxBrowserRow(
                                 entry = item,
-                                isTargetHighlight = if (isSacdMode) {
-                                    item.extension.equals("iso", ignoreCase = true)
-                                } else {
-                                    item.extension.equals("cue", ignoreCase = true)
-                                },
+                                isTargetHighlight = item.extension.equals(preferredExt, ignoreCase = true),
                                 onClick = {
                                     if (item.isDir) {
                                         filterQuery = ""
@@ -1413,6 +1606,128 @@ private fun CuePreviewTrackRow(
                 )
                 Text(
                     text = "${formatDurationClock(track.startSecs)} - ${formatDurationClock(track.endSecs)}",
+                    color = DapColors.textMuted,
+                    style = DapTypography.tabularClock.copy(fontSize = 11.sp),
+                )
+            }
+            Text(
+                text = formatDurationClock(track.durationSecs),
+                color = DapColors.textSecondary,
+                style = DapTypography.tabularClock,
+            )
+        }
+        if (!isLast) {
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = DapColors.borderSubtle,
+                modifier = Modifier.padding(horizontal = 10.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun DffPreviewHeaderCard(
+    preview: DffRemuxPreview,
+) {
+    val hasTracks = preview.tracks.isNotEmpty()
+    val headerShape = if (hasTracks) {
+        RoundedCornerShape(topStart = 9.dp, topEnd = 9.dp)
+    } else {
+        RoundedCornerShape(9.dp)
+    }
+    val tier = preview.tracks.firstOrNull()?.dsdTier ?: "DSD"
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(headerShape)
+            .background(DapColors.bg),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = preview.albumTitle.ifBlank { "DFF 专辑重封装" },
+                        color = DapColors.textPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = buildString {
+                            append("${preview.tracks.size} 首 .dff · ${formatBytesSize(preview.totalSourceBytes)}")
+                            append(if (preview.hasCover) " · 自动内嵌封面" else " · 无同目录封面")
+                        },
+                        color = DapColors.textSecondary,
+                        fontSize = 11.sp,
+                        style = DapTypography.tabularClock.copy(fontSize = 11.sp),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                SpecBadgePill(
+                    text = tier,
+                    tone = BadgeTone.GOLD,
+                    compact = true,
+                )
+            }
+        }
+        if (hasTracks) {
+            HorizontalDivider(thickness = 0.5.dp, color = DapColors.borderSubtle)
+        }
+    }
+}
+
+@Composable
+private fun DffPreviewTrackRow(
+    track: DffRemuxTrackItem,
+    isLast: Boolean,
+) {
+    val rowShape = if (isLast) {
+        RoundedCornerShape(bottomStart = 9.dp, bottomEnd = 9.dp)
+    } else {
+        RoundedCornerShape(0.dp)
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(rowShape)
+            .background(DapColors.bg),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            Text(
+                text = String.format(Locale.US, "%02d", track.trackNo),
+                color = DapColors.gold,
+                style = DapTypography.tabularClock,
+                modifier = Modifier.width(20.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = track.title.ifBlank { track.fileName },
+                    color = DapColors.textPrimary,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${track.dsdTier} · ${track.channels}ch · ${formatBytesSize(track.sizeBytes)}",
                     color = DapColors.textMuted,
                     style = DapTypography.tabularClock.copy(fontSize = 11.sp),
                 )
@@ -2168,7 +2483,7 @@ private fun naturalCompareNames(a: String, b: String): Int {
 private fun walkDirectoryForCueAndIso(
     dirPath: String,
     roots: List<String>,
-    preferIsoFirst: Boolean,
+    preferredExt: String,
 ): DirectoryWalkResult {
     val cleanDir = dirPath.trim().replace('\\', '/').trimEnd('/').ifEmpty { "/" }
     val dir = File(cleanDir)
@@ -2258,7 +2573,7 @@ private fun walkDirectoryForCueAndIso(
             )
         } else if (child.isFile) {
             val ext = child.extension.lowercase(Locale.US)
-            if (ext == "cue" || ext == "iso") {
+            if (ext == "cue" || ext == "iso" || ext == "dff") {
                 files.add(
                     ToolboxFsEntry(
                         name = name,
@@ -2272,9 +2587,7 @@ private fun walkDirectoryForCueAndIso(
         }
     }
 
-    // Put target image files (.cue / .iso) in the current album directory right at top so user doesn't
-    // have to scroll past subfolders, followed by music-first naturally sorted subfolders.
-    val preferredExt = if (preferIsoFirst) "iso" else "cue"
+    // Put target image/DSD files (.cue / .iso / .dff) right at top, sorted by active tool preference.
     files.sortWith { a, b ->
         val prefCmp = (b.extension == preferredExt).compareTo(a.extension == preferredExt)
         if (prefCmp != 0) prefCmp else naturalCompareNames(a.name, b.name)

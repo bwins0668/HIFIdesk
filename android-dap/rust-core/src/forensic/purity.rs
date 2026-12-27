@@ -13,6 +13,8 @@
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::probe::Probe;
@@ -28,8 +30,35 @@ use symphonia::core::units::Time;
 use crate::audio::sacd_iso::{inspect_sacd_iso, is_sacd_iso_file};
 use crate::error::{AppError, AppResult};
 use crate::forensic::spectrum_fft;
-pub use crate::models::MasterPurityReport;
-use crate::models::UltrasonicSpectrumReport;
+pub use crate::models::{AlbumDrProgressEvent, AlbumDrReport, AlbumDrTrackRow, MasterPurityReport};
+use crate::models::{LocalAlbum, LocalTrack, UltrasonicSpectrumReport};
+
+/// Canonical event topic emitted during offline Album DR acoustic measurement.
+pub const ALBUM_DR_PROGRESS_EVENT: &str = "forensic:album-dr-progress";
+
+/// Cooperative cancellation token for multi-track offline Album DR acoustic measurement.
+#[derive(Clone, Default)]
+pub struct AlbumDrControl {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl AlbumDrControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&self) {
+        self.cancelled.store(false, Ordering::SeqCst);
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
 
 const FULL_SCAN_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SAMPLE_WINDOWS: usize = 48;
@@ -3890,6 +3919,262 @@ pub fn inspect_track_purity_with_cue(
     }
 
     Ok(report)
+}
+
+fn format_dr_duration_clock(secs: f64) -> String {
+    let total = if secs.is_finite() && secs > 0.0 {
+        secs.round() as u64
+    } else {
+        0
+    };
+    let mins = total / 60;
+    let rem = total % 60;
+    format!("{mins:02}:{rem:02}")
+}
+
+/// Format a classic monospace `DR_Report.txt` acoustic archive string (strictly read-only,
+/// zero ReplayGain or playback DSP intervention).
+pub fn build_album_dr_report_txt(
+    album_title: &str,
+    artist: &str,
+    format_summary: &str,
+    official_album_dr: u8,
+    tracks: &[AlbumDrTrackRow],
+) -> String {
+    let analyzed_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    let mut out = String::with_capacity(512 + tracks.len() * 96);
+    out.push_str("--------------------------------------------------------------------------------\n");
+    out.push_str("HiResDesk Offline Acoustic Archive\n");
+    out.push_str(&format!("Analyzed: {analyzed_at}\n"));
+    out.push_str(&format!("Artist  : {}\n", artist.trim()));
+    out.push_str(&format!("Album   : {}\n", album_title.trim()));
+    if !format_summary.trim().is_empty() {
+        out.push_str(&format!("Format  : {}\n", format_summary.trim()));
+    }
+    out.push_str("--------------------------------------------------------------------------------\n");
+    out.push_str("DR         Peak         RMS          Bits    Duration   Track\n");
+    out.push_str("--------------------------------------------------------------------------------\n");
+
+    for row in tracks {
+        let dr_col = row
+            .dr_value
+            .map(|d| format!("DR{d:<2}"))
+            .unwrap_or_else(|| "--  ".to_string());
+        let peak_col = row
+            .peak_dbfs
+            .map(|v| format!("{v:>6.2} dBFS"))
+            .unwrap_or_else(|| "    -- dBFS".to_string());
+        let rms_col = row
+            .rms_dbfs
+            .map(|v| format!("{v:>6.2} dBFS"))
+            .unwrap_or_else(|| "    -- dBFS".to_string());
+        let bits_col = if row.effective_bit_depth == 1 {
+            "1-bit ".to_string()
+        } else if row.effective_bit_depth > 0 {
+            format!("{:>2}-bit", row.effective_bit_depth)
+        } else {
+            "  --  ".to_string()
+        };
+        let dur_col = format_dr_duration_clock(row.duration_secs);
+        let prefix = if row.disc_no > 1 {
+            format!("D{}-{:02}", row.disc_no, row.track_no)
+        } else {
+            format!("{:02}", row.track_no)
+        };
+        out.push_str(&format!(
+            "{dr_col:<10} {peak_col:<12} {rms_col:<12} {bits_col:<7} {dur_col:<10} {prefix} - {}\n",
+            row.title.trim()
+        ));
+    }
+
+    out.push_str("--------------------------------------------------------------------------------\n");
+    out.push_str(&format!("Number of tracks : {}\n", tracks.len()));
+    if official_album_dr > 0 {
+        out.push_str(&format!("Official Album DR: DR{official_album_dr}\n"));
+    } else {
+        out.push_str("Official Album DR: --\n");
+    }
+    out.push_str("================================================================================\n");
+    out
+}
+
+/// Run bounded-RAM, cooperatively cancellable offline acoustic DR measurement across an entire
+/// local album (`DR`, `Peak dBFS`, `RMS dBFS`, effective bit depth, and `DR_Report.txt`).
+pub fn measure_album_dr<F>(
+    album: &LocalAlbum,
+    tracks: &[LocalTrack],
+    control: &AlbumDrControl,
+    mut on_progress: F,
+) -> AppResult<AlbumDrReport>
+where
+    F: FnMut(AlbumDrProgressEvent),
+{
+    let total_tracks = tracks.len() as u32;
+    let mut rows = Vec::with_capacity(tracks.len());
+    let mut cancelled = false;
+
+    on_progress(AlbumDrProgressEvent {
+        album_id: album.id.clone(),
+        done: 0,
+        total: total_tracks,
+        current_track: tracks.first().map(|t| t.title.clone()).unwrap_or_default(),
+        running: true,
+    });
+
+    for (idx, tr) in tracks.iter().enumerate() {
+        if control.is_cancelled() {
+            cancelled = true;
+            break;
+        }
+
+        let start_opt = if tr.start_secs > 0.0 || tr.end_secs.is_some() {
+            Some(tr.start_secs)
+        } else {
+            None
+        };
+        let inspected = inspect_track_purity_with_cue(
+            Path::new(&tr.file_path),
+            tr.cue_path.as_deref(),
+            start_opt,
+            tr.end_secs,
+        );
+
+        let row = match inspected {
+            Ok(rep) => AlbumDrTrackRow {
+                track_id: tr.id.clone(),
+                disc_no: tr.disc_no.max(1),
+                track_no: tr.track_no,
+                title: tr.title.clone(),
+                duration_secs: tr.duration_secs,
+                format: if rep.format.is_empty() {
+                    tr.format.clone()
+                } else {
+                    rep.format
+                },
+                sample_rate: if rep.sample_rate > 0 {
+                    rep.sample_rate
+                } else {
+                    tr.sample_rate
+                },
+                container_bit_depth: if rep.container_bit_depth > 0 {
+                    rep.container_bit_depth
+                } else {
+                    tr.bit_depth
+                },
+                effective_bit_depth: rep.effective_bit_depth,
+                dr_value: rep.dynamic_range_dr,
+                peak_dbfs: rep.peak_dbfs,
+                rms_dbfs: rep.rms_dbfs,
+                clipped_samples: rep.clipped_samples,
+            },
+            Err(_) => AlbumDrTrackRow {
+                track_id: tr.id.clone(),
+                disc_no: tr.disc_no.max(1),
+                track_no: tr.track_no,
+                title: tr.title.clone(),
+                duration_secs: tr.duration_secs,
+                format: tr.format.clone(),
+                sample_rate: tr.sample_rate,
+                container_bit_depth: tr.bit_depth,
+                effective_bit_depth: tr.bit_depth,
+                dr_value: None,
+                peak_dbfs: None,
+                rms_dbfs: None,
+                clipped_samples: 0,
+            },
+        };
+        rows.push(row);
+
+        on_progress(AlbumDrProgressEvent {
+            album_id: album.id.clone(),
+            done: (idx + 1) as u32,
+            total: total_tracks,
+            current_track: tr.title.clone(),
+            running: (idx + 1) < tracks.len(),
+        });
+    }
+
+    if cancelled {
+        on_progress(AlbumDrProgressEvent {
+            album_id: album.id.clone(),
+            done: rows.len() as u32,
+            total: total_tracks,
+            current_track: String::new(),
+            running: false,
+        });
+    }
+
+    let valid_drs: Vec<u8> = rows.iter().filter_map(|r| r.dr_value).collect();
+    let (mean_dr, official_album_dr, min_dr, max_dr) = if valid_drs.is_empty() {
+        (0.0, 0, 0, 0)
+    } else {
+        let sum: u64 = valid_drs.iter().map(|&d| d as u64).sum();
+        let mean = (sum as f64) / (valid_drs.len() as f64);
+        let official = mean.round().clamp(1.0, 24.0) as u8;
+        let min_v = *valid_drs.iter().min().unwrap_or(&0);
+        let max_v = *valid_drs.iter().max().unwrap_or(&0);
+        (round_2dp(mean), official, min_v, max_v)
+    };
+
+    let format_summary = if album.sample_rate >= 2_822_400 {
+        format!(
+            "{} · 1-bit / {:.2} MHz",
+            dsd_tier_label(album.sample_rate),
+            (album.sample_rate as f64) / 1_000_000.0
+        )
+    } else if album.sample_rate > 0 {
+        let rate_label = if album.sample_rate % 1000 == 0 {
+            format!("{} kHz", album.sample_rate / 1000)
+        } else {
+            format!("{:.1} kHz", (album.sample_rate as f64) / 1000.0)
+        };
+        format!("{}-bit / {rate_label} {}", album.bit_depth, album.format_badge)
+    } else {
+        album.format_badge.clone()
+    };
+
+    let report_text = build_album_dr_report_txt(
+        &album.title,
+        &album.artist,
+        &format_summary,
+        official_album_dr,
+        &rows,
+    );
+
+    Ok(AlbumDrReport {
+        album_id: album.id.clone(),
+        album_title: album.title.clone(),
+        artist: album.artist.clone(),
+        folder_path: album.folder_path.clone(),
+        format_summary,
+        official_album_dr,
+        mean_dr,
+        min_dr,
+        max_dr,
+        scanned_tracks: rows.len() as u32,
+        total_tracks,
+        cancelled,
+        tracks: rows,
+        report_text,
+    })
+}
+
+/// Export a formatted `DR_Report.txt` file into the album directory (or sibling directory when
+/// the album path points to a single `.iso` image file).
+pub fn export_album_dr_report_txt(album_folder: &Path, report_text: &str) -> AppResult<PathBuf> {
+    let target_dir = if album_folder.is_dir() {
+        album_folder.to_path_buf()
+    } else if let Some(parent) = album_folder.parent().filter(|p| p.is_dir()) {
+        parent.to_path_buf()
+    } else {
+        return Err(AppError::NotFound(format!(
+            "专辑目录不存在，无法导出 DR_Report.txt: {}",
+            album_folder.display()
+        )));
+    };
+    let dest = target_dir.join("DR_Report.txt");
+    fs::write(&dest, report_text.as_bytes())?;
+    Ok(dest)
 }
 
 #[cfg(test)]

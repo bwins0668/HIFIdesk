@@ -2093,10 +2093,26 @@ impl Database {
                 "cue" => {
                     where_sql.push_str(&format!(" AND {cue_expr}"));
                 }
-                "dsd" => {
+                "dsd" | "dsd_native" => {
                     where_sql.push_str(&format!(
-                        " AND ({p}res_tier IN ('dsd64', 'dsd128', 'dsd256_plus', 'sacd_iso') OR {p}container IN ('dsf_dff', 'sacd_dst') OR UPPER({fmt_col}) LIKE '%DSD%' OR UPPER({fmt_col}) LIKE '%DSF%' OR UPPER({fmt_col}) LIKE '%DFF%' OR UPPER({fmt_col}) LIKE '%DST%' OR UPPER({fmt_col}) LIKE '%SACD%' OR {iso_expr})"
+                        " AND ({p}res_tier IN ('dsd64', 'dsd128', 'dsd256_plus', 'sacd_iso') OR {p}container IN ('dsf_dff', 'sacd_dst') OR {sr_col} >= 2822400 OR UPPER({fmt_col}) LIKE '%DSD%' OR UPPER({fmt_col}) LIKE '%DSF%' OR UPPER({fmt_col}) LIKE '%DFF%' OR UPPER({fmt_col}) LIKE '%DST%' OR UPPER({fmt_col}) LIKE '%SACD%' OR {iso_expr})"
                     ));
+                }
+                "hires_96_plus" | "96khz+" => {
+                    where_sql.push_str(&format!(
+                        " AND ({sr_col} >= 96000 OR {p}res_tier IN ('ultra', 'dxd', 'dsd64', 'dsd128', 'dsd256_plus', 'sacd_iso'))"
+                    ));
+                }
+                "unplayed" => {
+                    if is_album_table {
+                        where_sql.push_str(
+                            " AND NOT EXISTS (SELECT 1 FROM album_play_stats aps_u WHERE aps_u.album_id = la.id AND aps_u.play_count > 0)",
+                        );
+                    } else {
+                        where_sql.push_str(
+                            " AND NOT EXISTS (SELECT 1 FROM track_play_stats tps_u WHERE tps_u.file_path = lt.file_path AND tps_u.play_count > 0)",
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -2192,7 +2208,7 @@ impl Database {
                     );
                 }
                 "cd" | "ultra" | "dxd" | "dsd64" | "dsd128" | "dsd256_plus" | "dsd256+"
-                | "sacd_iso" | "cue" => {
+                | "sacd_iso" | "cue" | "dsd_native" | "hires_96_plus" | "unplayed" => {
                     Self::append_spec_matrix_clauses(&mut where_sql, true, Some(&lower), None);
                 }
                 "flac" | "wav_aiff" | "wav/aiff" | "wav" | "aiff" | "dsf_dff" | "dsf/dff"

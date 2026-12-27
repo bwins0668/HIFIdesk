@@ -12,7 +12,9 @@ pub use media_assets::{
     load_track_media_assets_with_cache, parse_lrc_text, scan_album_rip_logs, scan_booklet_images,
 };
 pub use purity::{
-    compute_dynamic_range_dr, decode_ieee_extended_80, dsd_tier_label, inspect_track_purity,
+    build_album_dr_report_txt, compute_dynamic_range_dr, decode_ieee_extended_80, dsd_tier_label,
+    export_album_dr_report_txt, inspect_track_purity, measure_album_dr, AlbumDrControl,
+    ALBUM_DR_PROGRESS_EVENT,
 };
 pub use spectrum_fft::{
     analyze_file_spectrum, analyze_pcm_samples_spectrum, analyze_pcm_windows_spectrum,

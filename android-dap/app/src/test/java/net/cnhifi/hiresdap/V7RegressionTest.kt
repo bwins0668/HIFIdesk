@@ -640,4 +640,142 @@ class V7RegressionTest {
         assertEquals("Kind of Blue", pcSnap.albums[0].title)
         assertTrue(pcSnap.albums[0].hasCover)
     }
+
+    @Test
+    fun v10_handoff_albumDr_dffRemux_playlists_and_curationContracts() {
+        // 1. PcLibrarySnapshot with playlists array
+        val pcSnap = DapJson.parsePcLibrarySnapshot(
+            JSONObject(
+                """
+                {
+                    "connected": true,
+                    "host": "192.168.1.133",
+                    "httpPort": 28930,
+                    "deviceName": "HiResDesk Studio",
+                    "hasSavedPairing": true,
+                    "trackCount": 4,
+                    "albums": [],
+                    "playlists": [{
+                        "id": "pl-dsd",
+                        "name": "Late Night DSD",
+                        "trackCount": 2,
+                        "tracks": [{
+                            "id": "t1",
+                            "title": "So What",
+                            "artist": "Miles Davis",
+                            "format": "DSF",
+                            "sampleRate": 2822400,
+                            "bitDepth": 1,
+                            "streamUrl": "http://192.168.1.133:28930/api/stream?trackId=t1&pin=2026"
+                        }]
+                    }]
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertTrue(pcSnap.connected)
+        assertEquals(1, pcSnap.playlists.size)
+        assertEquals("Late Night DSD", pcSnap.playlists[0].name)
+        assertEquals("DSF", pcSnap.playlists[0].tracks[0].format)
+
+        // 2. AlbumDrReport wire parsing
+        val drReport = DapJson.parseAlbumDrReport(
+            JSONObject(
+                """
+                {
+                    "albumId": "alb-dr-1",
+                    "albumTitle": "Kind of Blue",
+                    "artist": "Miles Davis",
+                    "folderPath": "/sdcard/Music/Kind of Blue",
+                    "formatSummary": "24-bit / 96 kHz FLAC",
+                    "officialAlbumDr": 13,
+                    "meanDr": 13.2,
+                    "minDr": 12,
+                    "maxDr": 14,
+                    "scannedTracks": 2,
+                    "totalTracks": 2,
+                    "cancelled": false,
+                    "reportText": "Official Album DR: DR13",
+                    "tracks": [{
+                        "trackId": "t1",
+                        "discNo": 1,
+                        "trackNo": 1,
+                        "title": "So What",
+                        "durationSecs": 562.0,
+                        "format": "FLAC",
+                        "sampleRate": 96000,
+                        "containerBitDepth": 24,
+                        "effectiveBitDepth": 24,
+                        "drValue": 13,
+                        "peakDbfs": -0.45,
+                        "rmsDbfs": -16.20,
+                        "clippedSamples": 0
+                    }]
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertEquals(13, drReport.officialAlbumDr)
+        assertEquals(1, drReport.tracks.size)
+        assertEquals(13, drReport.tracks[0].drValue)
+        assertEquals(24, drReport.tracks[0].effectiveBitDepth)
+        assertTrue(drReport.reportText.contains("DR13"))
+
+        // 3. DffRemuxPreview & DffRemuxResult wire parsing
+        val dffPreview = DapJson.parseDffRemuxPreview(
+            JSONObject(
+                """
+                {
+                    "inputPath": "/sdcard/Music/DSD",
+                    "outputDir": "/sdcard/Music/DSD [DSF]",
+                    "albumTitle": "DSD Master",
+                    "artist": "Studio",
+                    "hasCover": true,
+                    "coverPath": "/sdcard/Music/DSD/cover.jpg",
+                    "totalSourceBytes": 12345678,
+                    "tracks": [{
+                        "trackNo": 1,
+                        "sourcePath": "/sdcard/Music/DSD/01.dff",
+                        "fileName": "01.dff",
+                        "title": "Prelude",
+                        "dsdSampleRate": 2822400,
+                        "dsdTier": "DSD64",
+                        "channels": 2,
+                        "durationSecs": 180.0,
+                        "sizeBytes": 12345678
+                    }]
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertTrue(dffPreview.hasCover)
+        assertEquals("DSD64", dffPreview.tracks[0].dsdTier)
+
+        val dffRes = DapJson.parseDffRemuxResult(
+            JSONObject(
+                """
+                {
+                    "inputPath": "/sdcard/Music/DSD",
+                    "outputDir": "/sdcard/Music/DSD [DSF]",
+                    "tracksConverted": 1,
+                    "tracksTotal": 1,
+                    "totalBytesWritten": 12349999,
+                    "coverEmbedded": true,
+                    "allVerifiedBitExact": true,
+                    "cancelled": false,
+                    "tracks": [{
+                        "title": "Prelude",
+                        "bitstreamHashHex": "0123456789abcdef0123456789abcdef",
+                        "verifiedBitExact": true,
+                        "coverEmbedded": true
+                    }]
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertTrue(dffRes.allVerifiedBitExact)
+        assertTrue(dffRes.coverEmbedded)
+        assertEquals(1, dffRes.tracksConverted)
+        assertEquals(32, dffRes.tracks[0].bitstreamHashHex.length)
+    }
 }

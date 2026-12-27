@@ -35,7 +35,7 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
 use crate::audio::dop_stream::{
-    dop_pcm_sample_rate, dsd_tier_label, linear_to_dbfs, open_and_parse_dsd_source,
+    dop_pcm_sample_rate, dsd_tier_label, linear_to_dbfs, open_and_parse_dsd_source_reader,
     should_engage_dop, DopDirectStream, DopPackingFormat, DsdFirStateSnapshot,
     DsdNativeUac32Stream, DsdPcmDirectStream,
 };
@@ -1037,7 +1037,7 @@ impl AudioDecoder {
                 peak_r_dbfs: -96.0,
             }
         } else if ext == "dsf" || ext == "dff" {
-            let (dsd_file, source) = open_and_parse_dsd_source(path)?;
+            let (dsd_reader, source) = open_and_parse_dsd_source_reader(path)?;
             let src_sr = source.dsd_sample_rate;
             let src_channels = source.channels;
             let bitrate_kbps = ((src_sr as u64) * (src_channels as u64) / 1000) as u32;
@@ -1054,7 +1054,7 @@ impl AudioDecoder {
                 );
 
             if engage_native {
-                let stream = DsdNativeUac32Stream::from_source_with_file(source, dsd_file)?;
+                let stream = DsdNativeUac32Stream::from_source_with_reader(source, dsd_reader)?;
                 let out_sr = stream.uac32_sample_rate();
                 let out_ch = stream.channels();
                 let bytes_per_frame = stream.bytes_per_frame();
@@ -1094,7 +1094,7 @@ impl AudioDecoder {
                 };
                 let dop_sr = source.dop_pcm_sample_rate;
                 let duration = source.duration_secs;
-                let stream = DopDirectStream::from_source_with_file(source, dsd_file);
+                let stream = DopDirectStream::from_source_with_reader(source, dsd_reader);
                 let spec = DecoderSpec {
                     codec: dsd_tier_label(src_sr).to_string(),
                     decoder_name: "DoP v1.1 封装".to_string(),
@@ -1125,7 +1125,7 @@ impl AudioDecoder {
                     &opts.supported_sample_rates,
                 );
                 let stream =
-                    DsdPcmDirectStream::from_source_with_file(source, dsd_file, resolved_rate)?;
+                    DsdPcmDirectStream::from_source_with_reader(source, dsd_reader, resolved_rate)?;
                 let out_sr = stream.output_sample_rate();
                 let duration = stream.duration_secs();
                 let out_fmt = if opts.prefer_32bit_container {

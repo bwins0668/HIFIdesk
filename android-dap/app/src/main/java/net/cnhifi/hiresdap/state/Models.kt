@@ -1236,6 +1236,113 @@ data class SacdExportResult(
 )
 
 @Immutable
+data class DffRemuxTrackItem(
+    val trackNo: Int = 0,
+    val sourcePath: String = "",
+    val fileName: String = "",
+    val title: String = "",
+    val artist: String = "",
+    val dsdSampleRate: Int = 2_822_400,
+    val dsdTier: String = "DSD64",
+    val channels: Int = 2,
+    val durationSecs: Double = 0.0,
+    val sizeBytes: Long = 0L,
+)
+
+@Immutable
+data class DffRemuxPreview(
+    val inputPath: String = "",
+    val outputDir: String = "",
+    val albumTitle: String = "",
+    val artist: String = "",
+    val hasCover: Boolean = false,
+    val coverPath: String? = null,
+    val totalSourceBytes: Long = 0L,
+    val tracks: List<DffRemuxTrackItem> = emptyList(),
+)
+
+@Immutable
+data class DffRemuxProgressEvent(
+    val inputPath: String = "",
+    val tracksDone: Int = 0,
+    val tracksTotal: Int = 0,
+    val currentTrack: String = "",
+    val progress: Double = 0.0,
+    val running: Boolean = false,
+    val message: String = "",
+)
+
+@Immutable
+data class DffRemuxTrackResult(
+    val sourcePath: String = "",
+    val outputPath: String = "",
+    val title: String = "",
+    val dsdTier: String = "DSD64",
+    val sampleCount: Long = 0L,
+    val bitstreamHashHex: String = "",
+    val verifiedBitExact: Boolean = false,
+    val coverEmbedded: Boolean = false,
+    val bytesWritten: Long = 0L,
+)
+
+@Immutable
+data class DffRemuxResult(
+    val inputPath: String = "",
+    val outputDir: String = "",
+    val tracksConverted: Int = 0,
+    val tracksTotal: Int = 0,
+    val totalBytesWritten: Long = 0L,
+    val coverEmbedded: Boolean = false,
+    val allVerifiedBitExact: Boolean = false,
+    val cancelled: Boolean = false,
+    val tracks: List<DffRemuxTrackResult> = emptyList(),
+)
+
+@Immutable
+data class AlbumDrTrackRow(
+    val trackId: String = "",
+    val discNo: Int = 1,
+    val trackNo: Int = 0,
+    val title: String = "",
+    val durationSecs: Double = 0.0,
+    val format: String = "",
+    val sampleRate: Int = 0,
+    val containerBitDepth: Int = 0,
+    val effectiveBitDepth: Int = 0,
+    val drValue: Int? = null,
+    val peakDbfs: Double? = null,
+    val rmsDbfs: Double? = null,
+    val clippedSamples: Long = 0L,
+)
+
+@Immutable
+data class AlbumDrProgressEvent(
+    val albumId: String = "",
+    val done: Int = 0,
+    val total: Int = 0,
+    val currentTrack: String = "",
+    val running: Boolean = false,
+)
+
+@Immutable
+data class AlbumDrReport(
+    val albumId: String = "",
+    val albumTitle: String = "",
+    val artist: String = "",
+    val folderPath: String = "",
+    val formatSummary: String = "",
+    val officialAlbumDr: Int = 0,
+    val meanDr: Double = 0.0,
+    val minDr: Int = 0,
+    val maxDr: Int = 0,
+    val scannedTracks: Int = 0,
+    val totalTracks: Int = 0,
+    val cancelled: Boolean = false,
+    val tracks: List<AlbumDrTrackRow> = emptyList(),
+    val reportText: String = "",
+)
+
+@Immutable
 data class BackupRestoreSummary(
     val restoredFavorites: Int = 0,
     val restoredPlaylists: Int = 0,
@@ -1328,6 +1435,9 @@ data class LibraryUiState(
     val sacdIsoInfo: SacdIsoInfo? = null,
     val sacdExportProgress: SacdExportProgressEvent = SacdExportProgressEvent(),
     val lastSacdExportResult: SacdExportResult? = null,
+    val dffRemuxPreview: DffRemuxPreview? = null,
+    val dffRemuxProgress: DffRemuxProgressEvent = DffRemuxProgressEvent(),
+    val lastDffRemuxResult: DffRemuxResult? = null,
     val resTierFilter: String = "ALL",
     val containerFilter: String = "ALL",
     val pagedAlbums: List<LocalAlbum> = emptyList(),
@@ -1403,11 +1513,17 @@ data class PurityUiState(
     val trackTitle: String = "",
     val filePath: String = "",
     val folderPath: String = "",
+    val albumId: String = "",
     val report: MasterPurityReport? = null,
     val error: String? = null,
     val initialTab: String = "purity",
     val ripLogsLoading: Boolean = false,
     val ripLogs: List<RipLogEntry> = emptyList(),
+    val albumDrLoading: Boolean = false,
+    val albumDrProgress: AlbumDrProgressEvent = AlbumDrProgressEvent(),
+    val albumDrReport: AlbumDrReport? = null,
+    val albumDrError: String? = null,
+    val albumDrExportedPath: String? = null,
 )
 
 @Immutable
@@ -1460,6 +1576,14 @@ data class PcRemoteTrack(
 )
 
 @Immutable
+data class PcRemotePlaylist(
+    val id: String = "",
+    val name: String = "",
+    val trackCount: Int = 0,
+    val tracks: List<PcRemoteTrack> = emptyList(),
+)
+
+@Immutable
 data class PcLibraryUiState(
     val connected: Boolean = false,
     val host: String? = null,
@@ -1471,8 +1595,11 @@ data class PcLibraryUiState(
     val connecting: Boolean = false,
     val loadingDetail: Boolean = false,
     val syncingFavorites: Boolean = false,
+    val syncingPlaylists: Boolean = false,
+    val handoffBusy: Boolean = false,
     val discoveredHosts: List<PcDiscoveredHost> = emptyList(),
     val albums: List<PcRemoteAlbum> = emptyList(),
+    val playlists: List<PcRemotePlaylist> = emptyList(),
     val trackCount: Int = 0,
     val selectedAlbum: PcRemoteAlbum? = null,
     val selectedAlbumTracks: List<PcRemoteTrack> = emptyList(),
@@ -2782,12 +2909,33 @@ object DapJson {
         streamUrl = obj.optString("streamUrl", ""),
     )
 
+    fun parsePcRemotePlaylist(obj: JSONObject): PcRemotePlaylist {
+        val tracksArr = obj.optJSONArray("tracks")
+        val tracks = if (tracksArr != null) {
+            (0 until tracksArr.length()).mapNotNull { tracksArr.optJSONObject(it)?.let(::parsePcRemoteTrack) }
+        } else {
+            emptyList()
+        }
+        return PcRemotePlaylist(
+            id = obj.optString("id", obj.optString("name", "")),
+            name = obj.optString("name", "未命名歌单"),
+            trackCount = obj.optInt("trackCount", tracks.size),
+            tracks = tracks,
+        )
+    }
+
     fun parsePcLibrarySnapshot(obj: JSONObject, existing: PcLibraryUiState = PcLibraryUiState()): PcLibraryUiState {
         val albumsArr = obj.optJSONArray("albums")
         val albums = if (albumsArr != null) {
             (0 until albumsArr.length()).mapNotNull { albumsArr.optJSONObject(it)?.let(::parsePcRemoteAlbum) }
         } else {
             emptyList()
+        }
+        val plArr = obj.optJSONArray("playlists")
+        val playlists = if (plArr != null) {
+            (0 until plArr.length()).mapNotNull { plArr.optJSONObject(it)?.let(::parsePcRemotePlaylist) }
+        } else {
+            existing.playlists
         }
         return existing.copy(
             connected = obj.optBoolean("connected", false),
@@ -2797,9 +2945,139 @@ object DapJson {
             deviceId = obj.optStringOrNull("deviceId"),
             hasSavedPairing = obj.optBoolean("hasSavedPairing", existing.hasSavedPairing),
             albums = albums,
+            playlists = playlists,
             trackCount = obj.optInt("trackCount", albums.sumOf { it.trackCount }),
             connecting = false,
             error = null,
+        )
+    }
+
+    fun parseAlbumDrProgress(obj: JSONObject): AlbumDrProgressEvent = AlbumDrProgressEvent(
+        albumId = obj.optString("albumId", ""),
+        done = obj.optInt("done", 0),
+        total = obj.optInt("total", 0),
+        currentTrack = obj.optString("currentTrack", ""),
+        running = obj.optBoolean("running", false),
+    )
+
+    fun parseAlbumDrReport(obj: JSONObject): AlbumDrReport {
+        val arr = obj.optJSONArray("tracks")
+        val rows = if (arr != null) {
+            (0 until arr.length()).mapNotNull { i ->
+                arr.optJSONObject(i)?.let { t ->
+                    AlbumDrTrackRow(
+                        trackId = t.optString("trackId", ""),
+                        discNo = t.optInt("discNo", 1),
+                        trackNo = t.optInt("trackNo", i + 1),
+                        title = t.optString("title", ""),
+                        durationSecs = t.optDouble("durationSecs", 0.0),
+                        format = t.optString("format", ""),
+                        sampleRate = t.optInt("sampleRate", 0),
+                        containerBitDepth = t.optInt("containerBitDepth", 0),
+                        effectiveBitDepth = t.optInt("effectiveBitDepth", 0),
+                        drValue = if (t.isNull("drValue")) null else t.optInt("drValue"),
+                        peakDbfs = if (t.isNull("peakDbfs")) null else t.optDouble("peakDbfs"),
+                        rmsDbfs = if (t.isNull("rmsDbfs")) null else t.optDouble("rmsDbfs"),
+                        clippedSamples = t.optLong("clippedSamples", 0L),
+                    )
+                }
+            }
+        } else {
+            emptyList()
+        }
+        return AlbumDrReport(
+            albumId = obj.optString("albumId", ""),
+            albumTitle = obj.optString("albumTitle", ""),
+            artist = obj.optString("artist", ""),
+            folderPath = obj.optString("folderPath", ""),
+            formatSummary = obj.optString("formatSummary", ""),
+            officialAlbumDr = obj.optInt("officialAlbumDr", 0),
+            meanDr = obj.optDouble("meanDr", 0.0),
+            minDr = obj.optInt("minDr", 0),
+            maxDr = obj.optInt("maxDr", 0),
+            scannedTracks = obj.optInt("scannedTracks", rows.size),
+            totalTracks = obj.optInt("totalTracks", rows.size),
+            cancelled = obj.optBoolean("cancelled", false),
+            tracks = rows,
+            reportText = obj.optString("reportText", ""),
+        )
+    }
+
+    fun parseDffRemuxPreview(obj: JSONObject): DffRemuxPreview {
+        val arr = obj.optJSONArray("tracks")
+        val tracks = if (arr != null) {
+            (0 until arr.length()).mapNotNull { i ->
+                arr.optJSONObject(i)?.let { t ->
+                    DffRemuxTrackItem(
+                        trackNo = t.optInt("trackNo", i + 1),
+                        sourcePath = t.optString("sourcePath", ""),
+                        fileName = t.optString("fileName", ""),
+                        title = t.optString("title", ""),
+                        artist = t.optString("artist", ""),
+                        dsdSampleRate = t.optInt("dsdSampleRate", 2_822_400),
+                        dsdTier = t.optString("dsdTier", "DSD64"),
+                        channels = t.optInt("channels", 2),
+                        durationSecs = t.optDouble("durationSecs", 0.0),
+                        sizeBytes = t.optLong("sizeBytes", 0L),
+                    )
+                }
+            }
+        } else {
+            emptyList()
+        }
+        return DffRemuxPreview(
+            inputPath = obj.optString("inputPath", ""),
+            outputDir = obj.optString("outputDir", ""),
+            albumTitle = obj.optString("albumTitle", ""),
+            artist = obj.optString("artist", ""),
+            hasCover = obj.optBoolean("hasCover", false),
+            coverPath = obj.optStringOrNull("coverPath"),
+            totalSourceBytes = obj.optLong("totalSourceBytes", 0L),
+            tracks = tracks,
+        )
+    }
+
+    fun parseDffRemuxProgress(obj: JSONObject): DffRemuxProgressEvent = DffRemuxProgressEvent(
+        inputPath = obj.optString("inputPath", ""),
+        tracksDone = obj.optInt("tracksDone", 0),
+        tracksTotal = obj.optInt("tracksTotal", 0),
+        currentTrack = obj.optString("currentTrack", ""),
+        progress = obj.optDouble("progress", 0.0),
+        running = obj.optBoolean("running", false),
+        message = obj.optString("message", ""),
+    )
+
+    fun parseDffRemuxResult(obj: JSONObject): DffRemuxResult {
+        val arr = obj.optJSONArray("tracks")
+        val tracks = if (arr != null) {
+            (0 until arr.length()).mapNotNull { i ->
+                arr.optJSONObject(i)?.let { t ->
+                    DffRemuxTrackResult(
+                        sourcePath = t.optString("sourcePath", ""),
+                        outputPath = t.optString("outputPath", ""),
+                        title = t.optString("title", ""),
+                        dsdTier = t.optString("dsdTier", "DSD64"),
+                        sampleCount = t.optLong("sampleCount", 0L),
+                        bitstreamHashHex = t.optString("bitstreamHashHex", ""),
+                        verifiedBitExact = t.optBoolean("verifiedBitExact", false),
+                        coverEmbedded = t.optBoolean("coverEmbedded", false),
+                        bytesWritten = t.optLong("bytesWritten", 0L),
+                    )
+                }
+            }
+        } else {
+            emptyList()
+        }
+        return DffRemuxResult(
+            inputPath = obj.optString("inputPath", ""),
+            outputDir = obj.optString("outputDir", ""),
+            tracksConverted = obj.optInt("tracksConverted", tracks.size),
+            tracksTotal = obj.optInt("tracksTotal", tracks.size),
+            totalBytesWritten = obj.optLong("totalBytesWritten", 0L),
+            coverEmbedded = obj.optBoolean("coverEmbedded", false),
+            allVerifiedBitExact = obj.optBoolean("allVerifiedBitExact", false),
+            cancelled = obj.optBoolean("cancelled", false),
+            tracks = tracks,
         )
     }
 

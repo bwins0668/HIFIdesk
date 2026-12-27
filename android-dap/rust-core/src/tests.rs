@@ -3481,8 +3481,8 @@ fn v4_enriched_albums_owned_digests_filtered_play_and_semver_updater() {
     assert!(q_ids.contains(&"tr-v4-wav-2".to_string()));
     core.audio.stop();
 
-    // 4. `updater` full 3-part SemVer "3.0.0" .. "9.0.0" formatting & CURRENT_APP_VERSION
-    assert_eq!(CURRENT_APP_VERSION, "9.0.0");
+    // 4. `updater` full 3-part SemVer "3.0.0" .. "10.0.0" formatting & CURRENT_APP_VERSION
+    assert_eq!(CURRENT_APP_VERSION, "10.0.0");
     assert_eq!(format_display_version("3.0.0"), "3.0.0");
     assert_eq!(format_display_version("v3.0"), "3.0.0");
     assert_eq!(format_display_version("dap-v3.0.0"), "3.0.0");
@@ -5740,17 +5740,17 @@ fn v7_static_redline_gate_across_android_dap() {
         "rust-core/Cargo.toml must remain locked at exactly 47 lines"
     );
 
-    // 2. `CURRENT_APP_VERSION == "9.0.0"` & `app/build.gradle.kts` `versionCode == 15` + `versionName == "9.0.0"`
-    assert_eq!(crate::ecosystem::CURRENT_APP_VERSION, "9.0.0");
+    // 2. `CURRENT_APP_VERSION == "10.0.0"` & `app/build.gradle.kts` `versionCode == 16` + `versionName == "10.0.0"`
+    assert_eq!(crate::ecosystem::CURRENT_APP_VERSION, "10.0.0");
     let gradle_kts =
         fs::read_to_string(android_dap_root.join("app").join("build.gradle.kts")).unwrap();
     assert!(
-        gradle_kts.contains("versionCode = 15"),
-        "app/build.gradle.kts must set versionCode = 15"
+        gradle_kts.contains("versionCode = 16"),
+        "app/build.gradle.kts must set versionCode = 16"
     );
     assert!(
-        gradle_kts.contains("versionName = \"9.0.0\""),
-        "app/build.gradle.kts must set versionName = \"9.0.0\""
+        gradle_kts.contains("versionName = \"10.0.0\""),
+        "app/build.gradle.kts must set versionName = \"10.0.0\""
     );
 
     // Helper: strip `//` line comments and `/* ... */` block comments before token scanning
@@ -6928,4 +6928,660 @@ fn v9_abx_double_blind_state_machine_trials_hits_and_reveal() {
     assert_eq!(rst.abx_hits, 0);
     assert_eq!(rst.abx_revealed_x, None);
     assert_eq!(rst.abx_last_guess_correct, None);
+}
+
+// ============================================================================
+// v10.0.0 (Milestone X) Wireless DSD, HiRes Handoff, Album DR, DFF->DSF & Curation
+// ============================================================================
+
+fn write_synthetic_dsf_stereo(path: &Path, dsd_rate: u32, bytes_per_ch: usize) {
+    let block_size = 4096usize;
+    let superblocks = bytes_per_ch.div_ceil(block_size);
+    let data_payload = (superblocks * block_size * 2) as u64;
+    let total_size = 92 + data_payload;
+    let sample_count = (bytes_per_ch as u64) * 8;
+    let mut buf = Vec::with_capacity(total_size as usize);
+    buf.extend_from_slice(b"DSD ");
+    buf.extend_from_slice(&28u64.to_le_bytes());
+    buf.extend_from_slice(&total_size.to_le_bytes());
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    buf.extend_from_slice(b"fmt ");
+    buf.extend_from_slice(&52u64.to_le_bytes());
+    buf.extend_from_slice(&1u32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&2u32.to_le_bytes());
+    buf.extend_from_slice(&2u32.to_le_bytes());
+    buf.extend_from_slice(&dsd_rate.to_le_bytes());
+    buf.extend_from_slice(&1u32.to_le_bytes());
+    buf.extend_from_slice(&sample_count.to_le_bytes());
+    buf.extend_from_slice(&(block_size as u32).to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&(12 + data_payload).to_le_bytes());
+    for sb in 0..superblocks {
+        for ch in 0..2usize {
+            for i in 0..block_size {
+                let idx = sb * block_size + i;
+                if idx < bytes_per_ch {
+                    let v = ((idx.wrapping_mul(13).wrapping_add(ch * 37) ^ 0x5A) & 0xFF) as u8;
+                    buf.push(v);
+                } else {
+                    buf.push(0x69);
+                }
+            }
+        }
+    }
+    fs::write(path, buf).unwrap();
+}
+
+fn write_synthetic_dff_stereo(
+    path: &Path,
+    dsd_rate: u32,
+    bytes_per_ch: usize,
+    title: Option<&str>,
+    artist: Option<&str>,
+) {
+    let mut prop_body = Vec::new();
+    prop_body.extend_from_slice(b"SND ");
+    prop_body.extend_from_slice(b"FS  ");
+    prop_body.extend_from_slice(&4u64.to_be_bytes());
+    prop_body.extend_from_slice(&dsd_rate.to_be_bytes());
+    prop_body.extend_from_slice(b"CHNL");
+    prop_body.extend_from_slice(&10u64.to_be_bytes());
+    prop_body.extend_from_slice(&2u16.to_be_bytes());
+    prop_body.extend_from_slice(b"SLFTSRGT");
+    prop_body.extend_from_slice(b"CMPR");
+    prop_body.extend_from_slice(&4u64.to_be_bytes());
+    prop_body.extend_from_slice(b"DSD ");
+
+    let mut diin_body = Vec::new();
+    if let Some(t) = title {
+        let tb = t.as_bytes();
+        let sz = (4 + tb.len()) as u64;
+        diin_body.extend_from_slice(b"DITI");
+        diin_body.extend_from_slice(&sz.to_be_bytes());
+        diin_body.extend_from_slice(&(tb.len() as u32).to_be_bytes());
+        diin_body.extend_from_slice(tb);
+        if (sz & 1) == 1 {
+            diin_body.push(0);
+        }
+    }
+    if let Some(a) = artist {
+        let ab = a.as_bytes();
+        let sz = (4 + ab.len()) as u64;
+        diin_body.extend_from_slice(b"DIAR");
+        diin_body.extend_from_slice(&sz.to_be_bytes());
+        diin_body.extend_from_slice(&(ab.len() as u32).to_be_bytes());
+        diin_body.extend_from_slice(ab);
+        if (sz & 1) == 1 {
+            diin_body.push(0);
+        }
+    }
+
+    let mut dsd_payload = Vec::with_capacity(bytes_per_ch * 2);
+    for i in 0..bytes_per_ch {
+        let l = ((i.wrapping_mul(17).wrapping_add(3) ^ 0xA5) & 0xFF) as u8;
+        let r = ((i.wrapping_mul(29).wrapping_add(11) ^ 0x3C) & 0xFF) as u8;
+        dsd_payload.push(l);
+        dsd_payload.push(r);
+    }
+
+    let mut inner = Vec::new();
+    inner.extend_from_slice(b"DSD ");
+    inner.extend_from_slice(b"PROP");
+    inner.extend_from_slice(&(prop_body.len() as u64).to_be_bytes());
+    inner.extend_from_slice(&prop_body);
+    if !diin_body.is_empty() {
+        inner.extend_from_slice(b"DIIN");
+        inner.extend_from_slice(&(diin_body.len() as u64).to_be_bytes());
+        inner.extend_from_slice(&diin_body);
+    }
+    inner.extend_from_slice(b"DSD ");
+    inner.extend_from_slice(&(dsd_payload.len() as u64).to_be_bytes());
+    inner.extend_from_slice(&dsd_payload);
+
+    let mut out = Vec::with_capacity(12 + inner.len());
+    out.extend_from_slice(b"FRM8");
+    out.extend_from_slice(&(inner.len() as u64).to_be_bytes());
+    out.extend_from_slice(&inner);
+    fs::write(path, out).unwrap();
+}
+
+#[test]
+fn v10_wireless_progressive_dsf_and_dff_streaming_and_playlist_sync() {
+    use crate::audio::decoder::{AudioDecoder, DecoderOpenOptions, OutputSampleFormat};
+    use crate::audio::dop_stream::{DOP_MARKER_EVEN, DOP_MARKER_ODD};
+    use crate::audio::progressive_source::{ProgressiveCloudStager, ProgressiveStageRequest};
+    use crate::ecosystem::lan_sync::{LanSyncServer, LAN_PIN_HEADER};
+
+    let tmp = tempdir().unwrap();
+    let pc_files = tmp.path().join("pc_files");
+    let pc_cache = tmp.path().join("pc_cache");
+    let pc_music = tmp.path().join("PCMusic");
+    let dap_files = tmp.path().join("dap_files");
+    let dap_cache = tmp.path().join("dap_cache");
+    for d in [&pc_files, &pc_cache, &pc_music, &dap_files, &dap_cache] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let alb_dir = pc_music.join("Audiophile DSD").join("Master Sessions");
+    fs::create_dir_all(&alb_dir).unwrap();
+    let dsf_path = alb_dir.join("01 Studio Reference.dsf");
+    let dff_path = alb_dir.join("02 Midnight DSD.dff");
+    write_synthetic_dsf_stereo(&dsf_path, 2_822_400, 88_200);
+    write_synthetic_dff_stereo(
+        &dff_path,
+        2_822_400,
+        88_200,
+        Some("Midnight DSD"),
+        Some("Audiophile DSD"),
+    );
+
+    let pc_sink = Arc::new(CaptureSink::new());
+    let pc_core = AppCore::new_in_memory(pc_files, pc_cache, pc_sink.clone()).unwrap();
+    pc_core
+        .dispatch_command("library_scan", &json!({ "roots": [&pc_music] }).to_string())
+        .unwrap();
+    let pc_albums = pc_core.db.list_local_albums(None, None, false).unwrap();
+    assert_eq!(pc_albums.len(), 1);
+    let pc_tracks = pc_core.db.get_album_tracks(&pc_albums[0].id).unwrap();
+    assert_eq!(pc_tracks.len(), 2);
+
+    let pl = pc_core.db.create_playlist("Late Night DSD").unwrap();
+    let tids: Vec<String> = pc_tracks.iter().map(|t| t.id.clone()).collect();
+    pc_core.db.replace_playlist_tracks(&pl.id, &tids).unwrap();
+
+    let pc_server = LanSyncServer::new(pc_sink.clone());
+    pc_server.set_database(pc_core.db.clone());
+    pc_server.set_device_identity(Some("Reference PC"), Some("pc-v10-dsd"));
+
+    let dap_sink = Arc::new(CaptureSink::new());
+    let dap_core = AppCore::new_in_memory(dap_files, dap_cache.clone(), dap_sink.clone()).unwrap();
+
+    dap_core.runtime.block_on(async {
+        let st = pc_server
+            .start_with_discovery_port(pc_music.clone(), 0, None, None)
+            .await
+            .unwrap();
+        let port = st.listen_port;
+        let pin = pc_server.pairing_pin();
+
+        let snap = dap_core
+            .pc_home
+            .connect_and_fetch_library("127.0.0.1", Some(port), &pin, Some("Reference PC"))
+            .await
+            .unwrap();
+        assert!(snap.connected);
+        assert_eq!(snap.playlists.len(), 1);
+        assert_eq!(snap.playlists[0].name, "Late Night DSD");
+        assert_eq!(snap.playlists[0].tracks.len(), 2);
+
+        let sync_res = dap_core.pc_home.sync_playlists_with_pc().await.unwrap();
+        assert_eq!(sync_res["ok"], json!(true));
+        assert_eq!(sync_res["pulledPlaylists"], json!(1));
+
+        let dap_playlists = dap_core.db.list_playlists().unwrap();
+        assert!(dap_playlists.iter().any(|p| p.name == "Late Night DSD"));
+
+        let detail = dap_core
+            .pc_home
+            .fetch_album_detail(&snap.albums[0].id)
+            .await
+            .unwrap();
+        let stager = ProgressiveCloudStager::new(dap_cache.join("dsd_prog_test")).unwrap();
+
+        for tr in &detail.tracks {
+            let req = ProgressiveStageRequest::new(format!("prog_{}", tr.id), tr.stream_url.clone())
+                .with_filename(tr.file_name.clone())
+                .with_http_client(dap_core.pc_home.lan_http_client());
+            let session = stager.start_or_attach(req).await.unwrap();
+            session
+                .wait_ready_timeout(std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+
+            let dop_opts = DecoderOpenOptions {
+                dsd_output_mode: "dop".to_string(),
+                bit_perfect_mode: true,
+                direct_or_exclusive: true,
+                hardware_supports_dop: true,
+                hardware_supports_native_dsd: false,
+                prefer_32bit_container: true,
+                ..DecoderOpenOptions::default()
+            };
+            let mut dop_dec = AudioDecoder::open(&session.staged_path(), &dop_opts).unwrap();
+            assert!(dop_dec.spec().is_dsd);
+            assert!(dop_dec.spec().is_dop);
+            assert_eq!(dop_dec.spec().output_format, OutputSampleFormat::Dop32Le);
+            assert_eq!(dop_dec.spec().output_sample_rate, 176_400);
+            let mut dop_buf = vec![0u8; 8 * 16];
+            let n = dop_dec.pull_bytes(&mut dop_buf).unwrap();
+            assert_eq!(n, dop_buf.len());
+            assert_eq!(dop_buf[3], DOP_MARKER_EVEN);
+            assert_eq!(dop_buf[7], DOP_MARKER_EVEN);
+            assert_eq!(dop_buf[11], DOP_MARKER_ODD);
+            assert_eq!(dop_buf[15], DOP_MARKER_ODD);
+            assert!(dop_dec.seek_secs(0.05).is_ok());
+            assert!(dop_dec.pull_bytes(&mut dop_buf).unwrap() > 0);
+
+            let fir_opts = DecoderOpenOptions {
+                dsd_output_mode: "pcm".to_string(),
+                direct_or_exclusive: false,
+                hardware_supports_dop: false,
+                dsd_pcm_target_rate: 176_400,
+                ..DecoderOpenOptions::default()
+            };
+            let mut fir_dec = AudioDecoder::open(&session.staged_path(), &fir_opts).unwrap();
+            assert!(fir_dec.spec().is_dsd);
+            assert!(!fir_dec.spec().is_dop);
+            assert_eq!(fir_dec.spec().output_sample_rate, 176_400);
+            let mut pcm_buf = vec![0u8; 4096];
+            assert!(fir_dec.pull_bytes(&mut pcm_buf).unwrap() > 0);
+        }
+
+        let unauth = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{port}/api/playlists"))
+            .header(LAN_PIN_HEADER, "0000")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status().as_u16(), 401);
+
+        let _ = pc_server.stop();
+    });
+}
+
+#[test]
+fn v10_cross_device_hires_handoff_local_match_and_http206_stream() {
+    use crate::ecosystem::lan_sync::LAN_PIN_HEADER;
+
+    let tmp = tempdir().unwrap();
+    let a_files = tmp.path().join("a_files");
+    let a_cache = tmp.path().join("a_cache");
+    let a_music = tmp.path().join("AMusic");
+    let b_files = tmp.path().join("b_files");
+    let b_cache = tmp.path().join("b_cache");
+    let b_music = tmp.path().join("BMusic");
+    for d in [&a_files, &a_cache, &a_music, &b_files, &b_cache, &b_music] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let a_shared = a_music.join("Bill Evans").join("Waltz for Debby");
+    let a_excl = a_music.join("Reference Label").join("Exclusive Tape");
+    let b_shared = b_music.join("Bill Evans").join("Waltz for Debby");
+    for d in [&a_shared, &a_excl, &b_shared] {
+        fs::create_dir_all(d).unwrap();
+    }
+    write_synthetic_wav_16bit_44k1(&a_shared.join("01 My Foolish Heart.wav"), 44_100 * 4);
+    write_synthetic_wav_16bit_44k1(&b_shared.join("01 My Foolish Heart.wav"), 44_100 * 4);
+    write_synthetic_wav_16bit_44k1(&a_excl.join("01 Solo Piano.wav"), 44_100 * 4);
+
+    let sink_a = Arc::new(CaptureSink::new());
+    let core_a = AppCore::new_in_memory(a_files, a_cache, sink_a.clone()).unwrap();
+    core_a
+        .dispatch_command("library_scan", &json!({ "roots": [&a_music] }).to_string())
+        .unwrap();
+
+    let sink_b = Arc::new(CaptureSink::new());
+    let core_b = AppCore::new_in_memory(b_files, b_cache, sink_b.clone()).unwrap();
+    core_b
+        .dispatch_command("library_scan", &json!({ "roots": [&b_music] }).to_string())
+        .unwrap();
+
+    let (port_a, pin_a, port_b, pin_b) = core_a.runtime.block_on(async {
+        let st_a = core_a
+            .lan_sync
+            .start_with_discovery_port(a_music.clone(), 0, None, None)
+            .await
+            .unwrap();
+        let st_b = core_b
+            .lan_sync
+            .start_with_discovery_port(b_music.clone(), 0, None, None)
+            .await
+            .unwrap();
+        (
+            st_a.listen_port,
+            core_a.lan_sync.pairing_pin(),
+            st_b.listen_port,
+            core_b.lan_sync.pairing_pin(),
+        )
+    });
+
+    core_b
+        .dispatch_command(
+            "pc_library_connect",
+            &json!({ "host": "127.0.0.1", "port": port_a, "pin": pin_a }).to_string(),
+        )
+        .unwrap();
+
+    let a_albs = core_a.db.list_local_albums(None, None, false).unwrap();
+    let shared_alb = a_albs.iter().find(|a| a.title.contains("Waltz")).unwrap();
+    let shared_tracks = core_a.db.get_album_tracks(&shared_alb.id).unwrap();
+    core_a.audio.play_queue(shared_tracks.clone(), 0).unwrap();
+    core_a.audio.seek(1.5).unwrap();
+
+    let client = reqwest::Client::new();
+    let np_json: serde_json::Value = core_a.runtime.block_on(async {
+        client
+            .get(format!("http://127.0.0.1:{port_a}/api/now-playing"))
+            .header(LAN_PIN_HEADER, &pin_a)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    });
+    assert_eq!(np_json["ok"], json!(true));
+    assert!(np_json["currentTrack"]["title"]
+        .as_str()
+        .unwrap()
+        .contains("Foolish"));
+
+    let pickup_res = core_b
+        .dispatch_command("pc_library_handoff_from_pc", "{}")
+        .unwrap();
+    assert_eq!(pickup_res["ok"], json!(true));
+    assert_eq!(pickup_res["deliveryMode"], json!("local"));
+    assert!(pickup_res["positionSecs"].as_f64().unwrap() >= 1.2);
+
+    let excl_alb = a_albs.iter().find(|a| a.title.contains("Exclusive")).unwrap();
+    let excl_tracks = core_a.db.get_album_tracks(&excl_alb.id).unwrap();
+    core_a.audio.play_queue(excl_tracks.clone(), 0).unwrap();
+    core_a.audio.seek(1.0).unwrap();
+
+    let handoff_wireless_res: serde_json::Value = core_a.runtime.block_on(async {
+        let np: serde_json::Value = client
+            .get(format!("http://127.0.0.1:{port_a}/api/now-playing"))
+            .header(LAN_PIN_HEADER, &pin_a)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        client
+            .post(format!("http://127.0.0.1:{port_b}/api/handoff"))
+            .header(LAN_PIN_HEADER, &pin_b)
+            .json(&json!({
+                "positionSecs": 1.0,
+                "autoPlay": true,
+                "loopMode": "list",
+                "sourceBaseUrl": format!("http://127.0.0.1:{port_a}"),
+                "sourcePin": pin_a,
+                "currentTrack": np["currentTrack"],
+                "queue": np["queue"],
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    });
+    assert_eq!(handoff_wireless_res["ok"], json!(true));
+    assert_eq!(handoff_wireless_res["deliveryMode"], json!("wirelessStream"));
+
+    let b_albs = core_b.db.list_local_albums(None, None, false).unwrap();
+    let b_tracks = core_b.db.get_album_tracks(&b_albs[0].id).unwrap();
+    core_b.audio.play_queue(b_tracks, 0).unwrap();
+    let push_res = core_b
+        .dispatch_command("pc_library_handoff_to_pc", "{}")
+        .unwrap();
+    assert_eq!(push_res["ok"], json!(true));
+    assert_eq!(push_res["direction"], json!("toPc"));
+    assert!(!core_b.audio.is_playing_fast());
+
+    let _ = core_a.lan_sync.stop();
+    let _ = core_b.lan_sync.stop();
+}
+
+#[test]
+fn v10_album_dr_measurement_cancellation_and_dr_report_txt_export() {
+    use crate::forensic::{export_album_dr_report_txt, measure_album_dr, AlbumDrControl};
+
+    let tmp = tempdir().unwrap();
+    let files_dir = tmp.path().join("files");
+    let cache_dir = tmp.path().join("cache");
+    let music_dir = tmp.path().join("Music");
+    let alb_dir = music_dir.join("Acoustic Lab").join("Dynamic Reference");
+    for d in [&files_dir, &cache_dir, &alb_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let write_dyn_wav = |path: &Path, loud_frac: f64| {
+        let sr = 48_000u32;
+        let frames = sr as usize * 3;
+        let mut payload = Vec::with_capacity(frames * 2 * 3);
+        for i in 0..frames {
+            let t = (i as f64) / (sr as f64);
+            let env = if (i % 24_000) < 2_400 { 0.90 } else { loud_frac };
+            let s = (env * (std::f64::consts::TAU * 1000.0 * t).sin() * 8_388_607.0).round() as i32;
+            let b = s.to_le_bytes();
+            payload.extend_from_slice(&b[0..3]);
+            payload.extend_from_slice(&b[0..3]);
+        }
+        let data_size = payload.len() as u32;
+        let mut wav = Vec::with_capacity(44 + payload.len());
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_size).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * 6).to_le_bytes());
+        wav.extend_from_slice(&6u16.to_le_bytes());
+        wav.extend_from_slice(&24u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_size.to_le_bytes());
+        wav.extend_from_slice(&payload);
+        fs::write(path, wav).unwrap();
+    };
+    write_dyn_wav(&alb_dir.join("01 Wide Dynamics.wav"), 0.12);
+    write_dyn_wav(&alb_dir.join("02 Intimate Trio.wav"), 0.25);
+
+    let sink = Arc::new(CaptureSink::new());
+    let core = AppCore::new_in_memory(files_dir, cache_dir, sink).unwrap();
+    core.dispatch_command("library_scan", &json!({ "roots": [&music_dir] }).to_string())
+        .unwrap();
+    let albums = core.db.list_local_albums(None, None, false).unwrap();
+    assert_eq!(albums.len(), 1);
+    let tracks = core.db.get_album_tracks(&albums[0].id).unwrap();
+    assert_eq!(tracks.len(), 2);
+
+    let dr_json = core
+        .dispatch_command(
+            "forensic_measure_album_dr",
+            &json!({ "albumId": albums[0].id }).to_string(),
+        )
+        .unwrap();
+    assert_eq!(dr_json["scannedTracks"], json!(2));
+    assert!(dr_json["officialAlbumDr"].as_u64().unwrap() >= 1);
+    let report_txt = dr_json["reportText"].as_str().unwrap();
+    assert!(report_txt.contains("Official Album DR: DR"));
+    assert!(report_txt.contains("Wide Dynamics"));
+    assert!(report_txt.contains("Intimate Trio"));
+
+    let saved = export_album_dr_report_txt(&alb_dir, report_txt).unwrap();
+    assert!(saved.is_file());
+    assert_eq!(saved.file_name().unwrap(), "DR_Report.txt");
+    assert_eq!(fs::read_to_string(&saved).unwrap(), report_txt);
+
+    let cancel_ctrl = AlbumDrControl::new();
+    cancel_ctrl.cancel();
+    let cancelled_rep = measure_album_dr(&albums[0], &tracks, &cancel_ctrl, |_| {}).unwrap();
+    assert!(cancelled_rep.cancelled);
+    assert_eq!(cancelled_rep.scanned_tracks, 0);
+}
+
+#[test]
+fn v10_dff_to_dsf_1bit_remux_hash_parity_0x69_tail_and_id3_cover() {
+    use crate::audio::dff_to_dsf::{
+        convert_dff_to_dsf, inspect_dff_source, DffRemuxControl, DSF_BLOCK_SIZE_PER_CHANNEL,
+        DSF_HEADER_BYTES, DSF_TAIL_PAD_BYTE,
+    };
+    use crate::audio::dop_stream::{open_and_parse_dsd_source, DsdContainerFormat};
+    use lofty::config::ParseOptions;
+    use lofty::file::{FileType, TaggedFileExt};
+    use lofty::probe::Probe;
+    use lofty::tag::{Accessor, TagType};
+
+    let tmp = tempdir().unwrap();
+    let alb_dir = tmp.path().join("Kind of Blue DFF");
+    let out_dir = tmp.path().join("Kind of Blue [DSF]");
+    fs::create_dir_all(&alb_dir).unwrap();
+
+    let valid_bytes_per_ch = DSF_BLOCK_SIZE_PER_CHANNEL + 137;
+    let dff_path = alb_dir.join("01 So What.dff");
+    write_synthetic_dff_stereo(
+        &dff_path,
+        2_822_400,
+        valid_bytes_per_ch,
+        Some("So What"),
+        Some("Miles Davis"),
+    );
+    let src_dff_bytes_before = fs::read(&dff_path).unwrap();
+
+    let mut fake_jpg = vec![0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    fake_jpg.extend_from_slice(b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0");
+    fake_jpg.resize(1024, 0x42);
+    fake_jpg[1022] = 0xFF;
+    fake_jpg[1023] = 0xD9;
+    fs::write(alb_dir.join("cover.jpg"), &fake_jpg).unwrap();
+
+    let preview = inspect_dff_source(&alb_dir).unwrap();
+    assert_eq!(preview.tracks.len(), 1);
+    assert!(preview.has_cover);
+    assert_eq!(preview.tracks[0].title, "So What");
+    assert_eq!(preview.tracks[0].artist, "Miles Davis");
+    assert_eq!(preview.tracks[0].dsd_tier, "DSD64");
+
+    let ctrl = DffRemuxControl::new();
+    let mut progress_ticks = 0u32;
+    let res = convert_dff_to_dsf(&alb_dir, Some(&out_dir), &ctrl, |_| {
+        progress_ticks += 1;
+    })
+    .unwrap();
+    assert!(!res.cancelled);
+    assert_eq!(res.tracks_converted, 1);
+    assert!(res.all_verified_bit_exact);
+    assert!(res.cover_embedded);
+    assert!(progress_ticks >= 2);
+    assert_eq!(res.tracks[0].bitstream_hash_hex.len(), 32);
+
+    assert_eq!(fs::read(&dff_path).unwrap(), src_dff_bytes_before);
+
+    let out_dsf = std::path::PathBuf::from(&res.tracks[0].output_path);
+    assert!(out_dsf.is_file());
+    let (_, dsf_info) = open_and_parse_dsd_source(&out_dsf).unwrap();
+    assert_eq!(dsf_info.container, DsdContainerFormat::Dsf);
+    assert_eq!(dsf_info.block_size_per_channel, DSF_BLOCK_SIZE_PER_CHANNEL as u32);
+    assert_eq!(dsf_info.sample_count, (valid_bytes_per_ch as u64) * 8);
+    assert_eq!(dsf_info.valid_bytes_per_channel, valid_bytes_per_ch as u64);
+
+    let dsf_bytes = fs::read(&out_dsf).unwrap();
+    let sb2_offset = DSF_HEADER_BYTES + 2 * DSF_BLOCK_SIZE_PER_CHANNEL;
+    let ch0_tail = &dsf_bytes[sb2_offset + 137..sb2_offset + DSF_BLOCK_SIZE_PER_CHANNEL];
+    let ch1_tail = &dsf_bytes[sb2_offset + DSF_BLOCK_SIZE_PER_CHANNEL + 137
+        ..sb2_offset + 2 * DSF_BLOCK_SIZE_PER_CHANNEL];
+    assert!(ch0_tail.iter().all(|&b| b == DSF_TAIL_PAD_BYTE));
+    assert!(ch1_tail.iter().all(|&b| b == DSF_TAIL_PAD_BYTE));
+
+    let meta_ptr = u64::from_le_bytes(dsf_bytes[20..28].try_into().unwrap()) as usize;
+    assert!(meta_ptr >= DSF_HEADER_BYTES && meta_ptr < dsf_bytes.len());
+    let id3_slice = &dsf_bytes[meta_ptr..];
+    assert!(id3_slice.starts_with(b"ID3"));
+
+    let chunk_size = id3_slice.len() as u32;
+    let padded_chunk = chunk_size + (chunk_size & 1);
+    let mut wav_wrap = Vec::with_capacity(20 + padded_chunk as usize);
+    wav_wrap.extend_from_slice(b"RIFF");
+    wav_wrap.extend_from_slice(&(12u32 + padded_chunk).to_le_bytes());
+    wav_wrap.extend_from_slice(b"WAVEID3 ");
+    wav_wrap.extend_from_slice(&chunk_size.to_le_bytes());
+    wav_wrap.extend_from_slice(id3_slice);
+    if (chunk_size & 1) != 0 {
+        wav_wrap.push(0);
+    }
+    let tagged = Probe::with_file_type(std::io::Cursor::new(&wav_wrap), FileType::Wav)
+        .options(ParseOptions::new().read_properties(false))
+        .read()
+        .unwrap();
+    let tag = tagged.tag(TagType::Id3v2).expect("DSF must carry ID3v2 tag");
+    assert_eq!(tag.title().as_deref(), Some("So What"));
+    assert_eq!(tag.artist().as_deref(), Some("Miles Davis"));
+    assert_eq!(tag.pictures().len(), 1);
+    assert_eq!(tag.pictures()[0].data(), fake_jpg.as_slice());
+}
+
+#[test]
+fn v10_curation_quick_filters_dsd_native_hires96_and_unplayed() {
+    let tmp = tempdir().unwrap();
+    let files_dir = tmp.path().join("files");
+    let cache_dir = tmp.path().join("cache");
+    let music_dir = tmp.path().join("Music");
+    let cd_dir = music_dir.join("Label A").join("Redbook CD");
+    let hr_dir = music_dir.join("Label B").join("HiRes 96k Master");
+    let dsd_dir = music_dir.join("Label C").join("Native DSD64");
+    for d in [&files_dir, &cache_dir, &cd_dir, &hr_dir, &dsd_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    write_synthetic_wav_16bit_44k1(&cd_dir.join("01 CD Track.wav"), 44_100);
+    {
+        let sr = 96_000u32;
+        let payload = vec![0u8; (sr as usize) * 6];
+        let mut wav = Vec::with_capacity(44 + payload.len());
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + payload.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * 6).to_le_bytes());
+        wav.extend_from_slice(&6u16.to_le_bytes());
+        wav.extend_from_slice(&24u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&payload);
+        fs::write(hr_dir.join("01 Studio 96k.wav"), wav).unwrap();
+    }
+    write_synthetic_dsf_stereo(&dsd_dir.join("01 Pure DSD.dsf"), 2_822_400, 8192);
+
+    let sink = Arc::new(CaptureSink::new());
+    let core = AppCore::new_in_memory(files_dir, cache_dir, sink).unwrap();
+    core.dispatch_command("library_scan", &json!({ "roots": [&music_dir] }).to_string())
+        .unwrap();
+
+    let all = core.db.list_local_albums(None, None, false).unwrap();
+    assert_eq!(all.len(), 3);
+    let cd_alb = all.iter().find(|a| a.title.contains("Redbook")).unwrap();
+    core.db.record_album_play(&cd_alb.id).unwrap();
+
+    let dsd_page = core
+        .dispatch_command(
+            "library_list_albums_paged",
+            &json!({ "resTier": "dsd_native", "limit": 50, "offset": 0 }).to_string(),
+        )
+        .unwrap();
+    assert_eq!(dsd_page["total"], json!(1));
+
+    let hires96_page = core
+        .dispatch_command(
+            "library_list_albums_paged",
+            &json!({ "resTier": "hires_96_plus", "limit": 50, "offset": 0 }).to_string(),
+        )
+        .unwrap();
+    assert_eq!(hires96_page["total"], json!(2));
+
+    let unplayed_page = core
+        .dispatch_command(
+            "library_list_albums_paged",
+            &json!({ "resTier": "unplayed", "limit": 50, "offset": 0 }).to_string(),
+        )
+        .unwrap();
+    assert_eq!(unplayed_page["total"], json!(2));
 }

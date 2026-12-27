@@ -1238,6 +1238,56 @@ pub struct MasterPurityReport {
     pub ultrasonic_spectrum: Option<UltrasonicSpectrumReport>,
 }
 
+/// Per-track acoustic dynamic range row inside [`AlbumDrReport`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumDrTrackRow {
+    pub track_id: String,
+    pub disc_no: u32,
+    pub track_no: u32,
+    pub title: String,
+    pub duration_secs: f64,
+    pub format: String,
+    pub sample_rate: u32,
+    pub container_bit_depth: u16,
+    pub effective_bit_depth: u16,
+    pub dr_value: Option<u8>,
+    pub peak_dbfs: Option<f64>,
+    pub rms_dbfs: Option<f64>,
+    pub clipped_samples: u64,
+}
+
+/// Live progress event emitted during offline Album DR acoustic measurement.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumDrProgressEvent {
+    pub album_id: String,
+    pub done: u32,
+    pub total: u32,
+    pub current_track: String,
+    pub running: bool,
+}
+
+/// Complete offline Album DR acoustic archive & monospace `DR_Report.txt` export payload.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumDrReport {
+    pub album_id: String,
+    pub album_title: String,
+    pub artist: String,
+    pub folder_path: String,
+    pub format_summary: String,
+    pub official_album_dr: u8,
+    pub mean_dr: f64,
+    pub min_dr: u8,
+    pub max_dr: u8,
+    pub scanned_tracks: u32,
+    pub total_tracks: u32,
+    pub cancelled: bool,
+    pub tracks: Vec<AlbumDrTrackRow>,
+    pub report_text: String,
+}
+
 /// 128-bar acoustic waveform peak envelope returned to the Now Playing scrub rail.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

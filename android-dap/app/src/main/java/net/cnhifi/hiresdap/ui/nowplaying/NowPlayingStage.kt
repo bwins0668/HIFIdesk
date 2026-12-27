@@ -220,6 +220,12 @@ fun NowPlayingStage(
     val nowPlayingDeleting by viewModel.nowPlayingDeleting.collectAsStateWithLifecycle()
     val usbHwVol by viewModel.usbHwVolumeState.collectAsStateWithLifecycle()
     val onlineLyricsSearching by viewModel.onlineLyricsSearching.collectAsStateWithLifecycle()
+    val pcConnected by remember(viewModel) {
+        viewModel.pcLibraryState.map { it.connected }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
+    val pcDeviceName by remember(viewModel) {
+        viewModel.pcLibraryState.map { it.deviceName.orEmpty() }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = "")
     val colors = DapColors.current
 
     var activeCenterTab by remember { mutableStateOf(StageCenterTab.COVER) }
@@ -228,6 +234,7 @@ fun NowPlayingStage(
     var showAbCompareSheet by remember { mutableStateOf(false) }
     var showSleepTimerSheet by remember { mutableStateOf(false) }
     var showUsbVolumeSheet by remember { mutableStateOf(false) }
+    var showHandoffSheet by remember { mutableStateOf(false) }
     var deleteConfirmMode by remember { mutableStateOf(DeleteConfirmMode.IDLE) }
     var quickDeleteCountdownSecs by remember { mutableIntStateOf(3) }
     var deleteTargetMeta by remember { mutableStateOf(DeleteTargetFileMeta()) }
@@ -468,14 +475,16 @@ fun NowPlayingStage(
                 .padding(horizontal = 14.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            // Zone 1 (44dp): Dismiss + Center Signal Capsule (+ UAC HW Vol chip) + Purity + Pure Black
+            // Zone 1 (44dp): Dismiss + Center Signal Capsule (+ UAC HW Vol chip) + Handoff + Purity + Pure Black
             StageTopBar(
                 meta = meta,
                 usbHwVol = usbHwVol,
                 pureBlackMode = uiPrefs.pureBlackMode,
+                pcConnected = pcConnected,
                 onDismiss = onDismiss,
                 onOpenSignalPath = { showSignalPathSheet = true },
                 onOpenUsbVolume = { showUsbVolumeSheet = true },
+                onOpenHandoff = { showHandoffSheet = true },
                 onInspectPurity = {
                     val track = meta.currentTrack
                     val targetPath = resolveEffectiveAudioPath(track, meta)
@@ -837,6 +846,133 @@ fun NowPlayingStage(
             onDismiss = { showUsbVolumeSheet = false },
         )
     }
+
+    if (showHandoffSheet && pcConnected) {
+        CrossDeviceHandoffSheet(
+            pcDeviceName = pcDeviceName.ifBlank { "已配对电脑" },
+            onPushToPc = {
+                showHandoffSheet = false
+                viewModel.handoffPlaybackToPc()
+            },
+            onPickupFromPc = {
+                showHandoffSheet = false
+                viewModel.handoffPlaybackFromPc()
+            },
+            onDismiss = { showHandoffSheet = false },
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CrossDeviceHandoffSheet(
+    pcDeviceName: String,
+    onPushToPc: () -> Unit,
+    onPickupFromPc: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = DapColors.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.surface,
+        contentColor = colors.textPrimary,
+        scrimColor = colors.scrim,
+        shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = "跨端听歌接力 · $pcDeviceName",
+                color = colors.textPrimary,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Surface(
+                onClick = onPushToPc,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+                shape = RoundedCornerShape(10.dp),
+                color = colors.goldMuted,
+                border = BorderStroke(0.75.dp, colors.gold.copy(alpha = 0.55f)),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SwapHoriz,
+                        contentDescription = null,
+                        tint = colors.gold,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "推送至电脑续播",
+                            color = colors.gold,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "将当前曲目与播放进度无缝交接至电脑，并暂停本机",
+                            color = colors.textSecondary,
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+            }
+            Surface(
+                onClick = onPickupFromPc,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+                shape = RoundedCornerShape(10.dp),
+                color = colors.elevated,
+                border = BorderStroke(0.75.dp, colors.border),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = null,
+                        tint = colors.textPrimary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "接力电脑当前播放",
+                            color = colors.textPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "优先匹配本机无损曲库，未下载时自动无线直连续播",
+                            color = colors.textSecondary,
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+        }
+    }
 }
 
 // ============================================================================
@@ -848,9 +984,11 @@ private fun StageTopBar(
     meta: PlaybackMeta,
     usbHwVol: UsbHardwareVolumeState,
     pureBlackMode: Boolean,
+    pcConnected: Boolean,
     onDismiss: () -> Unit,
     onOpenSignalPath: () -> Unit,
     onOpenUsbVolume: () -> Unit,
+    onOpenHandoff: () -> Unit,
     onInspectPurity: () -> Unit,
     onTogglePureBlack: () -> Unit,
 ) {
@@ -1020,8 +1158,21 @@ private fun StageTopBar(
             }
         }
 
-        // Right Quick Buttons: Audio Source Analysis + Pure Black Blind Mode Toggle (44dp targets)
+        // Right Quick Buttons: Optional Cross-Device Handoff + Audio Source Analysis + Pure Black Toggle
         Row(verticalAlignment = Alignment.CenterVertically) {
+            if (pcConnected) {
+                IconButton(
+                    onClick = onOpenHandoff,
+                    modifier = Modifier.size(44.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SwapHoriz,
+                        contentDescription = "跨端听歌接力",
+                        tint = colors.gold,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
             IconButton(
                 onClick = onInspectPurity,
                 enabled = canInspectPurity,

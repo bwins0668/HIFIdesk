@@ -26,7 +26,8 @@ use tracing::{info, warn};
 use crate::db::Database;
 use crate::ecosystem::dual_storage;
 use crate::ecosystem::lan_sync::{
-    detect_local_ipv4, LAN_PIN_HEADER, MIN_FREE_SPACE_RESERVE_BYTES,
+    detect_local_ipv4, HandoffRequestWire, NowPlayingWireSnapshot, LAN_PIN_HEADER,
+    LIBRARY_PLAYLISTS_SYNCED_EVENT, MIN_FREE_SPACE_RESERVE_BYTES,
 };
 use crate::error::{AppError, AppResult};
 use crate::models::{emit_event, EventSink};
@@ -147,6 +148,17 @@ pub struct PcRemoteAlbumDetail {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PcRemotePlaylist {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub track_count: u32,
+    #[serde(default)]
+    pub tracks: Vec<PcRemoteTrack>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PcLibrarySnapshot {
     pub connected: bool,
     pub host: Option<String>,
@@ -156,6 +168,8 @@ pub struct PcLibrarySnapshot {
     pub album_count: usize,
     pub track_count: u32,
     pub albums: Vec<PcRemoteAlbum>,
+    #[serde(default)]
+    pub playlists: Vec<PcRemotePlaylist>,
     pub has_saved_pairing: bool,
 }
 
@@ -264,6 +278,26 @@ struct RawPcTrack {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawPcPlaylist {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default, alias = "track_count")]
+    track_count: u32,
+    #[serde(default)]
+    tracks: Vec<RawPcTrack>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPcPlaylistsResp {
+    #[serde(default)]
+    playlists: Vec<RawPcPlaylist>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawPcLibraryResp {
     #[serde(default, alias = "device_name")]
     device_name: Option<String>,
@@ -273,6 +307,8 @@ struct RawPcLibraryResp {
     track_count: Option<u32>,
     #[serde(default)]
     albums: Vec<RawPcAlbum>,
+    #[serde(default)]
+    playlists: Vec<RawPcPlaylist>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -288,6 +324,7 @@ struct PcClientSessionState {
     active_pairing: Option<PcSavedPairing>,
     cached_albums: Vec<PcRemoteAlbum>,
     cached_album_details: HashMap<String, PcRemoteAlbumDetail>,
+    cached_playlists: Vec<PcRemotePlaylist>,
     total_tracks: u32,
 }
 
@@ -371,6 +408,7 @@ impl PcHomeLibraryClient {
             album_count: st.cached_albums.len(),
             track_count: st.total_tracks,
             albums: st.cached_albums.clone(),
+            playlists: st.cached_playlists.clone(),
             has_saved_pairing: saved,
         }
     }
@@ -535,6 +573,11 @@ impl PcHomeLibraryClient {
             .into_iter()
             .map(|raw| convert_raw_pc_album(raw, &host, port, clean_pin))
             .collect();
+        let embedded_playlists: Vec<PcRemotePlaylist> = parsed
+            .playlists
+            .into_iter()
+            .map(|raw| convert_raw_pc_playlist(raw, &host, port, clean_pin))
+            .collect();
         let total_tracks = parsed.track_count.unwrap_or_else(|| {
             albums.iter().map(|a| a.track_count).sum()
         });
@@ -555,8 +598,12 @@ impl PcHomeLibraryClient {
             st.active_pairing = Some(pairing);
             st.cached_albums = albums;
             st.cached_album_details.clear();
+            st.cached_playlists = embedded_playlists;
             st.total_tracks = total_tracks;
         }
+
+        // Best-effort refresh full playlists with tracks from `GET /api/playlists`
+        let _ = self.fetch_pc_playlists().await;
 
         info!("Connected to PC Home Library {host}:{port}");
         Ok(self.snapshot())
@@ -591,6 +638,7 @@ impl PcHomeLibraryClient {
             st.active_pairing = None;
             st.cached_albums.clear();
             st.cached_album_details.clear();
+            st.cached_playlists.clear();
             st.total_tracks = 0;
         }
         if forget_saved {
@@ -1024,6 +1072,396 @@ impl PcHomeLibraryClient {
             "remoteAddedTracks": merged.get("addedTracks").and_then(|v| v.as_u64()).unwrap_or(0),
             "remoteAddedAlbums": merged.get("addedAlbums").and_then(|v| v.as_u64()).unwrap_or(0),
         }))
+    }
+
+    pub fn cached_playlists(&self) -> Vec<PcRemotePlaylist> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cached_playlists
+            .clone()
+    }
+
+    /// Fetch remote playlists (`GET /api/playlists`) from the connected PC Home Library.
+    pub async fn fetch_pc_playlists(&self) -> AppResult<Vec<PcRemotePlaylist>> {
+        let pairing = self
+            .active_pairing()
+            .ok_or_else(|| AppError::InvalidInput("尚未连接电脑曲库".to_string()))?;
+        let url = format!(
+            "http://{}:{}/api/playlists?pin={}",
+            pairing.host,
+            pairing.http_port,
+            urlencoding::encode(&pairing.pin),
+        );
+        let resp = match self
+            .http
+            .get(&url)
+            .header(LAN_PIN_HEADER, &pairing.pin)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return Err(AppError::Network(format!("获取电脑歌单失败: {e}"))),
+        };
+        if resp.status().as_u16() == 404 || resp.status().as_u16() == 405 {
+            return Ok(self.cached_playlists());
+        }
+        if !resp.status().is_success() {
+            return Err(AppError::Network(format!(
+                "获取电脑歌单失败 (HTTP {})",
+                resp.status().as_u16()
+            )));
+        }
+        let parsed: RawPcPlaylistsResp = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Parse(format!("解析电脑歌单列表失败: {e}")))?;
+        let playlists: Vec<PcRemotePlaylist> = parsed
+            .playlists
+            .into_iter()
+            .map(|raw| convert_raw_pc_playlist(raw, &pairing.host, pairing.http_port, &pairing.pin))
+            .collect();
+        {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.cached_playlists = playlists.clone();
+        }
+        Ok(playlists)
+    }
+
+    /// Bidirectional playlist sync: pulls PC playlists into local SQLite (linking any locally
+    /// stored tracks while keeping wireless stream mapping in `cached_playlists`) and pushes
+    /// local DAP playlists to PC via `POST /api/playlists/sync`.
+    pub async fn sync_playlists_with_pc(&self) -> AppResult<serde_json::Value> {
+        let pairing = self
+            .active_pairing()
+            .ok_or_else(|| AppError::InvalidInput("尚未连接电脑曲库".to_string()))?;
+
+        let remote_playlists = self.fetch_pc_playlists().await.unwrap_or_default();
+
+        // 1. Pull remote playlists into local SQLite
+        let db_pull = self.db.clone();
+        let remote_for_pull = remote_playlists.clone();
+        let (pulled_playlists, matched_local_tracks) = tokio::task::spawn_blocking(move || -> AppResult<(usize, usize)> {
+            let all_albums = db_pull.list_local_albums(None, None, false)?;
+            let mut album_titles: HashMap<String, String> = HashMap::new();
+            let mut track_by_rel: HashMap<String, String> = HashMap::new();
+            let mut track_by_ta: HashMap<(String, String), String> = HashMap::new();
+            let mut track_by_atn: HashMap<(String, u32), String> = HashMap::new();
+            for alb in &all_albums {
+                album_titles.insert(alb.id.clone(), alb.title.clone());
+                if let Ok(tracks) = db_pull.get_album_tracks(&alb.id) {
+                    for tr in tracks {
+                        let phys = crate::audio::scanner::extract_physical_path_from_uri_or_path(&tr.file_path);
+                        let phys_norm = phys.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+                        if let Some(fname) = phys.file_name().and_then(|n| n.to_str()) {
+                            let fk = fname.trim().to_ascii_lowercase();
+                            if !fk.is_empty() {
+                                track_by_rel.entry(fk).or_insert_with(|| tr.id.clone());
+                            }
+                        }
+                        let segs: Vec<&str> = phys_norm.split('/').filter(|s| !s.is_empty()).collect();
+                        if segs.len() >= 2 {
+                            let s2 = format!("{}/{}", segs[segs.len() - 2], segs[segs.len() - 1]);
+                            track_by_rel.entry(s2).or_insert_with(|| tr.id.clone());
+                        }
+                        let tn = norm_token(&tr.title);
+                        let an = norm_token(&tr.artist);
+                        if !tn.is_empty() {
+                            track_by_ta.entry((tn, an)).or_insert_with(|| tr.id.clone());
+                        }
+                        let aln = norm_token(&alb.title);
+                        if !aln.is_empty() && tr.track_no > 0 {
+                            track_by_atn.entry((aln, tr.track_no)).or_insert_with(|| tr.id.clone());
+                        }
+                    }
+                }
+            }
+
+            let existing = db_pull.list_playlists().unwrap_or_default();
+            let mut pulled = 0usize;
+            let mut matched_total = 0usize;
+            for rpl in &remote_for_pull {
+                let name = rpl.name.trim();
+                if name.is_empty() {
+                    continue;
+                }
+                let mut local_ids = Vec::new();
+                for tr in &rpl.tracks {
+                    let rel_norm = tr.relative_path.trim().replace('\\', "/").to_ascii_lowercase();
+                    let segs: Vec<&str> = rel_norm.split('/').filter(|s| !s.is_empty()).collect();
+                    let s2 = if segs.len() >= 2 {
+                        Some(format!("{}/{}", segs[segs.len() - 2], segs[segs.len() - 1]))
+                    } else {
+                        None
+                    };
+                    let fn_key = tr.file_name.trim().to_ascii_lowercase();
+                    let resolved = s2
+                        .as_deref()
+                        .and_then(|k| track_by_rel.get(k))
+                        .or_else(|| (!fn_key.is_empty()).then(|| track_by_rel.get(&fn_key)).flatten())
+                        .or_else(|| {
+                            let tn = norm_token(&tr.title);
+                            let an = norm_token(&tr.artist);
+                            (!tn.is_empty()).then(|| track_by_ta.get(&(tn, an))).flatten()
+                        })
+                        .or_else(|| {
+                            let aln = norm_token(&tr.album);
+                            (!aln.is_empty() && tr.track_no > 0)
+                                .then(|| track_by_atn.get(&(aln, tr.track_no)))
+                                .flatten()
+                        });
+                    if let Some(tid) = resolved {
+                        local_ids.push(tid.clone());
+                    }
+                }
+
+                let target_pl = if let Some(ex) = existing.iter().find(|p| p.name.trim().eq_ignore_ascii_case(name)) {
+                    ex.clone()
+                } else {
+                    db_pull.create_playlist(name)?
+                };
+                if !local_ids.is_empty() {
+                    let _ = db_pull.replace_playlist_tracks(&target_pl.id, &local_ids)?;
+                    matched_total = matched_total.saturating_add(local_ids.len());
+                }
+                pulled = pulled.saturating_add(1);
+            }
+            Ok((pulled, matched_total))
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("写入同步歌单失败: {e}")))??;
+
+        // 2. Push local DAP playlists to PC `POST /api/playlists/sync` (best-effort if PC supports it)
+        let db_push = self.db.clone();
+        let outgoing_playlists = tokio::task::spawn_blocking(move || -> AppResult<Vec<serde_json::Value>> {
+            let playlists = db_push.list_playlists().unwrap_or_default();
+            let albums = db_push.list_local_albums(None, None, false).unwrap_or_default();
+            let album_titles: HashMap<String, String> =
+                albums.into_iter().map(|a| (a.id, a.title)).collect();
+            let mut items = Vec::with_capacity(playlists.len());
+            for pl in playlists {
+                let tracks = db_push.get_playlist_tracks(&pl.id).unwrap_or_default();
+                let mut m3u_lines = vec!["#EXTM3U".to_string()];
+                let mut tr_json = Vec::with_capacity(tracks.len());
+                for tr in tracks {
+                    let phys = crate::audio::scanner::extract_physical_path_from_uri_or_path(&tr.file_path);
+                    let fname = phys.file_name().and_then(|n| n.to_str()).unwrap_or(&tr.title).to_string();
+                    m3u_lines.push(fname.clone());
+                    let alb_title = album_titles.get(&tr.album_id).cloned().unwrap_or_default();
+                    tr_json.push(serde_json::json!({
+                        "rel": fname,
+                        "title": tr.title,
+                        "artist": tr.artist,
+                        "album": alb_title,
+                        "trackNo": tr.track_no,
+                    }));
+                }
+                items.push(serde_json::json!({
+                    "name": pl.name,
+                    "m3u8": m3u_lines.join("\n"),
+                    "tracks": tr_json,
+                    "replace": false,
+                }));
+            }
+            Ok(items)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("读取本机歌单失败: {e}")))??;
+
+        let mut pushed_playlists = 0usize;
+        if !outgoing_playlists.is_empty() {
+            let sync_url = format!(
+                "http://{}:{}/api/playlists/sync?pin={}",
+                pairing.host,
+                pairing.http_port,
+                urlencoding::encode(&pairing.pin),
+            );
+            if let Ok(resp) = self
+                .http
+                .post(&sync_url)
+                .header(LAN_PIN_HEADER, &pairing.pin)
+                .json(&serde_json::json!({ "playlists": outgoing_playlists }))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<serde_json::Value>().await {
+                        pushed_playlists = val
+                            .get("syncedPlaylists")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.len())
+                            .unwrap_or(outgoing_playlists.len());
+                    }
+                }
+            }
+        }
+
+        if pulled_playlists > 0 {
+            emit_event(
+                self.sink.as_ref(),
+                LIBRARY_PLAYLISTS_SYNCED_EVENT,
+                &serde_json::json!({
+                    "syncedCount": pulled_playlists,
+                    "source": "pc_home_library",
+                }),
+            );
+        }
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "pulledPlaylists": pulled_playlists,
+            "pushedPlaylists": pushed_playlists,
+            "matchedLocalTracks": matched_local_tracks,
+            "remotePlaylists": remote_playlists,
+        }))
+    }
+
+    /// Fetch live now-playing snapshot from the connected PC (`GET /api/now-playing`).
+    pub async fn fetch_pc_now_playing(&self) -> AppResult<(PcSavedPairing, NowPlayingWireSnapshot)> {
+        let pairing = self
+            .active_pairing()
+            .ok_or_else(|| AppError::InvalidInput("尚未连接电脑曲库".to_string()))?;
+        let url = format!(
+            "http://{}:{}/api/now-playing?pin={}",
+            pairing.host,
+            pairing.http_port,
+            urlencoding::encode(&pairing.pin),
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .header(LAN_PIN_HEADER, &pairing.pin)
+            .send()
+            .await
+            .map_err(|e| AppError::Network(format!("获取电脑当前播放失败: {e}")))?;
+        if resp.status().as_u16() == 404 {
+            return Err(AppError::Network(
+                "电脑端当前版本尚未开启跨端听歌接力 (/api/now-playing)".to_string(),
+            ));
+        }
+        if !resp.status().is_success() {
+            return Err(AppError::Network(format!(
+                "电脑端返回状态 HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let snap: NowPlayingWireSnapshot = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Parse(format!("解析电脑当前播放状态失败: {e}")))?;
+        Ok((pairing, snap))
+    }
+
+    /// Push current DAP playback state to the connected PC (`POST /api/handoff`).
+    pub async fn push_handoff_to_pc(&self, payload: &HandoffRequestWire) -> AppResult<serde_json::Value> {
+        let pairing = self
+            .active_pairing()
+            .ok_or_else(|| AppError::InvalidInput("尚未连接电脑曲库".to_string()))?;
+        let url = format!(
+            "http://{}:{}/api/handoff?pin={}",
+            pairing.host,
+            pairing.http_port,
+            urlencoding::encode(&pairing.pin),
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .header(LAN_PIN_HEADER, &pairing.pin)
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| AppError::Network(format!("推送听歌接力至电脑失败: {e}")))?;
+        if resp.status().as_u16() == 404 {
+            return Err(AppError::Network(
+                "电脑端尚未开启跨端听歌接力 (/api/handoff)".to_string(),
+            ));
+        }
+        if !resp.status().is_success() {
+            return Err(AppError::Network(format!(
+                "电脑端接力请求失败 (HTTP {})",
+                resp.status().as_u16()
+            )));
+        }
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .unwrap_or_else(|_| serde_json::json!({ "ok": true }));
+        Ok(val)
+    }
+
+    /// Best-effort pause notification to PC after DAP picks up playback from PC.
+    pub async fn notify_pc_pause_after_pickup(&self, pairing: &PcSavedPairing) {
+        let url = format!(
+            "http://{}:{}/api/pause?pin={}",
+            pairing.host,
+            pairing.http_port,
+            urlencoding::encode(&pairing.pin),
+        );
+        let _ = self
+            .http
+            .post(&url)
+            .header(LAN_PIN_HEADER, &pairing.pin)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await;
+    }
+}
+
+fn convert_raw_pc_playlist(
+    raw: RawPcPlaylist,
+    host: &str,
+    port: u16,
+    pin: &str,
+) -> PcRemotePlaylist {
+    let tracks: Vec<PcRemoteTrack> = raw
+        .tracks
+        .into_iter()
+        .map(|tr| {
+            let tid = tr.id.clone();
+            let stream_url = if tid.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "http://{host}:{port}/api/stream?trackId={}&pin={}",
+                    urlencoding::encode(&tid),
+                    urlencoding::encode(pin),
+                )
+            };
+            PcRemoteTrack {
+                id: tid,
+                album_id: tr.album_id,
+                title: tr.title,
+                artist: tr.artist,
+                album: tr.album,
+                track_no: tr.track_no,
+                disc_no: tr.disc_no.max(1),
+                file_name: tr.file_name,
+                relative_path: tr.relative_path,
+                format: tr.format,
+                sample_rate: tr.sample_rate,
+                bit_depth: tr.bit_depth,
+                bitrate_kbps: tr.bitrate_kbps,
+                duration_secs: tr.duration_secs,
+                size_bytes: tr.size_bytes,
+                is_favorite: tr.is_favorite,
+                stream_url,
+            }
+        })
+        .collect();
+    let count = if raw.track_count > 0 {
+        raw.track_count
+    } else {
+        tracks.len() as u32
+    };
+    PcRemotePlaylist {
+        id: if raw.id.trim().is_empty() {
+            raw.name.clone()
+        } else {
+            raw.id
+        },
+        name: raw.name,
+        track_count: count,
+        tracks,
     }
 }
 

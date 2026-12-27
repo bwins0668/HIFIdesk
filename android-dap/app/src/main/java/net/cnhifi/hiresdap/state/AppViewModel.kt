@@ -170,9 +170,17 @@ object NativeCommands {
     const val PC_LIBRARY_PLAY_ALBUM = "pc_library_play_album"
     const val PC_LIBRARY_DOWNLOAD_ALBUM = "pc_library_download_album"
     const val PC_LIBRARY_SYNC_FAVORITES = "pc_library_sync_favorites"
+    const val PC_LIBRARY_LIST_PLAYLISTS = "pc_library_list_playlists"
+    const val PC_LIBRARY_SYNC_PLAYLISTS = "pc_library_sync_playlists"
+    const val PC_LIBRARY_PLAY_PLAYLIST = "pc_library_play_playlist"
+    const val PC_LIBRARY_HANDOFF_TO_PC = "pc_library_handoff_to_pc"
+    const val PC_LIBRARY_HANDOFF_FROM_PC = "pc_library_handoff_from_pc"
 
     const val FORENSIC_INSPECT_PURITY = "forensic_inspect_purity"
     const val FORENSIC_GET_RIP_LOGS = "forensic_get_rip_logs"
+    const val FORENSIC_MEASURE_ALBUM_DR = "forensic_measure_album_dr"
+    const val FORENSIC_CANCEL_ALBUM_DR = "forensic_cancel_album_dr"
+    const val FORENSIC_EXPORT_ALBUM_DR_TXT = "forensic_export_album_dr_txt"
     const val FORENSIC_WAVEFORM = "forensic_waveform"
     const val FORENSIC_MEDIA_ASSETS = "forensic_media_assets"
     const val LYRICS_FETCH_ONLINE = "lyrics_fetch_online"
@@ -190,6 +198,9 @@ object NativeCommands {
     const val TOOLS_INSPECT_SACD_ISO = "tools_inspect_sacd_iso"
     const val TOOLS_EXTRACT_SACD_ISO = "tools_extract_sacd_iso"
     const val TOOLS_CANCEL_SACD_EXTRACT = "tools_cancel_sacd_extract"
+    const val TOOLS_INSPECT_DFF_REMUX = "tools_inspect_dff_remux"
+    const val TOOLS_EXECUTE_DFF_TO_DSF = "tools_execute_dff_to_dsf"
+    const val TOOLS_CANCEL_DFF_TO_DSF = "tools_cancel_dff_to_dsf"
 
     const val STORAGE_SNAPSHOT = "storage_snapshot"
     const val STORAGE_CLEAN_JUNK = "storage_clean_junk"
@@ -717,6 +728,8 @@ class AppViewModel(
                 "storage:transfer-progress" -> "storage:transfer-progress"
                 "cue:split-progress" -> "cue:split-progress"
                 "sacd:export-progress", "sacd:extract-progress" -> "sacd:export-progress"
+                "dff:remux-progress" -> "dff:remux-progress"
+                "forensic:album-dr-progress" -> "forensic:album-dr-progress"
                 "updater:progress" -> "updater:progress"
                 "library:scan-progress" -> {
                     val evt = runCatching {
@@ -1044,6 +1057,24 @@ class AppViewModel(
             "sacd:export-progress", "sacd:extract-progress" -> {
                 val evt = DapJson.parseSacdExportProgress(JSONObject(payloadJson))
                 _libraryState.update { it.copy(sacdExportProgress = evt) }
+            }
+
+            "dff:remux-progress" -> {
+                val evt = DapJson.parseDffRemuxProgress(JSONObject(payloadJson))
+                _libraryState.update { it.copy(dffRemuxProgress = evt) }
+            }
+
+            "forensic:album-dr-progress" -> {
+                val evt = DapJson.parseAlbumDrProgress(JSONObject(payloadJson))
+                _purityState.update { it.copy(albumDrProgress = evt) }
+            }
+
+            "playback:handoff-received" -> {
+                val obj = runCatching { JSONObject(payloadJson) }.getOrNull()
+                val title = obj?.optString("title", "").orEmpty()
+                if (title.isNotBlank()) {
+                    pushToast("已接力续播: $title", ToastTone.SUCCESS)
+                }
             }
 
             "updater:progress" -> {
@@ -6027,11 +6058,96 @@ class AppViewModel(
                     _pcLibraryState.update { it.copy(syncingFavorites = false) }
                     refreshFavoriteTracks()
                     refreshPostLibraryScan()
+                    pushToast("已完成双向收藏同步", ToastTone.SUCCESS)
                 }
                 .onFailure { err ->
                     _pcLibraryState.update { it.copy(syncingFavorites = false) }
                     pushToast(err.message ?: "同步收藏失败", ToastTone.WARNING)
                 }
+        }
+    }
+
+    fun syncPlaylistsWithPc() {
+        scope.launch {
+            _pcLibraryState.update { it.copy(syncingPlaylists = true) }
+            invokeParsed(NativeCommands.PC_LIBRARY_SYNC_PLAYLISTS) { elem ->
+                DapJson.asJsonObject(elem)
+            }.onSuccess { obj ->
+                val remoteArr = obj.optJSONArray("remotePlaylists")
+                val remoteList = if (remoteArr != null) {
+                    (0 until remoteArr.length()).mapNotNull { idx ->
+                        remoteArr.optJSONObject(idx)?.let(DapJson::parsePcRemotePlaylist)
+                    }
+                } else {
+                    _pcLibraryState.value.playlists
+                }
+                val pulled = obj.optInt("pulledPlaylists", 0)
+                val pushed = obj.optInt("pushedPlaylists", 0)
+                _pcLibraryState.update {
+                    it.copy(syncingPlaylists = false, playlists = remoteList)
+                }
+                refreshPlaylists()
+                pushToast("歌单同步完成（拉取 $pulled / 推送 $pushed）", ToastTone.SUCCESS)
+            }.onFailure { err ->
+                _pcLibraryState.update { it.copy(syncingPlaylists = false) }
+                pushToast(err.message ?: "同步歌单失败", ToastTone.WARNING)
+            }
+        }
+    }
+
+    fun playPcPlaylist(playlistId: String, startIndex: Int = 0) {
+        scope.launch {
+            val args = JSONObject()
+                .put("playlistId", playlistId)
+                .put("startIndex", startIndex)
+            invokeParsed(NativeCommands.PC_LIBRARY_PLAY_PLAYLIST, args) { elem ->
+                DapJson.parsePlaybackMeta(DapJson.asJsonObject(elem))
+            }.onSuccess { meta ->
+                applyPlaybackMeta(meta)
+                setNowPlayingExpanded(true)
+            }.onFailure { err ->
+                pushToast(err.message ?: "播放电脑歌单失败", ToastTone.WARNING)
+            }
+        }
+    }
+
+    fun handoffPlaybackToPc() {
+        scope.launch {
+            _pcLibraryState.update { it.copy(handoffBusy = true) }
+            invokeParsed(NativeCommands.PC_LIBRARY_HANDOFF_TO_PC) { elem ->
+                DapJson.asJsonObject(elem)
+            }.onSuccess { obj ->
+                _pcLibraryState.update { it.copy(handoffBusy = false) }
+                val title = obj.optString("title", "")
+                pushToast(
+                    if (title.isNotBlank()) "已推送至电脑续播: $title" else "已推送至电脑续播",
+                    ToastTone.SUCCESS,
+                )
+            }.onFailure { err ->
+                _pcLibraryState.update { it.copy(handoffBusy = false) }
+                pushToast(err.message ?: "推送接力至电脑失败", ToastTone.WARNING)
+            }
+        }
+    }
+
+    fun handoffPlaybackFromPc() {
+        scope.launch {
+            _pcLibraryState.update { it.copy(handoffBusy = true) }
+            invokeParsed(NativeCommands.PC_LIBRARY_HANDOFF_FROM_PC) { elem ->
+                DapJson.asJsonObject(elem)
+            }.onSuccess { obj ->
+                _pcLibraryState.update { it.copy(handoffBusy = false) }
+                val title = obj.optString("title", "")
+                val mode = obj.optString("deliveryMode", "")
+                val modeText = if (mode == "local") "本机无损" else "无线直连"
+                pushToast(
+                    if (title.isNotBlank()) "已接力电脑播放 ($modeText): $title" else "已接力电脑播放",
+                    ToastTone.SUCCESS,
+                )
+            }.onFailure { err ->
+                _pcLibraryState.update { it.copy(handoffBusy = false) }
+                pushToast(err.message ?: "接力电脑播放失败", ToastTone.WARNING)
+            }
         }
     }
 
@@ -6047,13 +6163,20 @@ class AppViewModel(
         endSecs: Double? = null,
         initialTab: String = "purity",
         folderPath: String = "",
+        albumId: String = "",
     ) {
+        val resolvedAlbumId = albumId.ifBlank {
+            _libraryState.value.selectedAlbum?.id
+                ?: _playbackMeta.value.currentTrack?.albumId
+                ?: ""
+        }
         _purityState.value = PurityUiState(
             open = true,
             loading = true,
             trackTitle = trackTitle,
             filePath = filePath,
             folderPath = folderPath,
+            albumId = resolvedAlbumId,
             initialTab = initialTab,
             ripLogsLoading = true,
             ripLogs = emptyList(),
@@ -6117,6 +6240,7 @@ class AppViewModel(
             trackTitle = album.title,
             filePath = album.folderPath,
             folderPath = album.folderPath,
+            albumId = album.id,
             initialTab = "riplog",
             ripLogsLoading = true,
             ripLogs = emptyList(),
@@ -6133,7 +6257,104 @@ class AppViewModel(
         }
     }
 
+    fun openAlbumDrMeasurement(album: LocalAlbum) {
+        _purityState.value = PurityUiState(
+            open = true,
+            loading = false,
+            trackTitle = album.title,
+            filePath = album.folderPath,
+            folderPath = album.folderPath,
+            albumId = album.id,
+            initialTab = "album_dr",
+            ripLogsLoading = true,
+            albumDrLoading = true,
+            albumDrProgress = AlbumDrProgressEvent(albumId = album.id, total = album.trackCount, running = true),
+            albumDrReport = null,
+            albumDrError = null,
+            albumDrExportedPath = null,
+        )
+        scope.launch {
+            val logs = invokeParsed(
+                NativeCommands.FORENSIC_GET_RIP_LOGS,
+                JSONObject().put("folderPath", album.folderPath),
+            ) { elem ->
+                val arr = elem as? JSONArray ?: JSONArray()
+                DapJson.parseRipLogList(arr)
+            }.getOrDefault(emptyList())
+            _purityState.update { it.copy(ripLogsLoading = false, ripLogs = logs) }
+        }
+        measureAlbumDr(album.id)
+    }
+
+    fun measureAlbumDr(albumId: String) {
+        val cleanId = albumId.trim()
+        if (cleanId.isEmpty()) return
+        scope.launch {
+            _purityState.update {
+                it.copy(
+                    albumId = cleanId,
+                    albumDrLoading = true,
+                    albumDrError = null,
+                    albumDrExportedPath = null,
+                    albumDrProgress = AlbumDrProgressEvent(albumId = cleanId, running = true),
+                )
+            }
+            invokeParsed(
+                NativeCommands.FORENSIC_MEASURE_ALBUM_DR,
+                JSONObject().put("albumId", cleanId),
+            ) { elem ->
+                DapJson.parseAlbumDrReport(DapJson.asJsonObject(elem))
+            }.onSuccess { report ->
+                _purityState.update {
+                    it.copy(
+                        albumDrLoading = false,
+                        albumDrReport = report,
+                        albumDrProgress = it.albumDrProgress.copy(
+                            done = report.scannedTracks,
+                            total = report.totalTracks,
+                            running = false,
+                        ),
+                    )
+                }
+            }.onFailure { err ->
+                _purityState.update {
+                    it.copy(
+                        albumDrLoading = false,
+                        albumDrError = err.message ?: "整专动态范围测量失败",
+                        albumDrProgress = it.albumDrProgress.copy(running = false),
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelAlbumDrMeasurement() {
+        scope.launch { invokeCommand(NativeCommands.FORENSIC_CANCEL_ALBUM_DR) }
+    }
+
+    fun exportAlbumDrReportTxt(folderPath: String, albumId: String, reportText: String) {
+        if (reportText.isBlank()) return
+        scope.launch {
+            val args = JSONObject().put("reportText", reportText).apply {
+                if (folderPath.isNotBlank()) put("folderPath", folderPath)
+                if (albumId.isNotBlank()) put("albumId", albumId)
+            }
+            invokeParsed(NativeCommands.FORENSIC_EXPORT_ALBUM_DR_TXT, args) { elem ->
+                DapJson.asJsonObject(elem)
+            }.onSuccess { obj ->
+                val saved = obj.optString("savedPath", "")
+                _purityState.update { it.copy(albumDrExportedPath = saved.ifBlank { "DR_Report.txt" }) }
+                pushToast("已导出 DR_Report.txt", ToastTone.SUCCESS)
+            }.onFailure { err ->
+                pushToast(err.message ?: "导出 DR_Report.txt 失败", ToastTone.ERROR)
+            }
+        }
+    }
+
     fun closePurityDialog() {
+        if (_purityState.value.albumDrLoading) {
+            cancelAlbumDrMeasurement()
+        }
         _purityState.update { it.copy(open = false) }
     }
 
@@ -6650,6 +6871,86 @@ class AppViewModel(
 
     fun cancelSacdExtract() {
         scope.launch { invokeCommand(NativeCommands.TOOLS_CANCEL_SACD_EXTRACT) }
+    }
+
+    fun openDffRemuxWithPath(inputPath: String) {
+        val clean = inputPath.trim()
+        if (clean.isEmpty()) {
+            openLosslessToolbox("dff")
+            return
+        }
+        inspectDffRemux(clean)
+    }
+
+    fun inspectDffRemux(inputPath: String) {
+        val clean = inputPath.trim()
+        _libraryState.update {
+            it.copy(
+                toolboxOpen = true,
+                toolboxMode = "dff",
+                dffRemuxPreview = null,
+                dffRemuxProgress = it.dffRemuxProgress.copy(inputPath = clean),
+            )
+        }
+        if (clean.isEmpty()) return
+        scope.launch {
+            invokeParsed(
+                NativeCommands.TOOLS_INSPECT_DFF_REMUX,
+                JSONObject().put("inputPath", clean),
+            ) { elem ->
+                DapJson.parseDffRemuxPreview(DapJson.asJsonObject(elem))
+            }.onSuccess { preview ->
+                _libraryState.update { it.copy(dffRemuxPreview = preview) }
+            }.onFailure { err ->
+                pushToast(err.message ?: "解析 DFF 文件失败", ToastTone.ERROR)
+            }
+        }
+    }
+
+    fun executeDffToDsfRemux(inputPath: String, outputDir: String? = null) {
+        val clean = inputPath.trim()
+        if (clean.isEmpty()) return
+        scope.launch {
+            _libraryState.update {
+                it.copy(
+                    toolboxOpen = true,
+                    toolboxMode = "dff",
+                    dffRemuxProgress = DffRemuxProgressEvent(
+                        inputPath = clean,
+                        running = true,
+                        message = "正在 1-bit 无损封装 DSF...",
+                    ),
+                )
+            }
+            val args = JSONObject().apply {
+                put("inputPath", clean)
+                if (!outputDir.isNullOrBlank()) put("outputDir", outputDir)
+            }
+            invokeParsed(NativeCommands.TOOLS_EXECUTE_DFF_TO_DSF, args) { elem ->
+                DapJson.parseDffRemuxResult(DapJson.asJsonObject(elem))
+            }.onSuccess { res ->
+                _libraryState.update {
+                    it.copy(
+                        dffRemuxProgress = it.dffRemuxProgress.copy(running = false, progress = 1.0),
+                        lastDffRemuxResult = res,
+                    )
+                }
+                refreshOwnedAlbumDigests()
+                loadAlbumsPage(reset = true, preserveLoadedSpan = true)
+                if (_libraryState.value.albums.isNotEmpty()) {
+                    refreshAlbums()
+                }
+                val verifiedText = if (res.allVerifiedBitExact) " · 1-bit 校验一致" else ""
+                pushToast("DFF 转 DSF 完成 (${res.tracksConverted} 首$verifiedText)", ToastTone.SUCCESS)
+            }.onFailure { err ->
+                _libraryState.update { it.copy(dffRemuxProgress = it.dffRemuxProgress.copy(running = false)) }
+                pushToast(err.message ?: "DFF 转 DSF 失败", ToastTone.ERROR)
+            }
+        }
+    }
+
+    fun cancelDffToDsfRemux() {
+        scope.launch { invokeCommand(NativeCommands.TOOLS_CANCEL_DFF_TO_DSF) }
     }
 
     // ========================================================================

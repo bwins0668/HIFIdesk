@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Download
@@ -36,6 +37,7 @@ import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -69,6 +71,7 @@ import net.cnhifi.hiresdap.state.AppViewModel
 import net.cnhifi.hiresdap.state.PcDiscoveredHost
 import net.cnhifi.hiresdap.state.PcLibraryUiState
 import net.cnhifi.hiresdap.state.PcRemoteAlbum
+import net.cnhifi.hiresdap.state.PcRemotePlaylist
 import net.cnhifi.hiresdap.state.PcRemoteTrack
 import net.cnhifi.hiresdap.ui.components.AlbumThumbImage
 import net.cnhifi.hiresdap.ui.components.formatDurationClock
@@ -134,6 +137,10 @@ fun PcHomeLibrarySubView(
                 showConnectDialog = true
             },
             onSyncFavorites = viewModel::syncFavoritesWithPc,
+            onSyncPlaylists = viewModel::syncPlaylistsWithPc,
+            onHandoffFromPc = viewModel::handoffPlaybackFromPc,
+            onHandoffToPc = viewModel::handoffPlaybackToPc,
+            onPlayPlaylist = { plId, idx -> viewModel.playPcPlaylist(plId, idx) },
             onDisconnect = { viewModel.disconnectPcLibrary(forgetSaved = false) },
             onOpenAlbum = viewModel::openPcAlbumDetail,
         )
@@ -173,9 +180,14 @@ private fun PcLibraryOverview(
     onOpenManualConnect: () -> Unit,
     onSelectDiscoveredHost: (PcDiscoveredHost) -> Unit,
     onSyncFavorites: () -> Unit,
+    onSyncPlaylists: () -> Unit,
+    onHandoffFromPc: () -> Unit,
+    onHandoffToPc: () -> Unit,
+    onPlayPlaylist: (String, Int) -> Unit,
     onDisconnect: () -> Unit,
     onOpenAlbum: (PcRemoteAlbum) -> Unit,
 ) {
+    var activeSection by rememberSaveable { mutableStateOf("albums") }
     Column(modifier = Modifier.fillMaxSize()) {
         // Compact Connection Status Strip
         Surface(
@@ -250,7 +262,7 @@ private fun PcLibraryOverview(
                                 border = BorderStroke(0.75.dp, DapColors.border),
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
@@ -261,7 +273,35 @@ private fun PcLibraryOverview(
                                         modifier = Modifier.size(13.dp),
                                     )
                                     Text(
-                                        text = if (pcState.syncingFavorites) "同步中" else "同步收藏",
+                                        text = if (pcState.syncingFavorites) "同步中" else "收藏",
+                                        color = DapColors.textPrimary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                            Surface(
+                                onClick = onSyncPlaylists,
+                                enabled = !pcState.syncingPlaylists,
+                                modifier = Modifier.heightIn(min = 36.dp),
+                                shape = RoundedCornerShape(7.dp),
+                                color = DapColors.elevated,
+                                border = BorderStroke(0.75.dp, DapColors.border),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.PlaylistPlay,
+                                        contentDescription = null,
+                                        tint = DapColors.gold,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Text(
+                                        text = if (pcState.syncingPlaylists) "同步中" else "同步歌单",
                                         color = DapColors.textPrimary,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Medium,
@@ -335,6 +375,77 @@ private fun PcLibraryOverview(
                                         fontWeight = FontWeight.SemiBold,
                                     )
                                 }
+                            }
+                        }
+                    }
+                }
+
+                if (pcState.connected) {
+                    HorizontalDivider(thickness = 0.5.dp, color = DapColors.borderSubtle)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Surface(
+                            onClick = onHandoffFromPc,
+                            enabled = !pcState.handoffBusy,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 38.dp),
+                            shape = RoundedCornerShape(7.dp),
+                            color = DapColors.goldMuted,
+                            border = BorderStroke(0.75.dp, DapColors.gold.copy(alpha = 0.5f)),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.SwapHoriz,
+                                    contentDescription = null,
+                                    tint = DapColors.gold,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = "接力电脑当前播放",
+                                    color = DapColors.gold,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        Surface(
+                            onClick = onHandoffToPc,
+                            enabled = !pcState.handoffBusy,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 38.dp),
+                            shape = RoundedCornerShape(7.dp),
+                            color = DapColors.elevated,
+                            border = BorderStroke(0.75.dp, DapColors.border),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Computer,
+                                    contentDescription = null,
+                                    tint = DapColors.textPrimary,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = "推送至电脑续播",
+                                    color = DapColors.textPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                         }
                     }
@@ -445,6 +556,87 @@ private fun PcLibraryOverview(
                 }
             }
         } else {
+            if (pcState.playlists.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val albSel = activeSection != "playlists"
+                    Surface(
+                        onClick = { activeSection = "albums" },
+                        modifier = Modifier.heightIn(min = 36.dp),
+                        shape = RoundedCornerShape(7.dp),
+                        color = if (albSel) DapColors.goldMuted else DapColors.surface,
+                        border = BorderStroke(
+                            0.75.dp,
+                            if (albSel) DapColors.gold.copy(alpha = 0.55f) else DapColors.border,
+                        ),
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "专辑 (${pcState.albums.size})",
+                                color = if (albSel) DapColors.gold else DapColors.textSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = if (albSel) FontWeight.SemiBold else FontWeight.Medium,
+                                style = DapTypography.tabularClock.copy(fontSize = 12.sp),
+                            )
+                        }
+                    }
+                    Surface(
+                        onClick = { activeSection = "playlists" },
+                        modifier = Modifier.heightIn(min = 36.dp),
+                        shape = RoundedCornerShape(7.dp),
+                        color = if (!albSel) DapColors.goldMuted else DapColors.surface,
+                        border = BorderStroke(
+                            0.75.dp,
+                            if (!albSel) DapColors.gold.copy(alpha = 0.55f) else DapColors.border,
+                        ),
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "歌单 (${pcState.playlists.size})",
+                                color = if (!albSel) DapColors.gold else DapColors.textSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = if (!albSel) FontWeight.SemiBold else FontWeight.Medium,
+                                style = DapTypography.tabularClock.copy(fontSize = 12.sp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (activeSection == "playlists" && pcState.playlists.isNotEmpty()) {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentPadding = PaddingValues(
+                        start = 12.dp,
+                        end = 12.dp,
+                        top = 4.dp,
+                        bottom = bottomContentPadding + 16.dp,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    itemsIndexed(
+                        items = pcState.playlists,
+                        key = { idx, pl -> "pc_pl_${pl.id}_$idx" },
+                    ) { _, pl ->
+                        PcRemotePlaylistCard(
+                            playlist = pl,
+                            onPlay = { onPlayPlaylist(pl.id, 0) },
+                        )
+                    }
+                }
+            } else {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(gridColumns.coerceIn(2, 3)),
                 modifier = Modifier
@@ -513,6 +705,70 @@ private fun PcLibraryOverview(
                     }
                 }
             }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PcRemotePlaylistCard(
+    playlist: PcRemotePlaylist,
+    onPlay: () -> Unit,
+) {
+    Surface(
+        onClick = onPlay,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp),
+        shape = RoundedCornerShape(10.dp),
+        color = DapColors.surface,
+        border = BorderStroke(0.75.dp, DapColors.border),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(DapColors.goldMuted),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.PlaylistPlay,
+                    contentDescription = null,
+                    tint = DapColors.gold,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = playlist.name,
+                    color = DapColors.textPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${playlist.trackCount} 首曲目 · 无线直连或本地匹配播放",
+                    color = DapColors.textSecondary,
+                    fontSize = 11.sp,
+                    style = DapTypography.tabularClock.copy(fontSize = 11.sp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(
+                imageVector = Icons.Rounded.PlayArrow,
+                contentDescription = "播放歌单",
+                tint = DapColors.gold,
+                modifier = Modifier.size(20.dp),
+            )
         }
     }
 }

@@ -251,6 +251,9 @@ private val LIBRARY_SUB_TABS: List<Pair<String, String>> = listOf(
 
 private val RES_TIER_PILLS: List<Pair<String, String>> = listOf(
     "ALL" to "全部",
+    "dsd_native" to "DSD 原生",
+    "hires_96_plus" to "高解析 96kHz+",
+    "unplayed" to "未播放专辑",
     "cd" to "CD 44.1/48k",
     "hires" to "Hi-Res 88.2/96k",
     "ultra" to "Ultra 176.4/192k",
@@ -1731,7 +1734,20 @@ fun LibraryScreen(
                         endSecs = target.track.endSecs,
                         initialTab = "riplog",
                         folderPath = target.parentAlbum?.folderPath.orEmpty(),
+                        albumId = target.track.albumId,
                     )
+                }
+            },
+            onMeasureAlbumDr = {
+                contextTarget = null
+                val album = when (target) {
+                    is ContextTarget.Album -> target.album
+                    is ContextTarget.Track -> target.parentAlbum ?: albumsById[target.track.albumId]
+                }
+                if (album != null) {
+                    viewModel.openAlbumDrMeasurement(album)
+                } else {
+                    viewModel.pushToast("未找到所属本地专辑信息", ToastTone.WARNING)
                 }
             },
             onOpenSingleTrackTags = {
@@ -1762,10 +1778,14 @@ fun LibraryScreen(
                         when {
                             cached != null && isVirtualImageSingleTrack(cached) ->
                                 openLosslessSplitForTrack(cached)
+                            cached != null && cached.filePath.endsWith(".dff", ignoreCase = true) ->
+                                viewModel.openDffRemuxWithPath(folder.ifBlank { cached.filePath })
                             folder.endsWith(".cue", ignoreCase = true) ->
                                 viewModel.openCueSplitterWithPath(folder)
                             folder.endsWith(".iso", ignoreCase = true) ->
                                 viewModel.openSacdExtractorWithPath(folder)
+                            target.album.formatBadge.contains("DFF", ignoreCase = true) ->
+                                viewModel.openDffRemuxWithPath(folder)
                             target.album.formatBadge.contains("ISO", ignoreCase = true) ->
                                 viewModel.openLosslessToolbox("sacd")
                             else -> viewModel.openLosslessToolbox("cue")
@@ -6579,6 +6599,7 @@ private fun LibraryContextMenuDialog(
     onSetAbSlotB: () -> Unit,
     onInspectPurity: () -> Unit,
     onInspectRipLogs: () -> Unit,
+    onMeasureAlbumDr: () -> Unit,
     onOpenSingleTrackTags: () -> Unit,
     onOpenCoverAndTags: () -> Unit,
     onOpenLosslessToolbox: () -> Unit,
@@ -6746,6 +6767,12 @@ private fun LibraryContextMenuDialog(
                         label = "音源分析",
                         iconTint = DapColors.emerald,
                         onClick = onInspectPurity,
+                    )
+                    ContextMenuRow(
+                        icon = Icons.Rounded.GraphicEq,
+                        label = "整专声学测量",
+                        iconTint = DapColors.gold,
+                        onClick = onMeasureAlbumDr,
                     )
                     ContextMenuRow(
                         icon = Icons.Rounded.Description,
@@ -7443,7 +7470,9 @@ private fun filterAndSortAlbums(
 ): List<LocalAlbum> {
     val q = searchQuery.trim().lowercase(Locale.ROOT)
     val filtered = albums.filter { album ->
-        matchesResTierFilter(album.formatBadge, album.sampleRate, album.bitDepth, album.folderPath, null, resTierFilter) &&
+        val matchesUnplayed = !resTierFilter.equals("unplayed", ignoreCase = true) || album.playCount <= 0
+        matchesUnplayed &&
+            matchesResTierFilter(album.formatBadge, album.sampleRate, album.bitDepth, album.folderPath, null, resTierFilter) &&
             matchesContainerFilter(album.formatBadge, album.folderPath, containerFilter) &&
             (q.isEmpty() ||
                 album.title.lowercase(Locale.ROOT).contains(q) ||
@@ -7520,6 +7549,9 @@ private fun matchesResTierFilter(
         fmt.contains("DST") || p.endsWith(".dsf") || p.endsWith(".dff") || sampleRate >= 2_822_400
 
     return when (resTier.lowercase(Locale.US)) {
+        "dsd_native" -> isDsd
+        "hires_96_plus" -> isDsd || sampleRate >= 96_000
+        "unplayed" -> true
         "sacd_iso" -> isIso
         "cue" -> isCue
         "dsd256_plus" -> isDsd && !isIso && (sampleRate >= 11_289_600 || fmt.contains("DSD256") || fmt.contains("DSD512") || fmt.contains("DSD1024"))
