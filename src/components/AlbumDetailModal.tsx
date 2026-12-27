@@ -1026,7 +1026,7 @@ export const AlbumDetailModal: React.FC = () => {
       aria-modal="true"
       data-top-modal="true"
       aria-label={title}
-      className="fixed inset-0 z-40 flex items-center justify-center p-4 sm:p-6 bg-black/75 backdrop-blur-sm"
+      className="fixed inset-0 z-40 flex items-center justify-center p-4 sm:p-6 bg-black/75"
       onClick={(e) => {
         if (e.target === e.currentTarget && !isModalBusy) closeAlbumDetail();
       }}

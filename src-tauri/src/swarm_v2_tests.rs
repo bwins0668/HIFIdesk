@@ -113,6 +113,7 @@ fn make_dap_album(
         total_bytes: 500_000_000,
         total_duration_secs: 2400.0,
         cover_path: None,
+        cover_thumb_path: None,
         cover_updated_at: 0,
     }
 }

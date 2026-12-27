@@ -45,7 +45,7 @@ pub struct SiteRules {
     pub politeness: PolitenessRules,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SiteRoutes {
     pub home: String,
@@ -60,7 +60,7 @@ pub struct SiteRoutes {
     pub member_status: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SiteQueryParams {
     pub search_key: String,
@@ -71,7 +71,7 @@ pub struct SiteQueryParams {
     pub album_id_param: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthRules {
     pub login_redirect_markers: Vec<String>,
@@ -85,7 +85,7 @@ pub struct AuthRules {
     pub login_error_selectors: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogRules {
     pub card_container_selectors: Vec<String>,
@@ -111,7 +111,7 @@ pub struct CatalogRules {
     pub artist_summary_bio_selector: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ChanpaiRules {
     pub card_selector: String,
@@ -121,7 +121,7 @@ pub struct ChanpaiRules {
     pub desc_selector: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct FreeAuditionRules {
     pub group_selector: String,
@@ -129,7 +129,7 @@ pub struct FreeAuditionRules {
     pub known_groups: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct LatestRules {
     pub day_item_selector: String,
@@ -143,7 +143,7 @@ pub struct LatestRules {
     pub row_desc_selector: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct DetailRules {
     pub cover_selector: String,
@@ -163,7 +163,7 @@ pub struct DetailRules {
     pub download_title_selector: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RegexRules {
     pub album_id_from_href: String,
@@ -174,7 +174,7 @@ pub struct RegexRules {
     pub format_badge_in_desc: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PolitenessRules {
     pub min_request_interval_ms: u64,
@@ -194,9 +194,25 @@ impl SiteRules {
         DEFAULT_SITE_RULES_JSON
     }
 
+    fn fallback_empty() -> Self {
+        Self {
+            version: String::new(),
+            base_url: String::new(),
+            routes: SiteRoutes::default(),
+            query_params: SiteQueryParams::default(),
+            auth: AuthRules::default(),
+            catalog: CatalogRules::default(),
+            chanpai: ChanpaiRules::default(),
+            free_audition: FreeAuditionRules::default(),
+            latest: LatestRules::default(),
+            detail: DetailRules::default(),
+            regexes: RegexRules::default(),
+            politeness: PolitenessRules::default(),
+        }
+    }
+
     pub fn default_rules() -> Self {
-        serde_json::from_str(DEFAULT_SITE_RULES_JSON)
-            .expect("embedded site_rules.json must be valid SiteRules JSON")
+        serde_json::from_str(DEFAULT_SITE_RULES_JSON).unwrap_or_else(|_| Self::fallback_empty())
     }
 
     pub fn load_or_default(path: Option<&Path>) -> Self {

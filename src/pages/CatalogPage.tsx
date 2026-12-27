@@ -1288,7 +1288,7 @@ export const CatalogPage: React.FC = () => {
               className={`absolute top-2 right-2 w-5 h-5 rounded-md flex items-center justify-center border transition-colors ${
                 isSelected
                   ? 'bg-[#D4A853] border-[#D4A853] text-[#111215]'
-                  : 'bg-[#0C0D10]/85 border-white/25 text-transparent backdrop-blur-md'
+                  : 'bg-[#0C0D10]/90 border-white/25 text-transparent'
               }`}
             >
               <Check className="w-3.5 h-3.5 stroke-[2.8]" />
@@ -1302,7 +1302,7 @@ export const CatalogPage: React.FC = () => {
   return (
     <div className="min-h-full flex flex-col">
       {/* Top Sticky Search & Sync Header */}
-      <header className="sticky top-0 z-20 bg-[#0C0D10]/[0.97] backdrop-blur-xl shadow-[0_8px_24px_rgba(0,0,0,0.45)] border-b border-white/[0.07] px-6 py-3.5">
+      <header className="sticky top-0 z-20 bg-[#0C0D10]/[0.97] shadow-[0_8px_24px_rgba(0,0,0,0.45)] border-b border-white/[0.07] px-6 py-3.5">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3.5">
           {/* History Controls + Section Title / Label Breadcrumb */}
           <div className="flex items-center gap-2.5 min-w-0">
@@ -2041,7 +2041,7 @@ export const CatalogPage: React.FC = () => {
           title="回到顶部"
           className={`fixed right-6 ${
             abCompareActive ? 'bottom-[156px]' : 'bottom-[100px]'
-          } z-30 px-3 py-1.5 rounded-full bg-[#161920]/95 hover:bg-[#1C2029] border border-white/[0.12] text-[#ECEEF2] text-[12px] font-medium inline-flex items-center gap-1.5 shadow-panel backdrop-blur-md transition-all`}
+          } z-30 px-3 py-1.5 rounded-full bg-[#161920] hover:bg-[#1C2029] border border-white/[0.09] text-[#ECEEF2] text-[12px] font-medium inline-flex items-center gap-1.5 shadow-panel transition-all`}
         >
           <ArrowUp className="w-3.5 h-3.5 text-[#D4A853]" />
           <span>顶部</span>

@@ -843,7 +843,7 @@ const UnifiedAudioOutputPopoverContent: React.FC<{ onClose: () => void }> = ({ o
         role="dialog"
         aria-label="信号链路"
         style={{ right: rightOffsetPx }}
-        className="fixed bottom-[92px] z-40 w-[384px] max-w-[calc(100vw-16px)] max-h-[calc(100vh-108px)] overflow-y-auto overscroll-contain flex flex-col rounded-xl bg-[#121419]/98 backdrop-blur-xl border border-white/[0.08] shadow-popover"
+        className="fixed bottom-[92px] z-40 w-[384px] max-w-[calc(100vw-16px)] max-h-[calc(100vh-108px)] overflow-y-auto overscroll-contain flex flex-col rounded-xl bg-[#121419] border border-white/[0.08] shadow-popover"
       >
         {/* Header */}
         <div className="px-4 py-3 border-b border-white/[0.06] bg-[#161920]/60 flex items-center justify-between gap-2 shrink-0">

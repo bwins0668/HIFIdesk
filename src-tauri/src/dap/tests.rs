@@ -1546,6 +1546,7 @@ fn sqlite_dap_snapshot_and_track_meta_cache_roundtrip() {
         total_bytes: 200_000_000,
         total_duration_secs: 562.5,
         cover_path: Some(r"C:\cache\cover.jpg".to_string()),
+        cover_thumb_path: None,
         cover_updated_at: 1_700_000_100,
     };
 

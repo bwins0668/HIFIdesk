@@ -1078,6 +1078,9 @@ impl Database {
     fn row_to_album(row: &rusqlite::Row<'_>) -> rusqlite::Result<LocalAlbum> {
         let sr: i64 = row.get(4)?;
         let bd: i64 = row.get(5)?;
+        let cover_path: Option<String> = row.get(6)?;
+        let cover_thumb_path =
+            crate::artwork::thumb_cache::resolve_fast_or_warm_thumb_320(cover_path.as_deref());
         let tc: i64 = row.get(9)?;
         let fav: i64 = row.get(11)?;
         let release_year: i64 = row.get(16)?;
@@ -1089,7 +1092,8 @@ impl Database {
             format_badge: row.get(3)?,
             sample_rate: sr.max(0) as u32,
             bit_depth: bd.max(0) as u16,
-            cover_path: row.get(6)?,
+            cover_path,
+            cover_thumb_path,
             cover_updated_at: row.get(7)?,
             folder_path: row.get(8)?,
             track_count: tc.max(0) as u32,
@@ -1289,14 +1293,17 @@ impl Database {
         cover_path: Option<&str>,
         updated_at: i64,
     ) -> AppResult<()> {
-        let conn = self.lock_write()?;
-        let changed = conn.execute(
-            "UPDATE local_albums SET cover_path = ?2, cover_updated_at = ?3 WHERE id = ?1",
-            params![album_id, cover_path, updated_at],
-        )?;
-        if changed == 0 {
-            return Err(AppError::NotFound(format!("Album {album_id} not found")));
+        {
+            let conn = self.lock_write()?;
+            let changed = conn.execute(
+                "UPDATE local_albums SET cover_path = ?2, cover_updated_at = ?3 WHERE id = ?1",
+                params![album_id, cover_path, updated_at],
+            )?;
+            if changed == 0 {
+                return Err(AppError::NotFound(format!("Album {album_id} not found")));
+            }
         }
+        let _ = crate::artwork::thumb_cache::resolve_or_generate_thumb_320_blocking(cover_path);
         Ok(())
     }
 
@@ -1405,7 +1412,7 @@ impl Database {
             )?;
         }
 
-        let updated = tx.query_row(
+        let mut updated = tx.query_row(
             "SELECT id, title, artist, format_badge, sample_rate, bit_depth,
                     cover_path, cover_updated_at, folder_path, track_count, total_duration_secs,
                     is_favorite, added_at, composer, label, catalog_no, release_year, official_dr
@@ -1415,6 +1422,13 @@ impl Database {
         )?;
 
         tx.commit()?;
+        drop(conn);
+        if new_cover_path.is_some() {
+            updated.cover_thumb_path =
+                crate::artwork::thumb_cache::resolve_or_generate_thumb_320_blocking(
+                    updated.cover_path.as_deref(),
+                );
+        }
         Ok(updated)
     }
 
@@ -2123,6 +2137,9 @@ impl Database {
         let ch: i64 = row.get(14)?;
         let br: i64 = row.get(15)?;
         let fav: i64 = row.get(16)?;
+        let cover_path: Option<String> = row.get(17)?;
+        let cover_thumb_path =
+            crate::artwork::thumb_cache::resolve_fast_or_warm_thumb_320(cover_path.as_deref());
         Ok(LocalTrack {
             id: row.get(0)?,
             album_id: row.get(1)?,
@@ -2141,7 +2158,8 @@ impl Database {
             channels: ch.max(0) as u16,
             bitrate_kbps: br.max(0) as u32,
             is_favorite: fav != 0,
-            cover_path: row.get(17)?,
+            cover_path,
+            cover_thumb_path,
             composer: row.get(18)?,
         })
     }
@@ -3744,20 +3762,23 @@ impl Database {
         cover_updated_at: i64,
     ) -> AppResult<()> {
         let now = Utc::now().timestamp();
-        let conn = self.lock_write()?;
-        conn.execute(
-            r#"
-            INSERT INTO optical_disc_cache (
-                disc_id, title, artist, metadata_source, tracks_json,
-                cover_path, cover_updated_at, user_edited, updated_at
-            ) VALUES (?1, '', '', 'toc', '[]', ?2, ?3, 0, ?4)
-            ON CONFLICT(disc_id) DO UPDATE SET
-                cover_path = excluded.cover_path,
-                cover_updated_at = excluded.cover_updated_at,
-                updated_at = excluded.updated_at
-            "#,
-            params![disc_id, cover_path, cover_updated_at, now],
-        )?;
+        {
+            let conn = self.lock_write()?;
+            conn.execute(
+                r#"
+                INSERT INTO optical_disc_cache (
+                    disc_id, title, artist, metadata_source, tracks_json,
+                    cover_path, cover_updated_at, user_edited, updated_at
+                ) VALUES (?1, '', '', 'toc', '[]', ?2, ?3, 0, ?4)
+                ON CONFLICT(disc_id) DO UPDATE SET
+                    cover_path = excluded.cover_path,
+                    cover_updated_at = excluded.cover_updated_at,
+                    updated_at = excluded.updated_at
+                "#,
+                params![disc_id, cover_path, cover_updated_at, now],
+            )?;
+        }
+        let _ = crate::artwork::thumb_cache::resolve_fast_or_warm_thumb_320(cover_path);
         Ok(())
     }
 

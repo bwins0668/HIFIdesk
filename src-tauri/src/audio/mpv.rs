@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_double, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1633,6 +1633,9 @@ struct AudioShared {
     state_gen: AtomicU64,
     load_seq: AtomicU64,
     soxr_unsupported: AtomicBool,
+    next_queue_revision: AtomicU64,
+    last_emitted_queue_revision: AtomicU64,
+    last_emitted_queue_len: AtomicUsize,
 }
 
 fn wake_poller(shared: &AudioShared) {
@@ -1641,6 +1644,28 @@ fn wake_poller(shared: &AudioShared) {
             th.unpark();
         }
     }
+}
+
+fn bump_playback_queue_revision(shared: &AudioShared, st: &mut AudioStateInner) {
+    st.playback.queue_revision = shared.next_queue_revision.fetch_add(1, Ordering::AcqRel);
+    st.playback.queue_total = st.playback.queue.len();
+    st.playback.queue_omitted = false;
+}
+
+fn snapshot_playback_for_update(shared: &AudioShared, playback: &PlaybackState) -> PlaybackState {
+    let len = playback.queue.len();
+    let rev = playback.queue_revision;
+    if len > 0
+        && rev > 0
+        && shared.last_emitted_queue_revision.load(Ordering::Acquire) == rev
+        && shared.last_emitted_queue_len.load(Ordering::Acquire) == len
+    {
+        return playback.slim_without_queue();
+    }
+    let mut full = playback.clone();
+    full.queue_total = len;
+    full.queue_omitted = false;
+    full
 }
 
 fn compute_signal_path(st: &AudioStateInner) -> AudioSignalPath {
@@ -2026,6 +2051,9 @@ impl AudioService {
             state_gen: AtomicU64::new(0),
             load_seq: AtomicU64::new(0),
             soxr_unsupported: AtomicBool::new(false),
+            next_queue_revision: AtomicU64::new(1),
+            last_emitted_queue_revision: AtomicU64::new(0),
+            last_emitted_queue_len: AtomicUsize::new(0),
         });
 
         let poller_shared = Arc::clone(&shared);
@@ -2067,7 +2095,7 @@ impl AudioService {
         self.set_error_emitter(Arc::new(move |msg| {
             let _ = app_handle.emit("player:error", &msg);
         }));
-        let snapshot = self.get_state();
+        let snapshot = self.current_metadata_snapshot();
         sync_taskbar_thumb_from_state(&self.shared, &snapshot);
     }
 
@@ -2077,7 +2105,7 @@ impl AudioService {
         if let Ok(mut guard) = self.shared.taskbar_thumb.lock() {
             *guard = Some(ctrl);
         }
-        let snapshot = self.get_state();
+        let snapshot = self.current_metadata_snapshot();
         sync_taskbar_thumb_from_state(&self.shared, &snapshot);
     }
 
@@ -2086,7 +2114,7 @@ impl AudioService {
         if let Ok(mut guard) = self.shared.smtc.lock() {
             *guard = Some(ctrl);
         }
-        let snapshot = self.get_state();
+        let snapshot = self.current_metadata_snapshot();
         sync_smtc_and_tray_from_state(&self.shared, &snapshot);
     }
 
@@ -2095,8 +2123,24 @@ impl AudioService {
         if let Ok(mut guard) = self.shared.tray.lock() {
             *guard = Some(ctrl);
         }
-        let snapshot = self.get_state();
+        let snapshot = self.current_metadata_snapshot();
         sync_smtc_and_tray_from_state(&self.shared, &snapshot);
+    }
+
+    fn current_metadata_snapshot(&self) -> PlaybackState {
+        self.shared
+            .state
+            .lock()
+            .map(|g| g.playback.slim_without_queue())
+            .unwrap_or_default()
+    }
+
+    fn snapshot_current_for_update(&self) -> PlaybackState {
+        self.shared
+            .state
+            .lock()
+            .map(|g| snapshot_playback_for_update(&self.shared, &g.playback))
+            .unwrap_or_default()
     }
 
     /// Probe hardware WASAPI Exclusive clock, bit-depth, channel, and DoP capabilities for
@@ -2231,7 +2275,7 @@ impl AudioService {
             }
             refresh_signal_path(&mut st);
             self.shared.state_gen.fetch_add(1, Ordering::SeqCst);
-            st.playback.clone()
+            snapshot_playback_for_update(&self.shared, &st.playback)
         };
 
         if let Ok(mut settings) = self.shared.db.get_settings() {
@@ -2357,6 +2401,7 @@ impl AudioService {
             st.playback.queue_index = target_idx;
             st.playback.is_audition = false;
             st.playback.audition_track = None;
+            bump_playback_queue_revision(&self.shared, &mut st);
             target_idx
         };
 
@@ -2497,8 +2542,9 @@ impl AudioService {
                 current.channels,
             );
             st.playback.current_track = Some(current);
+            bump_playback_queue_revision(&self.shared, &mut st);
             refresh_signal_path(&mut st);
-            st.playback.clone()
+            snapshot_playback_for_update(&self.shared, &st.playback)
         };
 
         emit_state(&self.shared, &snapshot);
@@ -2540,28 +2586,37 @@ impl AudioService {
             })
     }
 
-    /// Update `cover_path` in-place for any tracks belonging to `album_id` in the active queue
-    /// and current track, emitting `player:state` if anything changed.
+    /// Update `cover_path` and `cover_thumb_path` in-place for any tracks belonging to `album_id`
+    /// in the active queue and current track, emitting `player:state` if anything changed.
     pub fn update_album_cover_in_queue(&self, album_id: &str, cover_path: Option<String>) {
+        let cover_thumb_path =
+            crate::artwork::thumb_cache::resolve_fast_or_warm_thumb_320(cover_path.as_deref());
         let updated = {
             let Ok(mut st) = self.shared.state.lock() else {
                 return;
             };
             let mut changed = false;
             for tr in &mut st.playback.queue {
-                if tr.album_id == album_id && tr.cover_path != cover_path {
+                if tr.album_id == album_id
+                    && (tr.cover_path != cover_path || tr.cover_thumb_path != cover_thumb_path)
+                {
                     tr.cover_path = cover_path.clone();
+                    tr.cover_thumb_path = cover_thumb_path.clone();
                     changed = true;
                 }
             }
             if let Some(ref mut cur) = st.playback.current_track {
-                if cur.album_id == album_id && cur.cover_path != cover_path {
+                if cur.album_id == album_id
+                    && (cur.cover_path != cover_path || cur.cover_thumb_path != cover_thumb_path)
+                {
                     cur.cover_path = cover_path.clone();
+                    cur.cover_thumb_path = cover_thumb_path.clone();
                     changed = true;
                 }
             }
             if changed {
-                Some(st.playback.clone())
+                bump_playback_queue_revision(&self.shared, &mut st);
+                Some(snapshot_playback_for_update(&self.shared, &st.playback))
             } else {
                 None
             }
@@ -2575,7 +2630,21 @@ impl AudioService {
         self.shared
             .state
             .lock()
-            .map(|g| g.playback.clone())
+            .map(|g| {
+                let mut full = g.playback.clone();
+                let len = full.queue.len();
+                full.queue_total = len;
+                full.queue_omitted = false;
+                if full.queue_revision > 0 {
+                    self.shared
+                        .last_emitted_queue_len
+                        .store(len, Ordering::Release);
+                    self.shared
+                        .last_emitted_queue_revision
+                        .store(full.queue_revision, Ordering::Release);
+                }
+                full
+            })
             .unwrap_or_default()
     }
 
@@ -2755,6 +2824,7 @@ impl AudioService {
             st.playback.queue_index = idx;
             st.playback.is_audition = false;
             st.playback.audition_track = None;
+            bump_playback_queue_revision(&self.shared, &mut st);
         }
         load_queue_index(&self.shared, idx, false)
     }
@@ -2887,15 +2957,19 @@ impl AudioService {
 
     /// Idempotent resume for explicit SMTC `Play` buttons (no-op if already playing).
     pub fn resume_if_paused(&self) -> AppResult<PlaybackState> {
-        let (is_playing, snapshot) = {
+        let already_playing = {
             let st = self
                 .shared
                 .state
                 .lock()
                 .map_err(|_| AppError::Internal("Audio state lock poisoned".to_string()))?;
-            (st.playback.is_playing, st.playback.clone())
+            if st.playback.is_playing {
+                Some(snapshot_playback_for_update(&self.shared, &st.playback))
+            } else {
+                None
+            }
         };
-        if is_playing {
+        if let Some(snapshot) = already_playing {
             Ok(snapshot)
         } else {
             self.resume()
@@ -2904,15 +2978,19 @@ impl AudioService {
 
     /// Idempotent pause for explicit SMTC `Pause` buttons (no-op if already paused/stopped).
     pub fn pause_if_playing(&self) -> AppResult<PlaybackState> {
-        let (is_playing, snapshot) = {
+        let already_paused = {
             let st = self
                 .shared
                 .state
                 .lock()
                 .map_err(|_| AppError::Internal("Audio state lock poisoned".to_string()))?;
-            (st.playback.is_playing, st.playback.clone())
+            if !st.playback.is_playing {
+                Some(snapshot_playback_for_update(&self.shared, &st.playback))
+            } else {
+                None
+            }
         };
-        if !is_playing {
+        if let Some(snapshot) = already_paused {
             Ok(snapshot)
         } else {
             self.pause()
@@ -2987,7 +3065,7 @@ impl AudioService {
                 None
             };
             self.shared.state_gen.fetch_add(1, Ordering::SeqCst);
-            (st.playback.clone(), bm_info)
+            (snapshot_playback_for_update(&self.shared, &st.playback), bm_info)
         };
         if let Some((file_path, pos, start_secs, end_secs)) = pause_bookmark_info {
             self.idle_release
@@ -3106,7 +3184,7 @@ impl AudioService {
                 st.playback.is_playing = true;
             }
             self.shared.state_gen.fetch_add(1, Ordering::SeqCst);
-            st.playback.clone()
+            snapshot_playback_for_update(&self.shared, &st.playback)
         };
         wake_poller(&self.shared);
         emit_state(&self.shared, &snapshot);
@@ -3119,13 +3197,15 @@ impl AudioService {
         self.shared.load_seq.fetch_add(1, Ordering::SeqCst);
         self.shared.wireless_lookahead.clear();
         self.idle_release.notify_stopped_or_track_changed();
-        let (has_loaded, should_anti_pop_drain) = self
+        let should_anti_pop_drain = self
             .shared
             .state
             .lock()
-            .map(|st| {
+            .map(|mut st| {
+                st.pending_restore_position_secs = None;
+                st.pending_seek_on_load_secs = None;
                 let loaded = st.loaded_source.is_some();
-                let drain = loaded
+                loaded
                     && st.playback.is_playing
                     && (gapless_cue::should_drain_before_switch(
                         st.prev_loaded_sample_rate,
@@ -3133,13 +3213,12 @@ impl AudioService {
                         st.prev_loaded_is_dsd,
                         false,
                         st.anti_pop_drain_enabled,
-                    ) || (st.anti_pop_drain_enabled && st.effective_wasapi_exclusive));
-                (loaded, drain)
+                    ) || (st.anti_pop_drain_enabled && st.effective_wasapi_exclusive))
             })
-            .unwrap_or((false, false));
+            .unwrap_or(false);
 
         self.shared.state_gen.fetch_add(1, Ordering::SeqCst);
-        if has_loaded || self.is_engine_available() {
+        if self.is_engine_available() {
             stop_and_drain_engine_with_anti_pop(&self.shared, should_anti_pop_drain)?;
         }
         let snapshot = {
@@ -3187,7 +3266,7 @@ impl AudioService {
             st.playback.signal_path = AudioSignalPath::default();
             refresh_signal_path(&mut st);
             self.shared.state_gen.fetch_add(1, Ordering::SeqCst);
-            st.playback.clone()
+            snapshot_playback_for_update(&self.shared, &st.playback)
         };
         wake_poller(&self.shared);
         emit_state(&self.shared, &snapshot);
@@ -3280,6 +3359,9 @@ impl AudioService {
             let prev_len = st.playback.queue.len();
             st.playback.queue.retain(|t| !track_matches(t));
             let queue_changed = st.playback.queue.len() != prev_len;
+            if queue_changed {
+                bump_playback_queue_revision(&self.shared, &mut st);
+            }
 
             if queue_changed || current_matched {
                 st.gapless_appended_index = None;
@@ -3351,7 +3433,7 @@ impl AudioService {
             (
                 !should_stop && current_matched,
                 !should_stop && !current_matched && had_appended && queue_changed,
-                st.playback.clone(),
+                snapshot_playback_for_update(&self.shared, &st.playback),
             )
         };
 
@@ -3392,10 +3474,10 @@ impl AudioService {
                     };
                     NextTarget::Online(next)
                 } else {
-                    NextTarget::None(st.playback.clone())
+                    NextTarget::None(snapshot_playback_for_update(&self.shared, &st.playback))
                 }
             } else if st.playback.queue.is_empty() {
-                NextTarget::None(st.playback.clone())
+                NextTarget::None(snapshot_playback_for_update(&self.shared, &st.playback))
             } else {
                 let len = st.playback.queue.len();
                 let cur_idx = st.playback.queue_index;
@@ -3442,10 +3524,10 @@ impl AudioService {
                         PrevTarget::Online(prev)
                     }
                 } else {
-                    PrevTarget::None(st.playback.clone())
+                    PrevTarget::None(snapshot_playback_for_update(&self.shared, &st.playback))
                 }
             } else if st.playback.queue.is_empty() {
-                PrevTarget::None(st.playback.clone())
+                PrevTarget::None(snapshot_playback_for_update(&self.shared, &st.playback))
             } else {
                 let len = st.playback.queue.len();
                 let prev = if st.playback.queue_index == 0 {
@@ -3530,7 +3612,7 @@ impl AudioService {
                     if clamped_relative > 0.0 { Some(clamped_relative) } else { None };
             }
             self.shared.state_gen.fetch_add(1, Ordering::SeqCst);
-            st.playback.clone()
+            snapshot_playback_for_update(&self.shared, &st.playback)
         };
         emit_state(&self.shared, &snapshot);
         emit_progress(&self.shared, &make_progress_event(&snapshot));
@@ -3559,7 +3641,7 @@ impl AudioService {
                 st.playback.muted = false;
             }
             refresh_signal_path(&mut st);
-            (unmute, st.playback.clone())
+            (unmute, snapshot_playback_for_update(&self.shared, &st.playback))
         };
         if should_unmute {
             let _ = with_engine(&self.shared, |eng| eng.set_muted(false));
@@ -3580,7 +3662,7 @@ impl AudioService {
             st.playback.muted = muted;
             refresh_signal_path(&mut st);
             self.shared.state_gen.fetch_add(1, Ordering::SeqCst);
-            st.playback.clone()
+            snapshot_playback_for_update(&self.shared, &st.playback)
         };
         emit_state(&self.shared, &snapshot);
         Ok(snapshot)
@@ -3609,7 +3691,7 @@ impl AudioService {
                 .map_err(|_| AppError::Internal("Audio state lock poisoned".to_string()))?;
             st.playback.loop_mode = normalized.to_string();
             (
-                st.playback.clone(),
+                snapshot_playback_for_update(&self.shared, &st.playback),
                 self.shared.state_gen.load(Ordering::SeqCst),
             )
         };
@@ -3683,7 +3765,7 @@ impl AudioService {
         let incoming = self.resolve_incoming_tracks(track_ids, inline_tracks)?;
         clear_gapless_lookahead(&self.shared);
 
-        let (start_index_opt, snapshot, current_gen, cur_index) = {
+        let (start_index_opt, snapshot_opt, current_gen, cur_index) = {
             let mut st = self
                 .shared
                 .state
@@ -3701,19 +3783,25 @@ impl AudioService {
                 QueueInsertOutcome::ShouldStartAt(start_idx) => {
                     st.playback.is_audition = false;
                     st.playback.audition_track = None;
+                    bump_playback_queue_revision(&self.shared, &mut st);
                     (
                         Some(start_idx),
-                        st.playback.clone(),
+                        None,
                         self.shared.state_gen.load(Ordering::SeqCst),
                         start_idx,
                     )
                 }
-                QueueInsertOutcome::UpdatedInPlace { .. } => (
-                    None,
-                    st.playback.clone(),
-                    self.shared.state_gen.load(Ordering::SeqCst),
-                    st.playback.queue_index,
-                ),
+                QueueInsertOutcome::UpdatedInPlace { inserted_count } => {
+                    if inserted_count > 0 {
+                        bump_playback_queue_revision(&self.shared, &mut st);
+                    }
+                    (
+                        None,
+                        Some(snapshot_playback_for_update(&self.shared, &st.playback)),
+                        self.shared.state_gen.load(Ordering::SeqCst),
+                        st.playback.queue_index,
+                    )
+                }
             }
         };
 
@@ -3721,6 +3809,7 @@ impl AudioService {
             return load_queue_index(&self.shared, start_idx, false);
         }
 
+        let snapshot = snapshot_opt.unwrap_or_else(|| self.snapshot_current_for_update());
         emit_state(&self.shared, &snapshot);
         save_session_from_shared(&self.shared);
         warm_ram_lookahead_for_next(&self.shared, cur_index);
@@ -3736,7 +3825,7 @@ impl AudioService {
         let incoming = self.resolve_incoming_tracks(track_ids, inline_tracks)?;
         clear_gapless_lookahead(&self.shared);
 
-        let (start_index_opt, snapshot, current_gen, cur_index) = {
+        let (start_index_opt, snapshot_opt, current_gen, cur_index) = {
             let mut st = self
                 .shared
                 .state
@@ -3754,19 +3843,25 @@ impl AudioService {
                 QueueInsertOutcome::ShouldStartAt(start_idx) => {
                     st.playback.is_audition = false;
                     st.playback.audition_track = None;
+                    bump_playback_queue_revision(&self.shared, &mut st);
                     (
                         Some(start_idx),
-                        st.playback.clone(),
+                        None,
                         self.shared.state_gen.load(Ordering::SeqCst),
                         start_idx,
                     )
                 }
-                QueueInsertOutcome::UpdatedInPlace { .. } => (
-                    None,
-                    st.playback.clone(),
-                    self.shared.state_gen.load(Ordering::SeqCst),
-                    st.playback.queue_index,
-                ),
+                QueueInsertOutcome::UpdatedInPlace { inserted_count } => {
+                    if inserted_count > 0 {
+                        bump_playback_queue_revision(&self.shared, &mut st);
+                    }
+                    (
+                        None,
+                        Some(snapshot_playback_for_update(&self.shared, &st.playback)),
+                        self.shared.state_gen.load(Ordering::SeqCst),
+                        st.playback.queue_index,
+                    )
+                }
             }
         };
 
@@ -3774,6 +3869,7 @@ impl AudioService {
             return load_queue_index(&self.shared, start_idx, false);
         }
 
+        let snapshot = snapshot_opt.unwrap_or_else(|| self.snapshot_current_for_update());
         emit_state(&self.shared, &snapshot);
         save_session_from_shared(&self.shared);
         warm_ram_lookahead_for_next(&self.shared, cur_index);
@@ -3807,9 +3903,15 @@ impl AudioService {
                 )
             };
             match outcome {
-                QueueRemoveOutcome::OutOfBounds => RemoveFollowup::Noop(st.playback.clone()),
-                QueueRemoveOutcome::QueueEmptied => RemoveFollowup::Emptied,
+                QueueRemoveOutcome::OutOfBounds => RemoveFollowup::Noop(
+                    snapshot_playback_for_update(&self.shared, &st.playback),
+                ),
+                QueueRemoveOutcome::QueueEmptied => {
+                    bump_playback_queue_revision(&self.shared, &mut st);
+                    RemoveFollowup::Emptied
+                }
                 QueueRemoveOutcome::RemovedActivePlayIndex(next_idx) => {
+                    bump_playback_queue_revision(&self.shared, &mut st);
                     if !st.playback.is_audition && st.loaded_source.is_some() && st.playback.is_playing
                     {
                         RemoveFollowup::PlayIndex(next_idx)
@@ -3853,20 +3955,26 @@ impl AudioService {
                         }
                         st.playback.signal_path = AudioSignalPath::default();
                         refresh_signal_path(&mut st);
-                        RemoveFollowup::StoppedSwap(st.playback.clone(), had_loaded)
+                        RemoveFollowup::StoppedSwap(
+                            snapshot_playback_for_update(&self.shared, &st.playback),
+                            had_loaded,
+                        )
                     } else {
                         RemoveFollowup::UpdatedOther(
-                            st.playback.clone(),
+                            snapshot_playback_for_update(&self.shared, &st.playback),
                             self.shared.state_gen.load(Ordering::SeqCst),
                             st.playback.queue_index,
                         )
                     }
                 }
-                QueueRemoveOutcome::RemovedOther => RemoveFollowup::UpdatedOther(
-                    st.playback.clone(),
-                    self.shared.state_gen.load(Ordering::SeqCst),
-                    st.playback.queue_index,
-                ),
+                QueueRemoveOutcome::RemovedOther => {
+                    bump_playback_queue_revision(&self.shared, &mut st);
+                    RemoveFollowup::UpdatedOther(
+                        snapshot_playback_for_update(&self.shared, &st.playback),
+                        self.shared.state_gen.load(Ordering::SeqCst),
+                        st.playback.queue_index,
+                    )
+                }
             }
         };
 
@@ -3914,9 +4022,12 @@ impl AudioService {
                     to_index,
                 )
             };
+            if moved {
+                bump_playback_queue_revision(&self.shared, &mut st);
+            }
             (
                 moved,
-                st.playback.clone(),
+                snapshot_playback_for_update(&self.shared, &st.playback),
                 self.shared.state_gen.load(Ordering::SeqCst),
                 st.playback.queue_index,
             )
@@ -3934,7 +4045,7 @@ impl AudioService {
 
     pub fn remove_queue_indices(&self, indices: &[usize]) -> AppResult<PlaybackState> {
         if indices.is_empty() {
-            return Ok(self.get_state());
+            return Ok(self.snapshot_current_for_update());
         }
         clear_gapless_lookahead(&self.shared);
 
@@ -3958,11 +4069,15 @@ impl AudioService {
             };
             match outcome {
                 QueueBatchRemoveOutcome::Noop => RemoveBatchFollowup::Noop(
-                    st.playback.clone(),
+                    snapshot_playback_for_update(&self.shared, &st.playback),
                     self.shared.state_gen.load(Ordering::SeqCst),
                 ),
-                QueueBatchRemoveOutcome::QueueEmptied { .. } => RemoveBatchFollowup::Emptied,
+                QueueBatchRemoveOutcome::QueueEmptied { .. } => {
+                    bump_playback_queue_revision(&self.shared, &mut st);
+                    RemoveBatchFollowup::Emptied
+                }
                 QueueBatchRemoveOutcome::RemovedActivePlayIndex { next_index, .. } => {
+                    bump_playback_queue_revision(&self.shared, &mut st);
                     if !st.playback.is_audition
                         && st.loaded_source.is_some()
                         && st.playback.is_playing
@@ -4008,18 +4123,22 @@ impl AudioService {
                         }
                         st.playback.signal_path = AudioSignalPath::default();
                         refresh_signal_path(&mut st);
-                        RemoveBatchFollowup::StoppedSwap(st.playback.clone(), had_loaded)
+                        RemoveBatchFollowup::StoppedSwap(
+                            snapshot_playback_for_update(&self.shared, &st.playback),
+                            had_loaded,
+                        )
                     } else {
                         RemoveBatchFollowup::UpdatedKeepActive(
-                            st.playback.clone(),
+                            snapshot_playback_for_update(&self.shared, &st.playback),
                             self.shared.state_gen.load(Ordering::SeqCst),
                             st.playback.queue_index,
                         )
                     }
                 }
                 QueueBatchRemoveOutcome::UpdatedKeepActive { .. } => {
+                    bump_playback_queue_revision(&self.shared, &mut st);
                     RemoveBatchFollowup::UpdatedKeepActive(
-                        st.playback.clone(),
+                        snapshot_playback_for_update(&self.shared, &st.playback),
                         self.shared.state_gen.load(Ordering::SeqCst),
                         st.playback.queue_index,
                     )
@@ -4060,7 +4179,7 @@ impl AudioService {
 
     pub fn promote_queue_indices(&self, indices: &[usize]) -> AppResult<PlaybackState> {
         if indices.is_empty() {
-            return Ok(self.get_state());
+            return Ok(self.snapshot_current_for_update());
         }
         clear_gapless_lookahead(&self.shared);
 
@@ -4074,9 +4193,12 @@ impl AudioService {
                 let pb = &mut st.playback;
                 promote_indices_play_next(&mut pb.queue, &mut pb.queue_index, indices)
             };
+            if moved_count > 0 {
+                bump_playback_queue_revision(&self.shared, &mut st);
+            }
             (
                 moved_count > 0,
-                st.playback.clone(),
+                snapshot_playback_for_update(&self.shared, &st.playback),
                 self.shared.state_gen.load(Ordering::SeqCst),
                 st.playback.queue_index,
             )
@@ -4104,9 +4226,12 @@ impl AudioService {
                 let pb = &mut st.playback;
                 deduplicate_queue_preserving_active(&mut pb.queue, &mut pb.queue_index)
             };
+            if removed_count > 0 {
+                bump_playback_queue_revision(&self.shared, &mut st);
+            }
             (
                 removed_count > 0,
-                st.playback.clone(),
+                snapshot_playback_for_update(&self.shared, &st.playback),
                 self.shared.state_gen.load(Ordering::SeqCst),
                 st.playback.queue_index,
             )
@@ -4134,9 +4259,12 @@ impl AudioService {
                 let pb = &mut st.playback;
                 clear_played_before_active(&mut pb.queue, &mut pb.queue_index)
             };
+            if cleared_count > 0 {
+                bump_playback_queue_revision(&self.shared, &mut st);
+            }
             (
                 cleared_count > 0,
-                st.playback.clone(),
+                snapshot_playback_for_update(&self.shared, &st.playback),
                 self.shared.state_gen.load(Ordering::SeqCst),
                 st.playback.queue_index,
             )
@@ -4164,9 +4292,12 @@ impl AudioService {
                 let pb = &mut st.playback;
                 group_upcoming_by_clock_domain(&mut pb.queue, pb.queue_index)
             };
+            if moved_slots > 0 {
+                bump_playback_queue_revision(&self.shared, &mut st);
+            }
             (
                 moved_slots > 0,
-                st.playback.clone(),
+                snapshot_playback_for_update(&self.shared, &st.playback),
                 self.shared.state_gen.load(Ordering::SeqCst),
                 st.playback.queue_index,
             )
@@ -4227,6 +4358,7 @@ impl AudioService {
             st.out_channels = 0;
             st.playback.queue.clear();
             st.playback.queue_index = 0;
+            bump_playback_queue_revision(&self.shared, &mut st);
             st.playback.current_track = None;
             st.playback.audition_track = None;
             st.playback.is_audition = false;
@@ -4249,7 +4381,7 @@ impl AudioService {
             st.playback.signal_path = AudioSignalPath::default();
             refresh_signal_path(&mut st);
             self.shared.state_gen.fetch_add(1, Ordering::SeqCst);
-            st.playback.clone()
+            snapshot_playback_for_update(&self.shared, &st.playback)
         };
 
         wake_poller(&self.shared);
@@ -4281,7 +4413,7 @@ impl AudioService {
             st.playback.graceful_stop_target_at = st.graceful_stop.target_at();
             st.playback.graceful_stop_wait_track_end = st.graceful_stop.wait_for_track_end();
             (
-                st.playback.clone(),
+                snapshot_playback_for_update(&self.shared, &st.playback),
                 self.shared.state_gen.load(Ordering::SeqCst),
             )
         };
@@ -4339,7 +4471,7 @@ impl AudioService {
             }
         }
 
-        let snapshot = self.get_state();
+        let snapshot = self.snapshot_current_for_update();
         emit_state(&self.shared, &snapshot);
         Ok(snapshot)
     }
@@ -4398,7 +4530,7 @@ impl AudioService {
                     );
                 }
             }
-            st.playback.clone()
+            snapshot_playback_for_update(&self.shared, &st.playback)
         };
         if let Ok(mut settings) = self.shared.db.get_settings() {
             if settings.release_exclusive_on_pause != enabled {
@@ -4505,7 +4637,7 @@ impl AudioService {
                     if cur_pos > 0.0 { Some(cur_pos) } else { None };
                 refresh_signal_path(&mut st);
                 self.shared.state_gen.fetch_add(1, Ordering::SeqCst);
-                st.playback.clone()
+                snapshot_playback_for_update(&self.shared, &st.playback)
             };
             emit_state(&self.shared, &snapshot);
             return Ok(snapshot);
@@ -4552,7 +4684,7 @@ impl AudioService {
             }
             refresh_signal_path(&mut st);
             self.shared.state_gen.fetch_add(1, Ordering::SeqCst);
-            st.playback.clone()
+            snapshot_playback_for_update(&self.shared, &st.playback)
         };
 
         emit_state(&self.shared, &snapshot);
@@ -4647,7 +4779,7 @@ impl AudioService {
                 let _ = stop_and_drain_engine(&self.shared);
                 self.shared.state_gen.fetch_add(1, Ordering::SeqCst);
             }
-            let snapshot = self.get_state();
+            let snapshot = self.snapshot_current_for_update();
             emit_state(&self.shared, &snapshot);
             return Ok(snapshot);
         }
@@ -4685,7 +4817,7 @@ impl AudioService {
             st.playback.bit_perfect_mode = enabled;
             refresh_signal_path(&mut st);
             self.shared.state_gen.fetch_add(1, Ordering::SeqCst);
-            st.playback.clone()
+            snapshot_playback_for_update(&self.shared, &st.playback)
         };
         emit_state(&self.shared, &snapshot);
         Ok(snapshot)
@@ -4766,7 +4898,7 @@ impl AudioService {
                 st.dsd_filter_tier = tier;
             }
             refresh_signal_path(&mut st);
-            st.playback.clone()
+            snapshot_playback_for_update(&self.shared, &st.playback)
         };
 
         if let Ok(mut settings) = self.shared.db.get_settings() {
@@ -4963,7 +5095,7 @@ impl AudioService {
             }
             refresh_signal_path(&mut st);
             self.shared.state_gen.fetch_add(1, Ordering::SeqCst);
-            (reload, st.playback.clone())
+            (reload, snapshot_playback_for_update(&self.shared, &st.playback))
         };
         if let Ok(mut settings) = self.shared.db.get_settings() {
             settings.wasapi_exclusive = enabled;
@@ -5167,7 +5299,7 @@ impl AudioService {
             }
             refresh_signal_path(&mut st);
             self.shared.state_gen.fetch_add(1, Ordering::SeqCst);
-            (reload, st.playback.clone())
+            (reload, snapshot_playback_for_update(&self.shared, &st.playback))
         };
         if let Ok(mut settings) = self.shared.db.get_settings() {
             let prev_id = settings.audio_device_id.clone();
@@ -5418,7 +5550,7 @@ fn record_and_emit_playback_error(shared: &AudioShared, message: &str) {
         st.playback.signal_path = AudioSignalPath::default();
         refresh_signal_path(&mut st);
         shared.state_gen.fetch_add(1, Ordering::SeqCst);
-        st.playback.clone()
+        snapshot_playback_for_update(shared, &st.playback)
     };
     wake_poller(shared);
     emit_state(shared, &snapshot);
@@ -5642,15 +5774,20 @@ fn maybe_spawn_next_track_prefetch(
                         next_track.title, cached_str
                     );
                     if let Ok(mut st) = shared_bg.state.lock() {
+                        let mut queue_changed = false;
                         for tr in &mut st.playback.queue {
-                            if tr.id == next_track.id {
+                            if tr.id == next_track.id && tr.file_path != cached_str {
                                 tr.file_path = cached_str.clone();
+                                queue_changed = true;
                             }
                         }
                         if let Some(ref mut cur) = st.playback.current_track {
                             if cur.id == next_track.id && track_needs_materialization(cur) {
                                 cur.file_path = cached_str;
                             }
+                        }
+                        if queue_changed {
+                            bump_playback_queue_revision(&shared_bg, &mut st);
                         }
                     }
                 }
@@ -5748,7 +5885,7 @@ fn load_queue_index_internal(
             st.playback.buffering = true;
             st.playback.buffering_text = Some(format!("正在从播放器缓存：{}", track.title));
             st.playback.playback_error = None;
-            st.playback.clone()
+            snapshot_playback_for_update(shared, &st.playback)
         };
         emit_state(shared, &buffering_snapshot);
 
@@ -5759,15 +5896,20 @@ fn load_queue_index_internal(
                     .state
                     .lock()
                     .map_err(|_| AppError::Internal("Audio state lock poisoned".to_string()))?;
+                let mut queue_changed = false;
                 for tr in &mut st.playback.queue {
-                    if tr.id == track.id {
+                    if tr.id == track.id && tr.file_path != path_str {
                         tr.file_path = path_str.clone();
+                        queue_changed = true;
                     }
+                }
+                if queue_changed {
+                    bump_playback_queue_revision(shared, &mut st);
                 }
                 if shared.state_gen.load(Ordering::SeqCst) != my_gen
                     || shared.load_seq.load(Ordering::SeqCst) != my_load_seq
                 {
-                    return Ok(st.playback.clone());
+                    return Ok(snapshot_playback_for_update(shared, &st.playback));
                 }
                 track.file_path = path_str;
             }
@@ -5837,7 +5979,7 @@ fn load_queue_index_internal(
                 .state
                 .lock()
                 .map_err(|_| AppError::Internal("Audio state lock poisoned".to_string()))?;
-            return Ok(st.playback.clone());
+            return Ok(snapshot_playback_for_update(shared, &st.playback));
         }
     }
 
@@ -5952,7 +6094,7 @@ fn load_queue_index_internal(
             .state
             .lock()
             .map_err(|_| AppError::Internal("Audio state lock poisoned".to_string()))?;
-        return Ok(st.playback.clone());
+        return Ok(snapshot_playback_for_update(shared, &st.playback));
     }
 
     let had_prior_runtime_fallback =
@@ -6298,7 +6440,7 @@ fn load_queue_index_internal(
                 .state
                 .lock()
                 .map_err(|_| AppError::Internal("Audio state lock poisoned".to_string()))?;
-            return Ok(st.playback.clone());
+            return Ok(snapshot_playback_for_update(shared, &st.playback));
         }
         Err(err) => {
             if shared.load_seq.load(Ordering::SeqCst) == my_load_seq {
@@ -6328,7 +6470,7 @@ fn load_queue_index_internal(
             .lock()
             .map_err(|_| AppError::Internal("Audio state lock poisoned".to_string()))?;
         if shared.load_seq.load(Ordering::SeqCst) != my_load_seq {
-            return Ok(st.playback.clone());
+            return Ok(snapshot_playback_for_update(shared, &st.playback));
         }
         st.loaded_source = Some(playback_target);
         let is_remote_http_stream = is_http_source && !is_optical_loopback;
@@ -6410,16 +6552,30 @@ fn load_queue_index_internal(
         st.playback.channel_guard_active = cg_decision.is_fold_down();
         st.playback.channel_guard_note = cg_decision.summary_note();
         st.playback.queue_index = index;
+        let mut queue_slot_changed = false;
         if let Some(slot) = st.playback.queue.get_mut(index) {
             if slot.id == track.id {
-                slot.file_path = track.file_path.clone();
-                slot.sample_rate = track.sample_rate;
-                slot.bit_depth = track.bit_depth;
-                slot.channels = track.channels;
-                slot.bitrate_kbps = track.bitrate_kbps;
-                slot.duration_secs = track.duration_secs;
-                slot.format = track.format.clone();
+                let changed = slot.file_path != track.file_path
+                    || slot.sample_rate != track.sample_rate
+                    || slot.bit_depth != track.bit_depth
+                    || slot.channels != track.channels
+                    || slot.bitrate_kbps != track.bitrate_kbps
+                    || slot.duration_secs.to_bits() != track.duration_secs.to_bits()
+                    || slot.format != track.format;
+                if changed {
+                    slot.file_path = track.file_path.clone();
+                    slot.sample_rate = track.sample_rate;
+                    slot.bit_depth = track.bit_depth;
+                    slot.channels = track.channels;
+                    slot.bitrate_kbps = track.bitrate_kbps;
+                    slot.duration_secs = track.duration_secs;
+                    slot.format = track.format.clone();
+                    queue_slot_changed = true;
+                }
             }
+        }
+        if queue_slot_changed {
+            bump_playback_queue_revision(shared, &mut st);
         }
         st.playback.is_playing = !start_paused;
         st.playback.is_audition = false;
@@ -6440,7 +6596,7 @@ fn load_queue_index_internal(
         st.playback.signal_path = AudioSignalPath::default();
         refresh_signal_path(&mut st);
         let next_gen = shared.state_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        (st.playback.clone(), next_gen)
+        (snapshot_playback_for_update(shared, &st.playback), next_gen)
     };
 
     wake_poller(shared);
@@ -6597,7 +6753,7 @@ fn load_online_queue_index_with_offset(
                     .state
                     .lock()
                     .map_err(|_| AppError::Internal("Audio state lock poisoned".to_string()))?;
-                return Ok(st.playback.clone());
+                return Ok(snapshot_playback_for_update(shared, &st.playback));
             }
             Err(err) => {
                 if shared.load_seq.load(Ordering::SeqCst) == my_load_seq {
@@ -6616,7 +6772,7 @@ fn load_online_queue_index_with_offset(
             .lock()
             .map_err(|_| AppError::Internal("Audio state lock poisoned".to_string()))?;
         if shared.load_seq.load(Ordering::SeqCst) != my_load_seq {
-            return Ok(st.playback.clone());
+            return Ok(snapshot_playback_for_update(shared, &st.playback));
         }
         st.loaded_source = Some(entry.track.url.clone());
         st.loaded_disk_source = None;
@@ -6703,7 +6859,7 @@ fn load_online_queue_index_with_offset(
         st.playback.signal_path = AudioSignalPath::default();
         refresh_signal_path(&mut st);
         shared.state_gen.fetch_add(1, Ordering::SeqCst);
-        st.playback.clone()
+        snapshot_playback_for_update(shared, &st.playback)
     };
 
     wake_poller(shared);
@@ -6964,7 +7120,7 @@ fn retry_current_load_after_error(
                 );
                 refresh_signal_path(&mut st);
                 shared.state_gen.fetch_add(1, Ordering::SeqCst);
-                st.playback.clone()
+                snapshot_playback_for_update(shared, &st.playback)
             };
             wake_poller(shared);
             emit_state(shared, &snapshot);
@@ -7112,7 +7268,7 @@ fn retry_lan_stream_after_disconnect(
                 st.playback.playback_error = None;
                 refresh_signal_path(&mut st);
                 shared.state_gen.fetch_add(1, Ordering::SeqCst);
-                st.playback.clone()
+                snapshot_playback_for_update(shared, &st.playback)
             };
             wake_poller(shared);
             emit_state(shared, &snapshot);
@@ -7276,7 +7432,38 @@ fn emit_state(shared: &AudioShared, state: &PlaybackState) {
     sync_smtc_and_tray_from_state(shared, state);
     let emitter = shared.emitter.lock().ok().and_then(|g| g.clone());
     if let Some(cb) = emitter {
-        cb(state.clone());
+        let payload = if !state.queue_omitted
+            && !state.queue.is_empty()
+            && state.queue_revision > 0
+        {
+            let len = state.queue.len();
+            if shared.last_emitted_queue_revision.load(Ordering::Acquire) == state.queue_revision
+                && shared.last_emitted_queue_len.load(Ordering::Acquire) == len
+            {
+                state.slim_without_queue()
+            } else {
+                shared.last_emitted_queue_len.store(len, Ordering::Release);
+                shared
+                    .last_emitted_queue_revision
+                    .store(state.queue_revision, Ordering::Release);
+                let mut full = state.clone();
+                full.queue_total = len;
+                full.queue_omitted = false;
+                full
+            }
+        } else if !state.queue_omitted && state.queue.is_empty() {
+            shared.last_emitted_queue_len.store(0, Ordering::Release);
+            shared
+                .last_emitted_queue_revision
+                .store(state.queue_revision, Ordering::Release);
+            let mut empty = state.clone();
+            empty.queue_total = 0;
+            empty.queue_omitted = false;
+            empty
+        } else {
+            state.clone()
+        };
+        cb(payload);
     }
 }
 
@@ -7556,7 +7743,7 @@ fn hotplug_check_tick(shared: &Arc<AudioShared>) {
                         st.saved_device_name.as_deref(),
                     );
                     refresh_signal_path(&mut st);
-                    st.playback.clone()
+                    snapshot_playback_for_update(shared, &st.playback)
                 };
                 emit_state(shared, &snapshot);
             }
@@ -7610,7 +7797,7 @@ fn hotplug_check_tick(shared: &Arc<AudioShared>) {
                     st.playback.standby_device_name = None;
                     st.playback.device_fallback_reason = None;
                     refresh_signal_path(&mut st);
-                    st.playback.clone()
+                    snapshot_playback_for_update(shared, &st.playback)
                 };
                 emit_state(shared, &snapshot);
             }
@@ -7709,7 +7896,7 @@ fn hotplug_check_tick(shared: &Arc<AudioShared>) {
                 st.playback.device_fallback_reason = classified.runtime_fallback_reason;
                 refresh_signal_path(&mut st);
                 shared.state_gen.fetch_add(1, Ordering::SeqCst);
-                st.playback.clone()
+                snapshot_playback_for_update(shared, &st.playback)
             };
             emit_state(shared, &snapshot);
             if had_mid_playback_drop {
@@ -8908,7 +9095,7 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
         );
 
         let progress_ev = make_progress_event(&st.playback);
-        // Only clone full `PlaybackState` (including potentially large `queue`) on structural changes!
+        // Use slim-IPC snapshot on structural updates so unchanged queues are never cloned!
         let snapshot_opt = if structural_changed
             || matches!(
                 action,
@@ -8919,7 +9106,7 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
                     | PostPollAction::EmitError(_)
                     | PostPollAction::GaplessAdvanced { .. }
             ) {
-            Some(st.playback.clone())
+            Some(snapshot_playback_for_update(shared, &st.playback))
         } else {
             None
         };
@@ -9080,6 +9267,7 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
                 st.loaded_source = None;
                 st.loaded_disk_source = None;
                 st.file_loaded = false;
+                st.pending_restore_position_secs = None;
                 st.pending_seek_on_load_secs = None;
                 st.gapless_appended_index = None;
                 st.gapless_target_playlist_pos = None;
@@ -9108,7 +9296,7 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
                 st.playback.signal_path = AudioSignalPath::default();
                 refresh_signal_path(&mut st);
                 shared.state_gen.fetch_add(1, Ordering::SeqCst);
-                st.playback.clone()
+                snapshot_playback_for_update(shared, &st.playback)
             };
             emit_state(shared, &stopped_snapshot);
             emit_progress(shared, &make_progress_event(&stopped_snapshot));
@@ -9225,7 +9413,7 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
                     st.playback.signal_path = AudioSignalPath::default();
                     refresh_signal_path(&mut st);
                 }
-                (st.playback.clone(), ids)
+                (snapshot_playback_for_update(shared, &st.playback), ids)
             };
             if let Some((tid, aid)) = ids_opt {
                 if !is_in_memory_queue_track_id(&aid) && !aid.starts_with("ext::") {
@@ -9880,5 +10068,247 @@ mod mpv_stream_tests {
             true,
         )
         .is_none());
+    }
+
+    #[test]
+    fn slim_playback_state_benchmark_2000_tracks_under_2kb() {
+        let queue: Vec<LocalTrack> = (0..2000usize)
+            .map(|idx| LocalTrack {
+                id: format!("trk-{idx:05}"),
+                album_id: format!("alb-{:04}", idx / 10),
+                disc_no: 1,
+                track_no: ((idx % 10) + 1) as u32,
+                title: format!("Symphony No. 9 - Movement {:02}", idx + 1),
+                artist: "Berlin Philharmonic".to_string(),
+                file_path: format!(
+                    r"E:\HiResMusic\Classical\Album_{:04}\{:02} - Master.flac",
+                    idx / 10,
+                    (idx % 10) + 1
+                ),
+                cue_path: None,
+                start_secs: 0.0,
+                end_secs: None,
+                duration_secs: 312.5,
+                format: "FLAC".to_string(),
+                sample_rate: 192_000,
+                bit_depth: 24,
+                channels: 2,
+                bitrate_kbps: 5480,
+                is_favorite: idx % 7 == 0,
+                cover_path: Some(format!(
+                    r"E:\HiResMusic\Classical\Album_{:04}\folder.jpg",
+                    idx / 10
+                )),
+                cover_thumb_path: Some(format!(
+                    r"C:\AppData\HiResDesk\thumbs_320\{:032x}.jpg",
+                    idx / 10
+                )),
+                composer: "Ludwig van Beethoven".to_string(),
+            })
+            .collect();
+
+        let first_track = queue[0].clone();
+        let mut full = PlaybackState {
+            is_playing: true,
+            current_track: Some(first_track),
+            position_secs: 42.5,
+            duration_secs: 312.5,
+            volume: 85,
+            loop_mode: "list".to_string(),
+            codec_info: "FLAC · 24bit/192kHz".to_string(),
+            sample_rate: 192_000,
+            bit_depth: 24,
+            channels: 2,
+            bitrate_kbps: 5480,
+            wasapi_exclusive: true,
+            bit_perfect_mode: true,
+            audio_device: "wasapi/{fiio-k9}".to_string(),
+            configured_device_name: "FiiO K9 Pro ESS".to_string(),
+            active_audio_device: "wasapi/{fiio-k9}".to_string(),
+            active_device_name: "FiiO K9 Pro ESS".to_string(),
+            pro_audio_active: true,
+            signal_path: AudioSignalPath {
+                quality: "bitPerfect".to_string(),
+                summary_label: "源码直通 · Bit-Perfect".to_string(),
+                source_codec: "FLAC".to_string(),
+                source_sample_rate: 192_000,
+                source_bit_depth: 24,
+                source_channels: 2,
+                source_bitrate_kbps: 5480,
+                decoder_name: "FFmpeg / FLAC".to_string(),
+                dsp_state: "0.0 dB 源码直通".to_string(),
+                bit_perfect_active: true,
+                exclusive_active: true,
+                output_device_id: "wasapi/{fiio-k9}".to_string(),
+                output_device_name: "FiiO K9 Pro ESS".to_string(),
+                output_sample_rate: 192_000,
+                output_format: "s32 (24-bit MSB Zero-Padded)".to_string(),
+                output_channels: 2,
+            },
+            queue,
+            queue_index: 0,
+            queue_revision: 1,
+            queue_total: 2000,
+            queue_omitted: false,
+            ..PlaybackState::default()
+        };
+
+        let t_full = Instant::now();
+        let full_cloned = full.clone();
+        let full_json = serde_json::to_vec(&full_cloned).expect("serialize full PlaybackState");
+        let full_us = t_full.elapsed().as_micros();
+
+        let t_slim = Instant::now();
+        let slim = full.slim_without_queue();
+        let slim_json = serde_json::to_vec(&slim).expect("serialize slim PlaybackState");
+        let slim_us = t_slim.elapsed().as_micros();
+
+        let full_bytes = full_json.len();
+        let slim_bytes = slim_json.len();
+        let reduction_pct = (1.0 - (slim_bytes as f64 / full_bytes as f64)) * 100.0;
+        eprintln!(
+            "[v15.0.0 Slim-IPC Benchmark 2000 tracks] full: {} bytes ({} us) -> slim: {} bytes ({} us) | reduction: {:.2}%",
+            full_bytes, full_us, slim_bytes, slim_us, reduction_pct
+        );
+
+        assert!(
+            full_bytes > 400_000,
+            "expected full 2000-track JSON > 400,000 bytes, got {}",
+            full_bytes
+        );
+        assert!(
+            slim_bytes < 2_048,
+            "expected slim JSON < 2,048 bytes, got {}",
+            slim_bytes
+        );
+        assert!(slim.queue.is_empty());
+        assert!(slim.queue_omitted);
+        assert_eq!(slim.queue_total, 2000);
+        assert_eq!(slim.queue_revision, full.queue_revision);
+
+        // Verify emit_state dedup: rev 1 -> full, repeated rev 1 -> slim, rev 2 -> full.
+        let db = Database::new_in_memory().expect("in-memory db");
+        let svc = AudioService::new(db);
+        let captured: Arc<Mutex<Vec<PlaybackState>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+        svc.set_state_emitter(Arc::new(move |state| {
+            if let Ok(mut guard) = captured_clone.lock() {
+                guard.push(state);
+            }
+        }));
+
+        emit_state(&svc.shared, &full);
+        emit_state(&svc.shared, &full);
+
+        let snap_same_rev = snapshot_playback_for_update(&svc.shared, &full);
+        assert!(snap_same_rev.queue.is_empty());
+        assert!(snap_same_rev.queue_omitted);
+        assert_eq!(snap_same_rev.queue_total, 2000);
+        assert_eq!(snap_same_rev.queue_revision, 1);
+
+        full.queue_revision = 2;
+        emit_state(&svc.shared, &full);
+
+        let emitted = captured.lock().expect("captured lock");
+        assert_eq!(emitted.len(), 3);
+
+        assert_eq!(emitted[0].queue.len(), 2000);
+        assert!(!emitted[0].queue_omitted);
+        assert_eq!(emitted[0].queue_total, 2000);
+        assert_eq!(emitted[0].queue_revision, 1);
+
+        assert!(emitted[1].queue.is_empty());
+        assert!(emitted[1].queue_omitted);
+        assert_eq!(emitted[1].queue_total, 2000);
+        assert_eq!(emitted[1].queue_revision, 1);
+
+        assert_eq!(emitted[2].queue.len(), 2000);
+        assert!(!emitted[2].queue_omitted);
+        assert_eq!(emitted[2].queue_total, 2000);
+        assert_eq!(emitted[2].queue_revision, 2);
+        drop(emitted);
+
+        // Verify get_state ALWAYS returns full queue even after revision was already emitted.
+        {
+            let mut st = svc.shared.state.lock().expect("state lock");
+            st.playback = full.clone();
+        }
+        let hydrated = svc.get_state();
+        assert_eq!(hydrated.queue.len(), 2000);
+        assert!(!hydrated.queue_omitted);
+        assert_eq!(hydrated.queue_total, 2000);
+        assert_eq!(hydrated.queue_revision, 2);
+    }
+
+    #[test]
+    fn stop_and_clear_queue_reset_pending_load_seek_offsets() {
+        let db = Database::new_in_memory().expect("in-memory db");
+        let svc = AudioService::new(db);
+
+        let mock_track = LocalTrack {
+            id: "pending-seek-trk-1".to_string(),
+            album_id: "pending-seek-alb-1".to_string(),
+            disc_no: 1,
+            track_no: 1,
+            title: "Nocturne Op. 9 No. 2".to_string(),
+            artist: "Reference Pianist".to_string(),
+            file_path: r"E:\__nonexistent_pending_seek__\01.flac".to_string(),
+            duration_secs: 270.0,
+            format: "FLAC".to_string(),
+            sample_rate: 96_000,
+            bit_depth: 24,
+            channels: 2,
+            ..Default::default()
+        };
+
+        let rev_before_clear = {
+            let mut st = svc.shared.state.lock().expect("state lock");
+            st.playback.queue = vec![mock_track.clone()];
+            st.playback.queue_index = 0;
+            st.playback.current_track = Some(mock_track);
+            bump_playback_queue_revision(&svc.shared, &mut st);
+            st.pending_seek_on_load_secs = Some(42.75);
+            st.pending_restore_position_secs = Some(18.5);
+            st.playback.queue_revision
+        };
+
+        let stopped = svc.stop().expect("stop should succeed");
+        assert!(!stopped.is_playing);
+        {
+            let st = svc.shared.state.lock().expect("state lock");
+            assert!(
+                st.pending_seek_on_load_secs.is_none(),
+                "stop() must reset pending_seek_on_load_secs"
+            );
+            assert!(
+                st.pending_restore_position_secs.is_none(),
+                "stop() must reset pending_restore_position_secs"
+            );
+            assert_eq!(st.playback.queue.len(), 1);
+        }
+
+        {
+            let mut st = svc.shared.state.lock().expect("state lock");
+            st.pending_seek_on_load_secs = Some(91.25);
+            st.pending_restore_position_secs = Some(55.0);
+        }
+
+        let cleared = svc.clear_queue().expect("clear_queue should succeed");
+        assert!(cleared.queue.is_empty());
+        assert_eq!(cleared.queue_total, 0);
+        assert!(!cleared.queue_omitted);
+        assert!(cleared.queue_revision > rev_before_clear);
+        {
+            let st = svc.shared.state.lock().expect("state lock");
+            assert!(
+                st.pending_seek_on_load_secs.is_none(),
+                "clear_queue() must reset pending_seek_on_load_secs"
+            );
+            assert!(
+                st.pending_restore_position_secs.is_none(),
+                "clear_queue() must reset pending_restore_position_secs"
+            );
+            assert!(st.playback.queue.is_empty());
+        }
     }
 }

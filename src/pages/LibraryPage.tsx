@@ -83,7 +83,7 @@ import { BatchActionBar, type BatchActionItem } from '../components/BatchActionB
 import { ContextMenu, type ContextMenuItem } from '../components/ContextMenu';
 import type { CoverManagerTarget } from '../components/CoverManagerModal';
 import { LibraryTrackTable } from '../components/library/LibraryTrackTable';
-import { VirtualGrid } from '../components/VirtualList';
+import { VirtualGrid, VirtualList } from '../components/VirtualList';
 import { useAppStore } from '../store/useAppStore';
 import {
   buildAlphaJumpMap,
@@ -172,6 +172,7 @@ interface ArtistGroup {
   trackCount: number;
   totalDurationSecs: number;
   coverPath: string | null;
+  coverThumbPath?: string | null;
   coverUpdatedAt?: number;
 }
 
@@ -427,6 +428,7 @@ const persistedLibraryState: PersistedLibraryBrowseState = {
 
 const persistedLibraryVirtualScroll = {
   grid: { current: 0 },
+  compactList: { current: 0 },
   artistsGrid: { current: 0 },
   allTracks: { current: 0 },
   favTracks: { current: 0 },
@@ -566,9 +568,12 @@ export const LibraryPage: React.FC = () => {
   const [activeAlphaBucket, setActiveAlphaBucket] = useState<AlphaBucket | null>(null);
   const pageRootRef = useRef<HTMLDivElement | null>(null);
   const albumGridWrapperRef = useRef<HTMLDivElement | null>(null);
+  const albumListWrapperRef = useRef<HTMLDivElement | null>(null);
   const artistGridWrapperRef = useRef<HTMLDivElement | null>(null);
   const lastAlphaJumpAtRef = useRef<number>(0);
+  const alphaJumpGuardUntilRef = useRef<number>(0);
   const gridScrollRef = persistedLibraryVirtualScroll.grid;
+  const listScrollRef = persistedLibraryVirtualScroll.compactList;
   const artistsGridScrollRef = persistedLibraryVirtualScroll.artistsGrid;
   const mainScrollRef = useRef<number>(persistedLibraryState.mainScrollTop);
   const artistsMainScrollRef = useRef<number>(persistedLibraryState.artistsMainScrollTop);
@@ -903,7 +908,10 @@ export const LibraryPage: React.FC = () => {
         existing.totalDurationSecs += album.totalDurationSecs || 0;
         if (!existing.coverPath && album.coverPath) {
           existing.coverPath = album.coverPath;
+          existing.coverThumbPath = album.coverThumbPath ?? null;
           existing.coverUpdatedAt = album.coverUpdatedAt;
+        } else if (!existing.coverThumbPath && album.coverThumbPath) {
+          existing.coverThumbPath = album.coverThumbPath;
         }
       } else {
         map.set(key, {
@@ -914,6 +922,7 @@ export const LibraryPage: React.FC = () => {
           trackCount: album.trackCount || 0,
           totalDurationSecs: album.totalDurationSecs || 0,
           coverPath: album.coverPath || null,
+          coverThumbPath: album.coverThumbPath ?? null,
           coverUpdatedAt: album.coverUpdatedAt,
         });
       }
@@ -1465,12 +1474,23 @@ export const LibraryPage: React.FC = () => {
     mainScrollRef.current = 0;
     persistedLibraryState.mainScrollTop = 0;
     gridScrollRef.current = 0;
+    listScrollRef.current = 0;
     const mainEl = document.getElementById('hiresdesk-main-scroll');
     if (mainEl && !selectedAlbumIdRef.current) {
       mainEl.scrollTo({ top: 0, behavior: 'instant' });
       if (mainEl.scrollTop !== 0) mainEl.scrollTop = 0;
     }
-  }, [tab, formatFilter, highResOnly, unplayedOnly, sortBy, viewMode, deferredQuery, gridScrollRef]);
+  }, [
+    tab,
+    formatFilter,
+    highResOnly,
+    unplayedOnly,
+    sortBy,
+    viewMode,
+    deferredQuery,
+    gridScrollRef,
+    listScrollRef,
+  ]);
 
   const handleBackToAlbums = useCallback(() => {
     setAlbumMoreMenuOpen(false);
@@ -1996,8 +2016,9 @@ export const LibraryPage: React.FC = () => {
   );
 
   useEffect(() => {
+    alphaJumpGuardUntilRef.current = 0;
     setActiveAlphaBucket(null);
-  }, [tab, artistDimension, sortBy, formatFilter, highResOnly, unplayedOnly, deferredQuery]);
+  }, [tab, artistDimension, sortBy, viewMode, formatFilter, highResOnly, unplayedOnly, deferredQuery]);
 
   const isVirtualizedAlbumGrid = filteredAlbums.length > 60;
   const isVirtualizedArtistGrid = artistGroups.length > 60;
@@ -2015,6 +2036,34 @@ export const LibraryPage: React.FC = () => {
       const scrollBehavior: ScrollBehavior =
         now - lastAlphaJumpAtRef.current < 180 ? 'auto' : 'smooth';
       lastAlphaJumpAtRef.current = now;
+      alphaJumpGuardUntilRef.current = now + (scrollBehavior === 'smooth' ? 700 : 120);
+
+      if (!isArtistTab && viewMode === 'list') {
+        const listWrapper = albumListWrapperRef.current;
+        const scrollEl = listWrapper?.firstElementChild as HTMLElement | null;
+        if (scrollEl) {
+          const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+          const targetTop = Math.min(maxScroll, Math.max(0, targetIdx * 64));
+          listScrollRef.current = targetTop;
+          scrollEl.scrollTo({ top: targetTop, behavior: scrollBehavior });
+
+          const mainEl = document.getElementById('hiresdesk-main-scroll');
+          if (mainEl && listWrapper) {
+            const mainRect = mainEl.getBoundingClientRect();
+            const wrapRect = listWrapper.getBoundingClientRect();
+            if (wrapRect.top > mainRect.bottom - 180) {
+              const headerEl = pageRootRef.current?.querySelector('header');
+              const headerOffset = headerEl ? headerEl.getBoundingClientRect().height + 16 : 136;
+              const mainTargetTop = Math.max(
+                0,
+                mainEl.scrollTop + (wrapRect.top - mainRect.top) - headerOffset,
+              );
+              mainEl.scrollTo({ top: mainTargetTop, behavior: scrollBehavior });
+            }
+          }
+          return;
+        }
+      }
 
       const wrapper = isArtistTab ? artistGridWrapperRef.current : albumGridWrapperRef.current;
       const isVirtualized = isArtistTab ? isVirtualizedArtistGrid : isVirtualizedAlbumGrid;
@@ -2123,8 +2172,10 @@ export const LibraryPage: React.FC = () => {
       alphaJumpMap,
       isVirtualizedArtistGrid,
       isVirtualizedAlbumGrid,
+      viewMode,
       artistsGridScrollRef,
       gridScrollRef,
+      listScrollRef,
       artistGroups,
       filteredAlbums,
     ],
@@ -3667,7 +3718,6 @@ export const LibraryPage: React.FC = () => {
   const canToggleAlbumBatch = (tab === 'albums' || tab === 'favorites') && !selectedAlbum;
   const showAlbumAlphaRail =
     (tab === 'albums' || tab === 'favorites') &&
-    viewMode === 'grid' &&
     !selectedAlbum &&
     !localLoading &&
     filteredAlbums.length >= 12;
@@ -3681,6 +3731,53 @@ export const LibraryPage: React.FC = () => {
   const currentAlphaBuckets = showArtistAlphaRail
     ? activeArtistAlphaBuckets
     : activeAlphaBuckets;
+
+  // Keep AlphaIndexRail highlight synced while scrolling in Compact List View.
+  useEffect(() => {
+    if (!showAlbumAlphaRail || viewMode !== 'list') return;
+    const scrollEl = albumListWrapperRef.current?.firstElementChild as HTMLElement | null;
+    if (!scrollEl || filteredAlbums.length === 0) return;
+
+    let rafId: number | null = null;
+    const syncBucketFromScroll = () => {
+      rafId = null;
+      if (performance.now() < alphaJumpGuardUntilRef.current) return;
+      const topIdx = Math.min(
+        filteredAlbums.length - 1,
+        Math.max(0, Math.floor((scrollEl.scrollTop + 4) / 64)),
+      );
+      const topAlbum = filteredAlbums[topIdx];
+      if (!topAlbum) return;
+      const nextBucket = getInitialBucket(getAlbumAlphaKey(topAlbum));
+      setActiveAlphaBucket((prev) => (prev === nextBucket ? prev : nextBucket));
+    };
+
+    const onScroll = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(syncBucketFromScroll);
+    };
+
+    const clearJumpGuard = () => {
+      alphaJumpGuardUntilRef.current = 0;
+    };
+
+    scrollEl.addEventListener('scroll', onScroll, { passive: true });
+    scrollEl.addEventListener('scrollend', clearJumpGuard, { passive: true });
+    scrollEl.addEventListener('wheel', clearJumpGuard, { passive: true });
+    scrollEl.addEventListener('pointerdown', clearJumpGuard, { passive: true });
+    scrollEl.addEventListener('touchstart', clearJumpGuard, { passive: true });
+
+    return () => {
+      scrollEl.removeEventListener('scroll', onScroll);
+      scrollEl.removeEventListener('scrollend', clearJumpGuard);
+      scrollEl.removeEventListener('wheel', clearJumpGuard);
+      scrollEl.removeEventListener('pointerdown', clearJumpGuard);
+      scrollEl.removeEventListener('touchstart', clearJumpGuard);
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
+  }, [showAlbumAlphaRail, viewMode, filteredAlbums, getAlbumAlphaKey]);
   const hasSelectedAlbumBooklets = Boolean(
     selectedAlbumBooklets &&
       (selectedAlbumBooklets.bookletPdfs.length > 0 ||
@@ -3747,7 +3844,7 @@ export const LibraryPage: React.FC = () => {
   return (
     <div ref={pageRootRef} className="min-h-full flex flex-col">
       {/* Sticky Minimalist Header */}
-      <header className="sticky top-0 z-20 bg-[#0C0D10]/90 backdrop-blur-xl border-b border-white/[0.07] px-6 py-4 space-y-3.5">
+      <header className="sticky top-0 z-20 bg-[#0C0D10]/[0.97] border-b border-white/[0.07] px-6 py-4 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-baseline gap-3 min-w-0">
             <h2 className="text-[18px] font-semibold text-[#ECEEF2] tracking-tight shrink-0">
@@ -4567,7 +4664,7 @@ export const LibraryPage: React.FC = () => {
                       {albumMoreMenuOpen && (
                         <div
                           role="menu"
-                          className="absolute right-0 top-full mt-1.5 z-30 min-w-[184px] py-1.5 rounded-xl bg-[#121419]/98 border border-white/[0.09] shadow-panel backdrop-blur-xl"
+                          className="absolute right-0 top-full mt-1.5 z-30 min-w-[184px] py-1.5 rounded-xl bg-[#161920] border border-white/[0.09] shadow-panel"
                         >
                           <button
                             type="button"
@@ -5327,7 +5424,10 @@ export const LibraryPage: React.FC = () => {
                     ) : (
                       <div className="rounded-xl bg-[#121419] border border-white/[0.07] divide-y divide-white/[0.05] overflow-hidden">
                         {smartEval.albums.map((album) => {
-                          const coverSrc = resolveCoverSrc(album.coverPath, album.coverUpdatedAt);
+                          const coverSrc = resolveCoverSrc(
+                            album.coverThumbPath || album.coverPath,
+                            album.coverUpdatedAt,
+                          );
                           const onDap = isAlbumPresentOnDapIndexed(album, dapPresenceIndex);
                           const isSyncingAlbum = Boolean(dapSyncingKeys[`album:${album.id}`]);
                           return (
@@ -5784,7 +5884,7 @@ export const LibraryPage: React.FC = () => {
                   <div className="w-20 h-20 rounded-lg bg-[#0C0D10] border border-white/[0.07] overflow-hidden shrink-0">
                     {(() => {
                       const artistCover = resolveCoverSrc(
-                        selectedArtistGroup.coverPath,
+                        selectedArtistGroup.coverThumbPath || selectedArtistGroup.coverPath,
                         selectedArtistGroup.coverUpdatedAt,
                       );
                       return artistCover && !failedCoverUrls.has(artistCover) ? (
@@ -5839,7 +5939,10 @@ export const LibraryPage: React.FC = () => {
               ) : (
                 <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-4">
                   {selectedArtistAlbums.map((album) => {
-                    const coverSrc = resolveCoverSrc(album.coverPath, album.coverUpdatedAt);
+                    const coverSrc = resolveCoverSrc(
+                      album.coverThumbPath || album.coverPath,
+                      album.coverUpdatedAt,
+                    );
                     const onDap = isAlbumPresentOnDapIndexed(album, dapPresenceIndex);
                     const isSyncingAlbum = Boolean(dapSyncingKeys[`album:${album.id}`]);
                     const editionTag = extractAlbumEditionTag(
@@ -6079,7 +6182,10 @@ export const LibraryPage: React.FC = () => {
               ) : (
                 (() => {
                   const renderArtistCard = (group: ArtistGroup) => {
-                    const coverSrc = resolveCoverSrc(group.coverPath, group.coverUpdatedAt);
+                    const coverSrc = resolveCoverSrc(
+                      group.coverThumbPath || group.coverPath,
+                      group.coverUpdatedAt,
+                    );
                     const alphaBucket = getInitialBucket(group.name);
                     const isPlayingThisArtist = playingArtistKey === group.key;
                     return (
@@ -6325,7 +6431,9 @@ export const LibraryPage: React.FC = () => {
 
                     <div className="rounded-xl bg-[#121419] border border-white/[0.07] overflow-hidden divide-y divide-white/[0.05]">
                       {filteredFolderSubfolders.map((folder) => {
-                        const coverSrc = resolveCoverSrc(folder.coverPath);
+                        const coverSrc = resolveCoverSrc(
+                          folder.coverThumbPath || folder.coverPath,
+                        );
                         const specLabel = folder.formatSummary
                           ? normalizeCardFormatSpec(folder.formatSummary) || folder.formatSummary
                           : '';
@@ -6574,7 +6682,10 @@ export const LibraryPage: React.FC = () => {
 
                     <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-4">
                       {historyAlbums.map(({ album, playCount, lastPlayedAt }, idx) => {
-                        const coverSrc = resolveCoverSrc(album.coverPath, album.coverUpdatedAt);
+                        const coverSrc = resolveCoverSrc(
+                          album.coverThumbPath || album.coverPath,
+                          album.coverUpdatedAt,
+                        );
                         return (
                           <div
                             key={album.id}
@@ -7049,7 +7160,10 @@ export const LibraryPage: React.FC = () => {
                   {viewMode === 'grid' ? (
                     (() => {
                       const renderLocalAlbumCard = (album: LocalAlbum, index: number) => {
-                        const coverSrc = resolveCoverSrc(album.coverPath, album.coverUpdatedAt);
+                        const coverSrc = resolveCoverSrc(
+                          album.coverThumbPath || album.coverPath,
+                          album.coverUpdatedAt,
+                        );
                         const isBatchSelected = albumSelection.isSelected(album.id);
                         const isSelected = selectedAlbumId === album.id;
                         const isLastViewed =
@@ -7295,169 +7409,194 @@ export const LibraryPage: React.FC = () => {
                       );
                     })()
                   ) : (
-                    /* Compact List View */
-                    <div className="rounded-xl bg-[#121419] border border-white/[0.07] overflow-hidden divide-y divide-white/[0.05]">
-                      {filteredAlbums.map((album, index) => {
-                        const coverSrc = resolveCoverSrc(album.coverPath, album.coverUpdatedAt);
-                        const isBatchSelected = albumSelection.isSelected(album.id);
-                        const isSelected = selectedAlbumId === album.id;
-                        const onDap = isAlbumPresentOnDapIndexed(album, dapPresenceIndex);
-                        const isSyncingAlbum = Boolean(dapSyncingKeys[`album:${album.id}`]);
-                        const editionTag = extractAlbumEditionTag(
-                          album.title,
-                          album.folderPath,
-                          album.formatBadge,
-                        );
-                        return (
-                          <div
-                            key={album.id}
-                            onClick={(e) => handleAlbumCardOrRowClick(e, album, index)}
-                            onContextMenu={(e) => openAlbumContextMenu(e, album)}
-                            className={`group px-4 py-2.5 flex items-center gap-3.5 cursor-pointer transition-colors ${
-                              isBatchSelected
-                                ? 'bg-[#D4A853]/[0.09]'
-                                : isSelected
-                                  ? 'bg-[#1C2029]'
-                                  : 'hover:bg-[#161920]'
-                            }`}
-                          >
-                            {isAlbumBatchActive && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  if (!albumBatchMode) {
-                                    setAlbumBatchMode(true);
-                                  }
-                                  albumSelection.toggleItem(album.id, index, e.shiftKey);
-                                }}
-                                aria-label={isBatchSelected ? '取消勾选专辑' : '勾选专辑'}
-                                className={`w-5 h-5 rounded border flex items-center justify-center shrink-0 transition-colors ${
-                                  isBatchSelected
-                                    ? 'bg-[#D4A853] border-[#D4A853] text-[#111215]'
-                                    : 'bg-[#0C0D10] border-white/25 text-transparent hover:border-[#D4A853]/70'
-                                }`}
-                              >
-                                <Check className="w-3 h-3 stroke-[3]" />
-                              </button>
-                            )}
-
-                            <div className="w-11 h-11 rounded-lg bg-[#0C0D10] border border-white/[0.07] overflow-hidden shrink-0 flex items-center justify-center">
-                              {coverSrc && !failedCoverUrls.has(coverSrc) ? (
-                                <img
-                                  src={coverSrc}
-                                  alt={album.title}
-                                  loading="lazy"
-                                  decoding="async"
-                                  onError={() => markCoverFailed(coverSrc)}
-                                  className="w-full h-full object-cover"
-                                />
-                              ) : (
-                                <VinylCoverPlaceholder className="w-full h-full" iconSize="sm" />
-                              )}
-                            </div>
-
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-2 min-w-0">
-                                <p
-                                  title={album.title}
-                                  className="text-[13px] font-medium text-[#ECEEF2] group-hover:text-[#D4A853] truncate transition-colors"
+                    /* Compact List View (Virtualized) */
+                    <div
+                      ref={albumListWrapperRef}
+                      data-compact-album-list="true"
+                      className="rounded-xl bg-[#121419] border border-white/[0.07] overflow-hidden"
+                    >
+                      <VirtualList
+                        items={filteredAlbums}
+                        itemHeight={64}
+                        overscan={8}
+                        getKey={(album) => album.id}
+                        resetScrollKey={`${tab}-${formatFilter}-${highResOnly ? 'hr' : 'all'}-${unplayedOnly ? 'unp' : 'all'}-${sortBy}-${viewMode}-${deferredQuery}`}
+                        scrollPositionRef={listScrollRef}
+                        restoreScrollToken={restoreScrollToken}
+                        hasFloatingBar={albumSelection.selectedCount > 0 || abCompareActive}
+                        className={`h-[calc(100vh-280px)] min-h-[440px] overflow-y-auto ${
+                          showAlphaRail ? 'pr-6' : ''
+                        }`}
+                        renderItem={(album, index) => {
+                          const coverSrc = resolveCoverSrc(
+                            album.coverThumbPath || album.coverPath,
+                            album.coverUpdatedAt,
+                          );
+                          const isBatchSelected = albumSelection.isSelected(album.id);
+                          const isSelected = selectedAlbumId === album.id;
+                          const onDap = isAlbumPresentOnDapIndexed(album, dapPresenceIndex);
+                          const isSyncingAlbum = Boolean(dapSyncingKeys[`album:${album.id}`]);
+                          const editionTag = extractAlbumEditionTag(
+                            album.title,
+                            album.folderPath,
+                            album.formatBadge,
+                          );
+                          const alphaBucket = getInitialBucket(getAlbumAlphaKey(album));
+                          return (
+                            <div
+                              key={album.id}
+                              data-compact-album-row="true"
+                              data-album-id={album.id}
+                              data-alpha-bucket={alphaBucket}
+                              style={{ height: 64 }}
+                              onClick={(e) => handleAlbumCardOrRowClick(e, album, index)}
+                              onContextMenu={(e) => openAlbumContextMenu(e, album)}
+                              className={`group px-4 h-[64px] border-b border-white/[0.05] flex items-center gap-3.5 cursor-pointer transition-colors ${
+                                isBatchSelected
+                                  ? 'bg-[#D4A853]/[0.09]'
+                                  : isSelected
+                                    ? 'bg-[#1C2029]'
+                                    : 'hover:bg-[#161920]'
+                              }`}
+                            >
+                              {isAlbumBatchActive && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (!albumBatchMode) {
+                                      setAlbumBatchMode(true);
+                                    }
+                                    albumSelection.toggleItem(album.id, index, e.shiftKey);
+                                  }}
+                                  aria-label={isBatchSelected ? '取消勾选专辑' : '勾选专辑'}
+                                  className={`w-5 h-5 rounded border flex items-center justify-center shrink-0 transition-colors ${
+                                    isBatchSelected
+                                      ? 'bg-[#D4A853] border-[#D4A853] text-[#111215]'
+                                      : 'bg-[#0C0D10] border-white/25 text-transparent hover:border-[#D4A853]/70'
+                                  }`}
                                 >
-                                  {album.title}
-                                </p>
-                                {onDap && (
-                                  <span
-                                    title={`已同步至${dapLabel}`}
-                                    className="px-1.5 py-[1px] rounded text-[11px] font-mono bg-emerald-500/12 text-emerald-300 shrink-0"
-                                  >
-                                    已同步
-                                  </span>
+                                  <Check className="w-3 h-3 stroke-[3]" />
+                                </button>
+                              )}
+
+                              <div className="w-11 h-11 rounded-lg bg-[#0C0D10] border border-white/[0.07] overflow-hidden shrink-0 flex items-center justify-center">
+                                {coverSrc && !failedCoverUrls.has(coverSrc) ? (
+                                  <img
+                                    src={coverSrc}
+                                    alt={album.title}
+                                    loading="lazy"
+                                    decoding="async"
+                                    onError={() => markCoverFailed(coverSrc)}
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : (
+                                  <VinylCoverPlaceholder className="w-full h-full" iconSize="sm" />
                                 )}
                               </div>
-                              <p
-                                title={album.artist || '未知艺人'}
-                                className="text-[12px] text-[#9BA1AE] truncate"
-                              >
-                                {album.artist || '未知艺人'}
-                              </p>
-                            </div>
 
-                            <span className="hidden md:inline-flex items-center gap-1.5 text-[11px] font-mono tabular-nums text-[#9BA1AE] shrink-0">
-                              <span>
-                                {formatAudioSpec(album.sampleRate, album.bitDepth, album.formatBadge)}
-                                {editionTag ? ` · ${editionTag}` : ''}
-                              </span>
-                              {album.officialDr != null && album.officialDr > 0 && (
-                                <span
-                                  title={`实测动态范围 DR${album.officialDr}`}
-                                  className={`font-medium ${resolveAlbumDrClass(album.officialDr)}`}
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <p
+                                    title={album.title}
+                                    className="text-[13px] font-medium text-[#ECEEF2] group-hover:text-[#D4A853] truncate transition-colors"
+                                  >
+                                    {album.title}
+                                  </p>
+                                  {onDap && (
+                                    <span
+                                      title={`已同步至${dapLabel}`}
+                                      className="px-1.5 py-[1px] rounded text-[11px] font-mono bg-emerald-500/12 text-emerald-300 shrink-0"
+                                    >
+                                      已同步
+                                    </span>
+                                  )}
+                                </div>
+                                <p
+                                  title={album.artist || '未知艺人'}
+                                  className="text-[12px] text-[#9BA1AE] truncate"
                                 >
-                                  DR{album.officialDr}
+                                  {album.artist || '未知艺人'}
+                                </p>
+                              </div>
+
+                              <span className="hidden md:inline-flex items-center gap-1.5 text-[11px] font-mono tabular-nums text-[#9BA1AE] shrink-0">
+                                <span>
+                                  {formatAudioSpec(album.sampleRate, album.bitDepth, album.formatBadge)}
+                                  {editionTag ? ` · ${editionTag}` : ''}
                                 </span>
-                              )}
-                            </span>
-
-                            <span className="hidden sm:inline-block w-14 text-right text-[11px] font-mono tabular-nums text-[#636978] shrink-0">
-                              {album.trackCount} 首
-                            </span>
-
-                            <span className="hidden lg:inline-block w-14 text-right text-[11px] font-mono tabular-nums text-[#636978] shrink-0">
-                              {formatDuration(album.totalDurationSecs)}
-                            </span>
-
-                            <div
-                              className="flex items-center gap-1 shrink-0"
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <button
-                                type="button"
-                                onClick={() => void playAlbum(album.id)}
-                                title="播放专辑"
-                                className="p-1.5 rounded-lg text-[#9BA1AE] hover:text-[#111215] hover:bg-[#D4A853] transition-colors"
-                              >
-                                <Play className="w-3.5 h-3.5 fill-current" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setCoverTarget({ kind: 'local', album })}
-                                title="更换封面"
-                                className="p-1.5 rounded-lg text-[#9BA1AE] hover:text-[#D4A853] hover:bg-white/[0.06] transition-colors"
-                              >
-                                <ImageIcon className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => openEditAlbumMetaModal(album)}
-                                title="编辑信息"
-                                className="p-1.5 rounded-lg text-[#9BA1AE] hover:text-[#ECEEF2] hover:bg-white/[0.06] transition-colors"
-                              >
-                                <Edit3 className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void syncAlbumToDap(album.id)}
-                                disabled={isSyncingAlbum}
-                                title={`同步到${dapLabel}`}
-                                className="p-1.5 rounded-lg text-[#9BA1AE] hover:text-emerald-300 hover:bg-emerald-500/10 transition-colors disabled:opacity-50"
-                              >
-                                {isSyncingAlbum ? (
-                                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D4A853]" />
-                                ) : (
-                                  <Smartphone className="w-3.5 h-3.5" />
+                                {album.officialDr != null && album.officialDr > 0 && (
+                                  <span
+                                    title={`实测动态范围 DR${album.officialDr}`}
+                                    className={`font-medium ${resolveAlbumDrClass(album.officialDr)}`}
+                                  >
+                                    DR{album.officialDr}
+                                  </span>
                                 )}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => openDeleteAlbumModal(album)}
-                                title="永久删除"
-                                className="p-1.5 rounded-lg text-[#636978] hover:text-rose-400 hover:bg-rose-500/10 transition-colors"
+                              </span>
+
+                              <span className="hidden sm:inline-block w-14 text-right text-[11px] font-mono tabular-nums text-[#636978] shrink-0">
+                                {album.trackCount} 首
+                              </span>
+
+                              <span className="hidden lg:inline-block w-14 text-right text-[11px] font-mono tabular-nums text-[#636978] shrink-0">
+                                {formatDuration(album.totalDurationSecs)}
+                              </span>
+
+                              <div
+                                className="flex items-center gap-1 shrink-0"
+                                onClick={(e) => e.stopPropagation()}
                               >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void playAlbum(album.id)}
+                                  title="播放专辑"
+                                  className="p-1.5 rounded-lg text-[#9BA1AE] hover:text-[#111215] hover:bg-[#D4A853] transition-colors"
+                                >
+                                  <Play className="w-3.5 h-3.5 fill-current" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setCoverTarget({ kind: 'local', album })}
+                                  title="更换封面"
+                                  className="p-1.5 rounded-lg text-[#9BA1AE] hover:text-[#D4A853] hover:bg-white/[0.06] transition-colors"
+                                >
+                                  <ImageIcon className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openEditAlbumMetaModal(album)}
+                                  title="编辑信息"
+                                  className="p-1.5 rounded-lg text-[#9BA1AE] hover:text-[#ECEEF2] hover:bg-white/[0.06] transition-colors"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void syncAlbumToDap(album.id)}
+                                  disabled={isSyncingAlbum}
+                                  title={`同步到${dapLabel}`}
+                                  className="p-1.5 rounded-lg text-[#9BA1AE] hover:text-emerald-300 hover:bg-emerald-500/10 transition-colors disabled:opacity-50"
+                                >
+                                  {isSyncingAlbum ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D4A853]" />
+                                  ) : (
+                                    <Smartphone className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openDeleteAlbumModal(album)}
+                                  title="永久删除"
+                                  className="p-1.5 rounded-lg text-[#636978] hover:text-rose-400 hover:bg-rose-500/10 transition-colors"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
                             </div>
-                          </div>
-                        );
-                      })}
+                          );
+                        }}
+                      />
                     </div>
                   )}
                 </div>
@@ -7588,7 +7727,7 @@ export const LibraryPage: React.FC = () => {
           aria-modal="true"
           data-top-modal="true"
           aria-labelledby="library-batch-playlist-picker-title"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75"
           onClick={(e) => {
             if (e.target === e.currentTarget && !pickerSubmitting) {
               setPlaylistPickerTrackIds(null);
@@ -7695,7 +7834,7 @@ export const LibraryPage: React.FC = () => {
           aria-modal="true"
           data-top-modal="true"
           aria-labelledby="library-edit-meta-title"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75"
           onClick={(e) => {
             if (e.target === e.currentTarget && !savingMeta) {
               setEditingAlbum(null);
@@ -7858,7 +7997,7 @@ export const LibraryPage: React.FC = () => {
           aria-modal="true"
           data-top-modal="true"
           aria-labelledby="library-delete-modal-title"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75"
           onClick={(e) => {
             if (e.target === e.currentTarget && !deleting) {
               setDeleteTarget(null);

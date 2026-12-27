@@ -62,22 +62,22 @@ const ENRICH_COVER_COOLDOWN_SECS: i64 = 7 * 86_400;
 const ENRICH_ONLINE_MIN_SCORE: f32 = 0.45;
 const ENRICH_INITIAL_PREFIX_BYTES: usize = 256 * 1024;
 
-static DSD_SPEC_HINT_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(?:^|[^0-9A-Za-z])dsd\s*[-_/]?\s*(64|128|256|512)(?:$|[^0-9])").unwrap()
+static DSD_SPEC_HINT_RE: Lazy<Option<Regex>> = Lazy::new(|| {
+    Regex::new(r"(?i)(?:^|[^0-9A-Za-z])dsd\s*[-_/]?\s*(64|128|256|512)(?:$|[^0-9])").ok()
 });
-static EXPLICIT_BIT_KHZ_RE: Lazy<Regex> = Lazy::new(|| {
+static EXPLICIT_BIT_KHZ_RE: Lazy<Option<Regex>> = Lazy::new(|| {
     Regex::new(r"(?i)(?:^|[^0-9])(16|24|32)\s*-?\s*bit\s*[/\-_\s·]+\s*(\d{2,3}(?:\.\d)?)\s*k?hz")
-        .unwrap()
+        .ok()
 });
-static REVERSED_KHZ_BIT_RE: Lazy<Regex> = Lazy::new(|| {
+static REVERSED_KHZ_BIT_RE: Lazy<Option<Regex>> = Lazy::new(|| {
     Regex::new(r"(?i)(?:^|[^0-9])(\d{2,3}(?:\.\d)?)\s*khz\s*[/\-_\s·]+\s*(16|24|32)\s*-?\s*bit")
-        .unwrap()
+        .ok()
 });
-static SHORTHAND_BIT_KHZ_RE: Lazy<Regex> = Lazy::new(|| {
+static SHORTHAND_BIT_KHZ_RE: Lazy<Option<Regex>> = Lazy::new(|| {
     Regex::new(
         r"(?i)(?:^|[^0-9])(16|24|32)\s*[-_/]\s*(44\.1|44|48|88\.2|88|96|176\.4|176|192|352\.8|352|384|705\.6|768)(?:k?hz)?(?:$|[^0-9.])",
     )
-    .unwrap()
+    .ok()
 });
 
 pub const DAP_AUDIO_EXTENSIONS: &[&str] = &[
@@ -400,15 +400,21 @@ impl DapService {
     }
 
     pub fn get_snapshot(&self) -> AppResult<DapLibrarySnapshot> {
-        {
+        let live_ready = {
             let snap = self
                 .inner
                 .snapshot
                 .lock()
                 .map_err(|_| AppError::Internal("DAP snapshot lock poisoned".to_string()))?;
             if snap.scanned_at > 0 || snap.scanning {
-                return Ok(snap.clone());
+                Some(snap.clone())
+            } else {
+                None
             }
+        };
+        if let Some(mut ready) = live_ready {
+            hydrate_dap_snapshot_cover_thumbs(&mut ready);
+            return Ok(ready);
         }
 
         // Instant < 30ms hydration from SQLite snapshot cache if a preferred/active device is known,
@@ -429,6 +435,7 @@ impl DapService {
 
         if let Some(dev_id) = cached_dev_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if let Ok(Some(mut cached)) = self.inner.db.load_dap_snapshot_cache(dev_id) {
+                hydrate_dap_snapshot_cover_thumbs(&mut cached);
                 cached.from_cache = true;
                 cached.scanning = true;
                 cached.enriching = false;
@@ -436,7 +443,10 @@ impl DapService {
                     if snap.scanned_at == 0 && !snap.scanning {
                         *snap = cached.clone();
                     } else {
-                        return Ok(snap.clone());
+                        let mut existing = snap.clone();
+                        drop(snap);
+                        hydrate_dap_snapshot_cover_thumbs(&mut existing);
+                        return Ok(existing);
                     }
                 }
                 self.emit_library_updated(&cached);
@@ -3856,6 +3866,18 @@ impl DapService {
                 return;
             }
 
+            let resolved_cover_thumb = resolved_cover.as_ref().and_then(|(cov_path, _)| {
+                if cover_newly_found {
+                    crate::artwork::thumb_cache::resolve_or_generate_thumb_320_blocking(Some(
+                        cov_path.as_str(),
+                    ))
+                } else {
+                    crate::artwork::thumb_cache::resolve_fast_or_warm_thumb_320(Some(
+                        cov_path.as_str(),
+                    ))
+                }
+            });
+
             // Apply updated tracks & album cover/specs into in-memory snapshot.
             let done_count = (idx + 1) as u32;
             let mut snapshot_for_emit: Option<DapLibrarySnapshot> = None;
@@ -3888,6 +3910,7 @@ impl DapService {
                 {
                     if let Some((ref cov_path, cov_ts)) = resolved_cover {
                         alb.cover_path = Some(cov_path.clone());
+                        alb.cover_thumb_path = resolved_cover_thumb.clone();
                         alb.cover_updated_at = cov_ts;
                     }
                     if !fresh_album_tracks.is_empty() {
@@ -3926,6 +3949,7 @@ impl DapService {
                     self.emit_cover_updated(&AlbumCoverUpdateResult {
                         album_id: album.id.clone(),
                         cover_path: Some(cov_path.clone()),
+                        cover_thumb_path: resolved_cover_thumb,
                         cover_updated_at: cov_ts,
                         written_to_folder: false,
                         embedded_tracks_updated: 0,
@@ -4600,6 +4624,10 @@ impl DapService {
 
         let updated_at = Utc::now().timestamp();
         let cover_path_str = Some(cover_path.to_string_lossy().into_owned());
+        let cover_thumb_path =
+            crate::artwork::thumb_cache::resolve_or_generate_thumb_320_blocking(
+                cover_path_str.as_deref(),
+            );
 
         let updated_snapshot = {
             let mut snap = self
@@ -4613,6 +4641,7 @@ impl DapService {
                 .find(|a| a.id == album.id && a.device_id == album.device_id)
             {
                 alb.cover_path = cover_path_str.clone();
+                alb.cover_thumb_path = cover_thumb_path.clone();
                 alb.cover_updated_at = updated_at;
             }
             snap.clone()
@@ -4654,6 +4683,7 @@ impl DapService {
         let result = AlbumCoverUpdateResult {
             album_id: album.id,
             cover_path: cover_path_str,
+            cover_thumb_path,
             cover_updated_at: updated_at,
             written_to_folder,
             embedded_tracks_updated,
@@ -4989,6 +5019,12 @@ impl DapService {
             return;
         }
 
+        let newly_extracted_thumb = newly_extracted_cover.as_ref().and_then(|(cov_path, _)| {
+            crate::artwork::thumb_cache::resolve_or_generate_thumb_320_blocking(Some(
+                cov_path.as_str(),
+            ))
+        });
+
         let updated_snap = self.inner.snapshot.lock().ok().map(|mut snap| {
             for tr in &mut snap.tracks {
                 if tr.device_id != track.device_id || tr.album_id != track.album_id {
@@ -5021,6 +5057,7 @@ impl DapService {
             {
                 if let Some((ref cov_path, cov_ts)) = newly_extracted_cover {
                     alb.cover_path = Some(cov_path.clone());
+                    alb.cover_thumb_path = newly_extracted_thumb.clone();
                     alb.cover_updated_at = cov_ts;
                 }
                 let (_, _, hint) = infer_folder_metadata(&alb.folder_name);
@@ -5043,6 +5080,7 @@ impl DapService {
             self.emit_cover_updated(&AlbumCoverUpdateResult {
                 album_id: track.album_id.clone(),
                 cover_path: Some(cov_path.clone()),
+                cover_thumb_path: newly_extracted_thumb,
                 cover_updated_at: cov_ts,
                 written_to_folder: false,
                 embedded_tracks_updated: 0,
@@ -5820,6 +5858,7 @@ impl DapService {
             if !already_loaded_for_dev {
                 if let Ok(Some(mut cached)) = self.inner.db.load_dap_snapshot_cache(&device.device_id)
                 {
+                    hydrate_dap_snapshot_cover_thumbs(&mut cached);
                     cached.device = Some(device.clone());
                     cached.available_devices = available_devices.clone();
                     cached.usb_diagnostic = usb_diagnostic.clone();
@@ -6010,7 +6049,7 @@ impl DapService {
         let sum_album_tracks: u32 = albums.iter().map(|a| a.track_count).sum();
         let total_tracks = (tracks.len() as u32).max(sum_album_tracks);
 
-        let snapshot = DapLibrarySnapshot {
+        let mut snapshot = DapLibrarySnapshot {
             device: Some(device.clone()),
             available_devices: available_devices.clone(),
             total_albums: albums.len() as u32,
@@ -6028,6 +6067,7 @@ impl DapService {
             from_cache: false,
             usb_diagnostic: usb_diagnostic.clone(),
         };
+        hydrate_dap_snapshot_cover_thumbs(&mut snapshot);
 
         if let Ok(mut active) = self.inner.active_device_id.lock() {
             *active = Some(device.device_id.clone());
@@ -6886,7 +6926,10 @@ pub fn parse_spec_hint_from_text(text: &str) -> Option<(u32, u16)> {
         return None;
     }
 
-    if let Some(caps) = DSD_SPEC_HINT_RE.captures(trimmed) {
+    if let Some(caps) = DSD_SPEC_HINT_RE
+        .as_ref()
+        .and_then(|re| re.captures(trimmed))
+    {
         let tier = caps.get(1).map(|m| m.as_str()).unwrap_or("");
         let sr = match tier {
             "64" => 2_822_400,
@@ -6900,19 +6943,28 @@ pub fn parse_spec_hint_from_text(text: &str) -> Option<(u32, u16)> {
         }
     }
 
-    if let Some(caps) = EXPLICIT_BIT_KHZ_RE.captures(trimmed) {
+    if let Some(caps) = EXPLICIT_BIT_KHZ_RE
+        .as_ref()
+        .and_then(|re| re.captures(trimmed))
+    {
         let bd: u16 = caps.get(1)?.as_str().parse().ok()?;
         let sr = parse_standard_khz_token(caps.get(2)?.as_str())?;
         return Some((sr, bd));
     }
 
-    if let Some(caps) = REVERSED_KHZ_BIT_RE.captures(trimmed) {
+    if let Some(caps) = REVERSED_KHZ_BIT_RE
+        .as_ref()
+        .and_then(|re| re.captures(trimmed))
+    {
         let sr = parse_standard_khz_token(caps.get(1)?.as_str())?;
         let bd: u16 = caps.get(2)?.as_str().parse().ok()?;
         return Some((sr, bd));
     }
 
-    if let Some(caps) = SHORTHAND_BIT_KHZ_RE.captures(trimmed) {
+    if let Some(caps) = SHORTHAND_BIT_KHZ_RE
+        .as_ref()
+        .and_then(|re| re.captures(trimmed))
+    {
         let bd: u16 = caps.get(1)?.as_str().parse().ok()?;
         let sr = parse_standard_khz_token(caps.get(2)?.as_str())?;
         return Some((sr, bd));
@@ -7578,11 +7630,21 @@ fn build_local_track_portable_rel(track: &LocalTrack, album_folder: Option<&str>
     lan_backend::sanitize_exfat_rel_path(&combined)
 }
 
+fn hydrate_dap_snapshot_cover_thumbs(snapshot: &mut DapLibrarySnapshot) {
+    for album in &mut snapshot.albums {
+        album.cover_thumb_path = crate::artwork::thumb_cache::resolve_fast_or_warm_thumb_320(
+            album.cover_path.as_deref(),
+        );
+    }
+}
+
 fn dap_track_to_local_track(
     track: &DapTrack,
     playable_path: &str,
     cover_path: Option<String>,
 ) -> LocalTrack {
+    let cover_thumb_path =
+        crate::artwork::thumb_cache::resolve_fast_or_warm_thumb_320(cover_path.as_deref());
     LocalTrack {
         id: format!("dap::{}", track.id),
         album_id: format!("dap::{}", track.album_id),
@@ -7602,6 +7664,7 @@ fn dap_track_to_local_track(
         bitrate_kbps: track.bitrate_kbps,
         is_favorite: false,
         cover_path,
+        cover_thumb_path,
         ..Default::default()
     }
 }

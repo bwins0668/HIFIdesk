@@ -47,30 +47,21 @@ const STREAM_CLEANUP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const MAX_SHARE_LIST_DEPTH: usize = 3;
 const MAX_SHARE_PREVIEW_FILES: usize = 1000;
 
-static SHAREID_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#""shareid"\s*:\s*"?(\d+)"?"#).expect("valid SHAREID_RE compile-constant regex")
+static SHAREID_RE: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r#""shareid"\s*:\s*"?(\d+)"?"#).ok());
+static SHARE_UK_ONLY_RE: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r#""(?:share_uk|SHARE_UK)"\s*:\s*"?([1-9]\d*)"?"#).ok());
+static LEGACY_UK_RE: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r#""uk"\s*:\s*"?([1-9]\d*)"?"#).ok());
+static BDSTOKEN_RE: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r#""bdstoken"\s*:\s*"([a-fA-F0-9]{16,64})""#).ok());
+static LOCALS_DATA_SCRIPT_OPEN_RE: Lazy<Option<Regex>> = Lazy::new(|| {
+    Regex::new(r#"(?is)<script\b[^>]*\sid\s*=\s*(?:"locals-data"|'locals-data')[^>]*>"#).ok()
 });
-static SHARE_UK_ONLY_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#""(?:share_uk|SHARE_UK)"\s*:\s*"?([1-9]\d*)"?"#)
-        .expect("valid SHARE_UK_ONLY_RE compile-constant regex")
-});
-static LEGACY_UK_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#""uk"\s*:\s*"?([1-9]\d*)"?"#).expect("valid LEGACY_UK_RE compile-constant regex")
-});
-static BDSTOKEN_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#""bdstoken"\s*:\s*"([a-fA-F0-9]{16,64})""#)
-        .expect("valid BDSTOKEN_RE compile-constant regex")
-});
-static LOCALS_DATA_SCRIPT_OPEN_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"(?is)<script\b[^>]*\sid\s*=\s*(?:"locals-data"|'locals-data')[^>]*>"#)
-        .expect("valid LOCALS_DATA_SCRIPT_OPEN_RE compile-constant regex")
-});
-static SCRIPT_CLOSE_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)</script\s*>").expect("valid SCRIPT_CLOSE_RE compile-constant regex")
-});
-static SPLIT_ARCHIVE_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(?:\.part\d+\.rar|\.(?:7z|zip|rar)\.\d{3}|\.z\d{2,3}|\.r\d{2,3})$")
-        .expect("valid SPLIT_ARCHIVE_RE compile-constant regex")
+static SCRIPT_CLOSE_RE: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r"(?i)</script\s*>").ok());
+static SPLIT_ARCHIVE_RE: Lazy<Option<Regex>> = Lazy::new(|| {
+    Regex::new(r"(?i)(?:\.part\d+\.rar|\.(?:7z|zip|rar)\.\d{3}|\.z\d{2,3}|\.r\d{2,3})$").ok()
 });
 
 /// Dedicated pure-Rust HTTP client for `pan.baidu.com` web share APIs.
@@ -730,13 +721,18 @@ async fn verify_share_pwd_http(
 /// 2. `locals.mset({...})`
 /// 3. `yunData.setData({...})`
 pub fn extract_share_ssr_json(html: &str) -> Option<Value> {
-    for open_match in LOCALS_DATA_SCRIPT_OPEN_RE.find_iter(html) {
-        let rest = &html[open_match.end()..];
-        if let Some(close_match) = SCRIPT_CLOSE_RE.find(rest) {
-            let payload = rest[..close_match.start()].trim();
-            if !payload.is_empty() {
-                if let Ok(val) = serde_json::from_str::<Value>(payload) {
-                    return Some(val);
+    if let (Some(open_re), Some(close_re)) = (
+        LOCALS_DATA_SCRIPT_OPEN_RE.as_ref(),
+        SCRIPT_CLOSE_RE.as_ref(),
+    ) {
+        for open_match in open_re.find_iter(html) {
+            let rest = &html[open_match.end()..];
+            if let Some(close_match) = close_re.find(rest) {
+                let payload = rest[..close_match.start()].trim();
+                if !payload.is_empty() {
+                    if let Ok(val) = serde_json::from_str::<Value>(payload) {
+                        return Some(val);
+                    }
                 }
             }
         }
@@ -1220,20 +1216,36 @@ async fn resolve_share_meta_http(
 
     // Regex fallbacks if SSR HTML structure changed slightly
     if share_id.is_empty() {
-        if let Some(caps) = SHAREID_RE.captures(&html) {
-            share_id = caps[1].to_string();
+        if let Some(m) = SHAREID_RE
+            .as_ref()
+            .and_then(|re| re.captures(&html))
+            .and_then(|caps| caps.get(1))
+        {
+            share_id = m.as_str().to_string();
         }
     }
     if uk.is_empty() {
-        if let Some(caps) = SHARE_UK_ONLY_RE.captures(&html) {
-            uk = caps[1].to_string();
-        } else if let Some(caps) = LEGACY_UK_RE.captures(&html) {
-            uk = caps[1].to_string();
+        if let Some(m) = SHARE_UK_ONLY_RE
+            .as_ref()
+            .and_then(|re| re.captures(&html))
+            .and_then(|caps| caps.get(1))
+        {
+            uk = m.as_str().to_string();
+        } else if let Some(m) = LEGACY_UK_RE
+            .as_ref()
+            .and_then(|re| re.captures(&html))
+            .and_then(|caps| caps.get(1))
+        {
+            uk = m.as_str().to_string();
         }
     }
     if page_bdstoken.is_none() {
-        if let Some(caps) = BDSTOKEN_RE.captures(&html) {
-            page_bdstoken = Some(caps[1].to_string());
+        if let Some(m) = BDSTOKEN_RE
+            .as_ref()
+            .and_then(|re| re.captures(&html))
+            .and_then(|caps| caps.get(1))
+        {
+            page_bdstoken = Some(m.as_str().to_string());
         }
     }
 
@@ -1365,7 +1377,9 @@ pub fn classify_share_file(filename: &str, is_dir: bool) -> (bool, bool, String)
     );
 
     let is_archive = matches!(ext, "7z" | "zip" | "rar" | "tar" | "gz" | "bz2" | "xz")
-        || SPLIT_ARCHIVE_RE.is_match(&lower);
+        || SPLIT_ARCHIVE_RE
+            .as_ref()
+            .is_some_and(|re| re.is_match(&lower));
 
     let format_label = if lower.contains(".part") && lower.ends_with(".rar") {
         "RAR".to_string()
@@ -3054,13 +3068,15 @@ mod tests {
 
         // Regex split: SHARE_UK_ONLY_RE beats leading "uk":0 / "uk":555, and LEGACY_UK_RE never matches 0
         let raw_snippet = r#"{"uk":0,"other":1,"share_uk":"1103733552460"}"#;
+        let share_uk_re = SHARE_UK_ONLY_RE.as_ref().expect("SHARE_UK_ONLY_RE must compile");
+        let legacy_uk_re = LEGACY_UK_RE.as_ref().expect("LEGACY_UK_RE must compile");
         assert_eq!(
-            SHARE_UK_ONLY_RE.captures(raw_snippet).map(|c| c[1].to_string()),
+            share_uk_re.captures(raw_snippet).map(|c| c[1].to_string()),
             Some("1103733552460".to_string())
         );
-        assert!(LEGACY_UK_RE.captures(r#"{"uk":0}"#).is_none());
+        assert!(legacy_uk_re.captures(r#"{"uk":0}"#).is_none());
         assert_eq!(
-            LEGACY_UK_RE.captures(r#"{"uk":998877}"#).map(|c| c[1].to_string()),
+            legacy_uk_re.captures(r#"{"uk":998877}"#).map(|c| c[1].to_string()),
             Some("998877".to_string())
         );
 

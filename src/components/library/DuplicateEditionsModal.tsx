@@ -1039,7 +1039,7 @@ export const DuplicateEditionsModal: React.FC<DuplicateEditionsModalProps> = ({
       aria-modal="true"
       data-top-modal="true"
       aria-label="曲库去重"
-      className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+      className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/75"
       onClick={(e) => {
         if (e.target === e.currentTarget && !cleaning) {
           onClose();

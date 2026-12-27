@@ -4,11 +4,10 @@ use std::io::{BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use encoding_rs::GB18030;
-use once_cell::sync::Lazy;
 use regex::Regex;
 use tracing::{debug, info, warn};
 use walkdir::WalkDir;
@@ -33,28 +32,40 @@ pub const AUDIO_EXTENSIONS: &[&str] = &[
 /// as disguised music archives when scanning magic bytes.
 const IGNORED_ZIP_CONTAINER_EXTS: &[&str] = &["docx", "xlsx", "pptx", "epub", "odt", "jar", "apk"];
 
-static PART_RAR_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)^(?P<stem>.+)\.part(?P<num>\d+)\.rar$")
-        .expect("valid PART_RAR_RE compile-constant regex")
-});
-static LEGACY_RAR_PART_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)^(?P<stem>.+)\.r(?P<num>\d{2,3})$")
-        .expect("valid LEGACY_RAR_PART_RE compile-constant regex")
-});
-static NUMBERED_SPLIT_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)^(?P<stem>.+)\.(?P<num>\d{3})$")
-        .expect("valid NUMBERED_SPLIT_RE compile-constant regex")
-});
-static ZIP_SPLIT_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)^(?P<stem>.+)\.z(?P<num>\d{2,3})$")
-        .expect("valid ZIP_SPLIT_RE compile-constant regex")
-});
-static PROGRESS_PCT_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?:^|\s)(\d{1,3})%").expect("valid PROGRESS_PCT_RE compile-constant regex")
-});
-static DRIVE_PREFIX_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^[A-Za-z]:").expect("valid DRIVE_PREFIX_RE compile-constant regex")
-});
+fn part_rar_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^(?P<stem>.+)\.part(?P<num>\d+)\.rar$").ok())
+        .as_ref()
+}
+
+fn legacy_rar_part_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^(?P<stem>.+)\.r(?P<num>\d{2,3})$").ok())
+        .as_ref()
+}
+
+fn numbered_split_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^(?P<stem>.+)\.(?P<num>\d{3})$").ok())
+        .as_ref()
+}
+
+fn zip_split_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^(?P<stem>.+)\.z(?P<num>\d{2,3})$").ok())
+        .as_ref()
+}
+
+fn progress_pct_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?:^|\s)(\d{1,3})%").ok())
+        .as_ref()
+}
+
+fn drive_prefix_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z]:").ok()).as_ref()
+}
 
 /// RAII child-process lifecycle guard for `7z.exe`.
 /// Ensures that if extraction is cancelled, errors out, or unwinds, any running `7z.exe` child
@@ -325,10 +336,12 @@ pub fn discover_archive_groups(dir: &Path) -> AppResult<Vec<ArchiveGroup>> {
         let mut rar_part_sets: BTreeMap<String, Vec<(u32, PathBuf)>> = BTreeMap::new();
         for f in &files {
             if let Some(fname) = f.file_name().and_then(|s| s.to_str()) {
-                if let Some(caps) = PART_RAR_RE.captures(fname) {
-                    let stem = caps["stem"].to_ascii_lowercase();
-                    let num: u32 = caps["num"].parse().unwrap_or(u32::MAX);
-                    rar_part_sets.entry(stem).or_default().push((num, f.clone()));
+                if let Some(caps) = part_rar_re().and_then(|re| re.captures(fname)) {
+                    if let (Some(stem_m), Some(num_m)) = (caps.name("stem"), caps.name("num")) {
+                        let stem = stem_m.as_str().to_ascii_lowercase();
+                        let num: u32 = num_m.as_str().parse().unwrap_or(u32::MAX);
+                        rar_part_sets.entry(stem).or_default().push((num, f.clone()));
+                    }
                 }
             }
         }
@@ -358,10 +371,12 @@ pub fn discover_archive_groups(dir: &Path) -> AppResult<Vec<ArchiveGroup>> {
                 continue;
             }
             if let Some(fname) = f.file_name().and_then(|s| s.to_str()) {
-                if let Some(caps) = NUMBERED_SPLIT_RE.captures(fname) {
-                    let stem = caps["stem"].to_ascii_lowercase();
-                    let num: u32 = caps["num"].parse().unwrap_or(u32::MAX);
-                    numbered_sets.entry(stem).or_default().push((num, f.clone()));
+                if let Some(caps) = numbered_split_re().and_then(|re| re.captures(fname)) {
+                    if let (Some(stem_m), Some(num_m)) = (caps.name("stem"), caps.name("num")) {
+                        let stem = stem_m.as_str().to_ascii_lowercase();
+                        let num: u32 = num_m.as_str().parse().unwrap_or(u32::MAX);
+                        numbered_sets.entry(stem).or_default().push((num, f.clone()));
+                    }
                 }
             }
         }
@@ -407,9 +422,11 @@ pub fn discover_archive_groups(dir: &Path) -> AppResult<Vec<ArchiveGroup>> {
                 continue;
             }
             if let Some(fname) = f.file_name().and_then(|s| s.to_str()) {
-                if let Some(caps) = ZIP_SPLIT_RE.captures(fname) {
-                    let stem = caps["stem"].to_ascii_lowercase();
-                    zip_split_parts.entry(stem).or_default().push(f.clone());
+                if let Some(caps) = zip_split_re().and_then(|re| re.captures(fname)) {
+                    if let Some(stem_m) = caps.name("stem") {
+                        let stem = stem_m.as_str().to_ascii_lowercase();
+                        zip_split_parts.entry(stem).or_default().push(f.clone());
+                    }
                 }
             }
         }
@@ -457,9 +474,11 @@ pub fn discover_archive_groups(dir: &Path) -> AppResult<Vec<ArchiveGroup>> {
                 continue;
             }
             if let Some(fname) = f.file_name().and_then(|s| s.to_str()) {
-                if let Some(caps) = LEGACY_RAR_PART_RE.captures(fname) {
-                    let stem = caps["stem"].to_ascii_lowercase();
-                    legacy_rar_parts.entry(stem).or_default().push(f.clone());
+                if let Some(caps) = legacy_rar_part_re().and_then(|re| re.captures(fname)) {
+                    if let Some(stem_m) = caps.name("stem") {
+                        let stem = stem_m.as_str().to_ascii_lowercase();
+                        legacy_rar_parts.entry(stem).or_default().push(f.clone());
+                    }
                 }
             }
         }
@@ -564,38 +583,46 @@ pub fn validate_archive_group_completeness(group: &ArchiveGroup) -> AppResult<()
         let Some(fname) = vol.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if let Some(caps) = PART_RAR_RE.captures(fname) {
-            if let Ok(num) = caps["num"].parse::<u32>() {
-                part_rar_nums.insert(num);
-                if part_rar_stem.is_none() {
-                    part_rar_stem = Some(caps["stem"].to_string());
+        if let Some(caps) = part_rar_re().and_then(|re| re.captures(fname)) {
+            if let (Some(stem_m), Some(num_m)) = (caps.name("stem"), caps.name("num")) {
+                if let Ok(num) = num_m.as_str().parse::<u32>() {
+                    part_rar_nums.insert(num);
+                    if part_rar_stem.is_none() {
+                        part_rar_stem = Some(stem_m.as_str().to_string());
+                    }
                 }
             }
             continue;
         }
-        if let Some(caps) = NUMBERED_SPLIT_RE.captures(fname) {
-            if let Ok(num) = caps["num"].parse::<u32>() {
-                numbered_nums.insert(num);
-                if numbered_stem.is_none() {
-                    numbered_stem = Some(caps["stem"].to_string());
+        if let Some(caps) = numbered_split_re().and_then(|re| re.captures(fname)) {
+            if let (Some(stem_m), Some(num_m)) = (caps.name("stem"), caps.name("num")) {
+                if let Ok(num) = num_m.as_str().parse::<u32>() {
+                    numbered_nums.insert(num);
+                    if numbered_stem.is_none() {
+                        numbered_stem = Some(stem_m.as_str().to_string());
+                    }
                 }
             }
             continue;
         }
-        if let Some(caps) = ZIP_SPLIT_RE.captures(fname) {
-            if let Ok(num) = caps["num"].parse::<u32>() {
-                zip_split_nums.insert(num);
-                if zip_split_stem.is_none() {
-                    zip_split_stem = Some(caps["stem"].to_string());
+        if let Some(caps) = zip_split_re().and_then(|re| re.captures(fname)) {
+            if let (Some(stem_m), Some(num_m)) = (caps.name("stem"), caps.name("num")) {
+                if let Ok(num) = num_m.as_str().parse::<u32>() {
+                    zip_split_nums.insert(num);
+                    if zip_split_stem.is_none() {
+                        zip_split_stem = Some(stem_m.as_str().to_string());
+                    }
                 }
             }
             continue;
         }
-        if let Some(caps) = LEGACY_RAR_PART_RE.captures(fname) {
-            if let Ok(num) = caps["num"].parse::<u32>() {
-                legacy_rar_nums.insert(num);
-                if legacy_rar_stem.is_none() {
-                    legacy_rar_stem = Some(caps["stem"].to_string());
+        if let Some(caps) = legacy_rar_part_re().and_then(|re| re.captures(fname)) {
+            if let (Some(stem_m), Some(num_m)) = (caps.name("stem"), caps.name("num")) {
+                if let Ok(num) = num_m.as_str().parse::<u32>() {
+                    legacy_rar_nums.insert(num);
+                    if legacy_rar_stem.is_none() {
+                        legacy_rar_stem = Some(stem_m.as_str().to_string());
+                    }
                 }
             }
             continue;
@@ -686,7 +713,7 @@ pub fn validate_archive_entry_path(entry_path: &str) -> Result<(), String> {
     if entry_path.starts_with('/') || entry_path.starts_with('\\') {
         return Err(format!("拒绝绝对或 UNC 路径（Zip-Slip 防护）: {entry_path}"));
     }
-    if DRIVE_PREFIX_RE.is_match(entry_path) || entry_path.contains(':') {
+    if drive_prefix_re().is_some_and(|re| re.is_match(entry_path)) || entry_path.contains(':') {
         return Err(format!(
             "拒绝包含驱动器盘符或 NTFS 备用数据流 (ADS) 的路径（Zip-Slip 防护）: {entry_path}"
         ));
@@ -708,7 +735,7 @@ pub fn validate_archive_entry_path(entry_path: &str) -> Result<(), String> {
                 "拒绝包含末尾空格或句点的危险 Windows 路径片段（Zip-Slip 防护）: {entry_path}"
             ));
         }
-        if DRIVE_PREFIX_RE.is_match(segment) || segment.contains(':') {
+        if drive_prefix_re().is_some_and(|re| re.is_match(segment)) || segment.contains(':') {
             return Err(format!("拒绝包含驱动器前缀或 ADS 的路径片段（Zip-Slip 防护）: {entry_path}"));
         }
         depth += 1;
@@ -1063,8 +1090,11 @@ where
 
         match rx.recv_timeout(Duration::from_millis(35)) {
             Ok(line) => {
-                if let Some(caps) = PROGRESS_PCT_RE.captures(&line) {
-                    if let Ok(pct) = caps[1].parse::<f64>() {
+                if let Some(m) = progress_pct_re()
+                    .and_then(|re| re.captures(&line))
+                    .and_then(|caps| caps.get(1))
+                {
+                    if let Ok(pct) = m.as_str().parse::<f64>() {
                         on_progress(pct.clamp(0.0, 100.0));
                     }
                 }
@@ -1589,10 +1619,14 @@ const FILTERABLE_TRACK_EXTENSIONS: &[&str] = &[
     "aac",
 ];
 
-static LEADING_TRACK_NO_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)^\s*(?:(?:cd|disc)\s*\d+\s*[-_.\s]*)?(?:track\s*)?(\d{1,3})\s*[-_.、)）\s]+")
-        .expect("valid LEADING_TRACK_NO_RE compile-constant regex")
-});
+fn leading_track_no_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^\s*(?:(?:cd|disc)\s*\d+\s*[-_.\s]*)?(?:track\s*)?(\d{1,3})\s*[-_.、)）\s]+")
+            .ok()
+    })
+    .as_ref()
+}
 
 fn is_filterable_track_file(path: &Path) -> bool {
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
@@ -1607,14 +1641,18 @@ fn is_filterable_track_file(path: &Path) -> bool {
 }
 
 fn extract_leading_track_no(raw: &str) -> Option<u32> {
-    LEADING_TRACK_NO_RE
-        .captures(raw)
+    leading_track_no_re()
+        .and_then(|re| re.captures(raw))
         .and_then(|c| c.get(1))
         .and_then(|m| m.as_str().parse::<u32>().ok())
 }
 
 fn normalize_track_match_key(raw: &str) -> String {
-    let stripped = LEADING_TRACK_NO_RE.replace(raw.trim(), "");
+    let trimmed = raw.trim();
+    let stripped = match leading_track_no_re() {
+        Some(re) => re.replace(trimmed, ""),
+        None => std::borrow::Cow::Borrowed(trimmed),
+    };
     stripped
         .chars()
         .filter(|c| c.is_alphanumeric())

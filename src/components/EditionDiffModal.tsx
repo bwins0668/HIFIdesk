@@ -1145,7 +1145,7 @@ const EditionDiffModalContent: React.FC = () => {
       aria-modal="true"
       data-top-modal="true"
       aria-label="版本声学对比"
-      className="fixed inset-0 z-[65] flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+      className="fixed inset-0 z-[65] flex items-center justify-center p-4 bg-black/75"
       onClick={(e) => {
         if (e.target === e.currentTarget) closeEditionDiffModal();
       }}

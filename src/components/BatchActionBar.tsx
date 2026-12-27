@@ -117,7 +117,7 @@ export const BatchActionBar: React.FC<BatchActionBarProps> = ({
     <div
       role="region"
       aria-label="批量操作栏"
-      className={`${dockPositionClass}rounded-xl bg-[#121419]/[0.97] backdrop-blur-xl border border-[#D4A853]/30 shadow-[0_12px_32px_rgba(0,0,0,0.55)] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3${
+      className={`${dockPositionClass}rounded-xl bg-[#121419] border border-[#D4A853]/30 shadow-[0_12px_32px_rgba(0,0,0,0.55)] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3${
         className ? ` ${className}` : ''
       }`}
     >

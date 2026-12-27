@@ -1166,6 +1166,7 @@ mod win_impl {
                 total_bytes: album_bytes,
                 total_duration_secs,
                 cover_path,
+                cover_thumb_path: None,
                 cover_updated_at,
             });
 

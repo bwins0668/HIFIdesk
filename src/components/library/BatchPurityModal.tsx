@@ -429,7 +429,7 @@ export const BatchPurityModal: React.FC<BatchPurityModalProps> = ({
       aria-modal="true"
       data-top-modal="true"
       aria-label="批量音源检测"
-      className="fixed inset-0 z-[55] flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+      className="fixed inset-0 z-[55] flex items-center justify-center p-4 bg-black/75"
       onClick={(e) => {
         if (e.target === e.currentTarget && !isScanning) {
           onClose();

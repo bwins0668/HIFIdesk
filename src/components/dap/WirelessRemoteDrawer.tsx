@@ -954,7 +954,7 @@ export const WirelessRemoteDrawer: React.FC<WirelessRemoteDrawerProps> = ({
       aria-modal="true"
       data-top-modal="true"
       aria-label={`${displayDeviceName} 无线遥控`}
-      className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex justify-end bg-black/65"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -1885,7 +1885,7 @@ export const WirelessRemoteDrawer: React.FC<WirelessRemoteDrawerProps> = ({
           role="dialog"
           aria-modal="true"
           aria-label={activeLightboxImage.fileName}
-          className="fixed inset-0 z-[60] bg-black/90 backdrop-blur-sm flex flex-col"
+          className="fixed inset-0 z-[60] bg-black/90 flex flex-col"
           onClick={(e) => {
             e.stopPropagation();
             if (e.target === e.currentTarget) {

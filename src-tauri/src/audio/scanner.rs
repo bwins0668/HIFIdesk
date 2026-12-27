@@ -71,6 +71,36 @@ pub struct AudioFileMeta {
     pub embedded_cover: Option<(Vec<u8>, &'static str)>,
 }
 
+#[inline]
+fn sanitize_finite_nonneg_secs(v: f64) -> f64 {
+    if v.is_finite() && v > 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn sanitize_optional_finite_nonneg_secs(v: Option<f64>) -> Option<f64> {
+    v.and_then(|x| {
+        if x.is_finite() && x >= 0.0 {
+            Some(if x == 0.0 { 0.0 } else { x })
+        } else {
+            None
+        }
+    })
+}
+
+#[inline]
+fn sum_finite_track_durations(tracks: &[LocalTrack]) -> f64 {
+    sanitize_finite_nonneg_secs(
+        tracks
+            .iter()
+            .map(|t| sanitize_finite_nonneg_secs(t.duration_secs))
+            .sum(),
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedProbeMeta {
     title: Option<String>,
@@ -114,7 +144,7 @@ impl CachedProbeMeta {
             sample_rate: meta.sample_rate,
             bit_depth: meta.bit_depth,
             channels: meta.channels,
-            duration_secs: meta.duration_secs,
+            duration_secs: sanitize_finite_nonneg_secs(meta.duration_secs),
             bitrate_kbps: meta.bitrate_kbps,
             has_embedded_cover,
             classical_probed: true,
@@ -136,7 +166,7 @@ impl CachedProbeMeta {
             sample_rate: self.sample_rate,
             bit_depth: self.bit_depth,
             channels: self.channels,
-            duration_secs: self.duration_secs,
+            duration_secs: sanitize_finite_nonneg_secs(self.duration_secs),
             bitrate_kbps: self.bitrate_kbps,
             embedded_cover: None,
         }
@@ -228,7 +258,7 @@ pub fn parse_dsf_header(path: &Path) -> Option<DsdHeaderInfo> {
         return None;
     }
 
-    let duration_secs = (sample_count as f64) / (sample_rate as f64);
+    let duration_secs = sanitize_finite_nonneg_secs((sample_count as f64) / (sample_rate as f64));
     let bitrate_kbps = ((sample_rate as u64)
         .saturating_mul(bits_per_sample as u64)
         .saturating_mul(channels as u64)
@@ -371,11 +401,11 @@ pub fn parse_dff_header(path: &Path) -> Option<DsdHeaderInfo> {
         return None;
     }
 
-    let duration_secs = if !is_dst && dsd_data_bytes > 0 && channels > 0 {
+    let duration_secs = sanitize_finite_nonneg_secs(if !is_dst && dsd_data_bytes > 0 && channels > 0 {
         (dsd_data_bytes as f64 * 8.0) / (channels as f64 * sample_rate as f64)
     } else {
         0.0
-    };
+    });
 
     let bitrate_kbps = ((sample_rate as u64).saturating_mul(channels as u64) / 1000) as u32;
 
@@ -547,7 +577,7 @@ pub fn parse_aiff_header(path: &Path) -> Option<AiffHeaderInfo> {
         }
     }
 
-    let duration_secs = (num_sample_frames as f64) / sample_rate_f64;
+    let duration_secs = sanitize_finite_nonneg_secs((num_sample_frames as f64) / sample_rate_f64);
     let bitrate_kbps = ((sample_rate as u64)
         .saturating_mul(bit_depth as u64)
         .saturating_mul(channels as u64)
@@ -693,7 +723,7 @@ pub fn parse_wav_header(path: &Path) -> Option<WavHeaderInfo> {
         Some(sc) if is_rf64 && sc <= frames_from_data => sc,
         _ => frames_from_data,
     };
-    let duration_secs = (total_frames as f64) / (sample_rate as f64);
+    let duration_secs = sanitize_finite_nonneg_secs((total_frames as f64) / (sample_rate as f64));
     let bitrate_kbps = ((sample_rate as u64)
         .saturating_mul(frame_bytes * 8)
         / 1000)
@@ -925,7 +955,7 @@ pub fn probe_audio_file(path: &Path, extract_cover: bool) -> AudioFileMeta {
             meta.sample_rate = dsd.sample_rate;
             meta.bit_depth = dsd.bit_depth;
             meta.channels = dsd.channels;
-            meta.duration_secs = dsd.duration_secs;
+            meta.duration_secs = sanitize_finite_nonneg_secs(dsd.duration_secs);
             meta.bitrate_kbps = dsd.bitrate_kbps;
         }
         if let Some(id3) = crate::dap::tags::read_dsf_id3_tags(path, extract_cover) {
@@ -943,7 +973,7 @@ pub fn probe_audio_file(path: &Path, extract_cover: bool) -> AudioFileMeta {
             meta.sample_rate = dsd.sample_rate;
             meta.bit_depth = dsd.bit_depth;
             meta.channels = dsd.channels;
-            meta.duration_secs = dsd.duration_secs;
+            meta.duration_secs = sanitize_finite_nonneg_secs(dsd.duration_secs);
             meta.bitrate_kbps = dsd.bitrate_kbps;
             meta.title = dsd.title;
             meta.artist = dsd.artist;
@@ -954,7 +984,7 @@ pub fn probe_audio_file(path: &Path, extract_cover: bool) -> AudioFileMeta {
     if let Ok(probe) = Probe::open(path) {
         if let Ok(tagged) = probe.read() {
             let props = tagged.properties();
-            let dur = props.duration().as_secs_f64();
+            let dur = sanitize_finite_nonneg_secs(props.duration().as_secs_f64());
             if meta.duration_secs <= 0.0 && dur > 0.0 {
                 meta.duration_secs = dur;
             }
@@ -1069,8 +1099,9 @@ pub fn probe_audio_file(path: &Path, extract_cover: bool) -> AudioFileMeta {
             if (wav.is_rf64 || !lofty_set_channels) && wav.channels > 0 {
                 meta.channels = wav.channels;
             }
-            if wav.is_rf64 || (meta.duration_secs <= 0.0 && wav.duration_secs > 0.0) {
-                meta.duration_secs = wav.duration_secs;
+            let wav_dur = sanitize_finite_nonneg_secs(wav.duration_secs);
+            if wav.is_rf64 || (meta.duration_secs <= 0.0 && wav_dur > 0.0) {
+                meta.duration_secs = wav_dur;
             }
             if wav.is_rf64 || meta.bitrate_kbps == 0 {
                 meta.bitrate_kbps = wav.bitrate_kbps;
@@ -1096,8 +1127,9 @@ pub fn probe_audio_file(path: &Path, extract_cover: bool) -> AudioFileMeta {
             if !lofty_set_channels && aiff.channels > 0 {
                 meta.channels = aiff.channels;
             }
-            if meta.duration_secs <= 0.0 && aiff.duration_secs > 0.0 {
-                meta.duration_secs = aiff.duration_secs;
+            let aiff_dur = sanitize_finite_nonneg_secs(aiff.duration_secs);
+            if meta.duration_secs <= 0.0 && aiff_dur > 0.0 {
+                meta.duration_secs = aiff_dur;
             }
             if meta.bitrate_kbps == 0 {
                 meta.bitrate_kbps = aiff.bitrate_kbps;
@@ -1141,6 +1173,7 @@ pub fn probe_audio_file(path: &Path, extract_cover: bool) -> AudioFileMeta {
         meta.format = "AUDIO".to_string();
     }
 
+    meta.duration_secs = sanitize_finite_nonneg_secs(meta.duration_secs);
     meta
 }
 
@@ -1925,8 +1958,9 @@ impl LibraryService {
             let parsed = parse_cue_file_with_duration_resolver(cue_path, |audio_path| {
                 if audio_path.is_file() {
                     let meta = get_meta(audio_path, false);
-                    if meta.duration_secs > 0.0 {
-                        Some(meta.duration_secs)
+                    let dur = sanitize_finite_nonneg_secs(meta.duration_secs);
+                    if dur > 0.0 {
+                        Some(dur)
                     } else {
                         None
                     }
@@ -2139,9 +2173,10 @@ impl LibraryService {
                     file_path: ct.audio_file.to_string_lossy().into_owned(),
                     cue_path: Some(cue_path_str.clone()),
                     cover_path: None,
-                    start_secs: ct.start_secs,
-                    end_secs: ct.end_secs,
-                    duration_secs: ct.duration_secs,
+                    cover_thumb_path: None,
+                    start_secs: sanitize_finite_nonneg_secs(ct.start_secs),
+                    end_secs: sanitize_optional_finite_nonneg_secs(ct.end_secs),
+                    duration_secs: sanitize_finite_nonneg_secs(ct.duration_secs),
                     format: audio_meta.format,
                     sample_rate: audio_meta.sample_rate,
                     bit_depth: audio_meta.bit_depth,
@@ -2213,9 +2248,10 @@ impl LibraryService {
                 file_path: audio_path.to_string_lossy().into_owned(),
                 cue_path: None,
                 cover_path: None,
+                cover_thumb_path: None,
                 start_secs: 0.0,
                 end_secs: None,
-                duration_secs: audio_meta.duration_secs,
+                duration_secs: sanitize_finite_nonneg_secs(audio_meta.duration_secs),
                 format: audio_meta.format,
                 sample_rate: audio_meta.sample_rate,
                 bit_depth: audio_meta.bit_depth,
@@ -2289,7 +2325,7 @@ impl LibraryService {
                             cover_path: None,
                             start_secs: 0.0,
                             end_secs: None,
-                            duration_secs: t.duration_secs,
+                            duration_secs: sanitize_finite_nonneg_secs(t.duration_secs),
                             format: track_format.clone(),
                             sample_rate: info.sample_rate,
                             bit_depth: 1,
@@ -2335,7 +2371,7 @@ impl LibraryService {
             .map(|t| t.format.as_str())
             .unwrap_or("AUDIO");
         let format_badge = build_album_format_badge(rep_format, rep_sample_rate, rep_bit_depth);
-        let total_duration_secs: f64 = tracks.iter().map(|t| t.duration_secs.max(0.0)).sum();
+        let total_duration_secs = sum_finite_track_durations(&tracks);
 
         // If no disk/existing cover exists and probe_audio_file didn't yield an embedded picture yet,
         // inspect distinct track files via `extract_audio_cover` as a final embedded fallback —
@@ -2408,12 +2444,15 @@ impl LibraryService {
             disk_cover.or(existing_valid_cover),
             embedded_cover_candidate,
         );
+        let cover_thumb_path =
+            crate::artwork::thumb_cache::resolve_fast_or_warm_thumb_320(cover_path.as_deref());
         let cover_updated_at = cover_path
             .as_deref()
             .map(|p| file_mtime_secs(Path::new(p)))
             .unwrap_or(0);
         for track in &mut tracks {
             track.cover_path = cover_path.clone();
+            track.cover_thumb_path = cover_thumb_path.clone();
         }
 
         let is_favorite = existing_album.as_ref().map(|a| a.is_favorite).unwrap_or(false);
@@ -2464,6 +2503,7 @@ impl LibraryService {
             sample_rate: rep_sample_rate,
             bit_depth: rep_bit_depth,
             cover_path,
+            cover_thumb_path,
             cover_updated_at,
             folder_path: folder_str,
             track_count: tracks.len() as u32,
@@ -2925,6 +2965,10 @@ impl LibraryService {
                     }
                 }
 
+                let cover_thumb_path =
+                    crate::artwork::thumb_cache::resolve_fast_or_warm_thumb_320(
+                        cover_path.as_deref(),
+                    );
                 folders.push(LibraryFolderNode {
                     path: root_display.clone(),
                     name: folder_display_name(root_canon),
@@ -2935,6 +2979,7 @@ impl LibraryService {
                     total_track_count,
                     format_summary: summarize_folder_formats(&format_counts, max_sr, max_bd),
                     cover_path,
+                    cover_thumb_path,
                 });
             }
 
@@ -3117,6 +3162,10 @@ impl LibraryService {
                         },
                     );
                 }
+                let cover_thumb_path =
+                    crate::artwork::thumb_cache::resolve_fast_or_warm_thumb_320(
+                        acc.cover_path.as_deref(),
+                    );
                 LibraryFolderNode {
                     path: acc.path,
                     name: acc.name,
@@ -3131,6 +3180,7 @@ impl LibraryService {
                         acc.max_bit_depth,
                     ),
                     cover_path: acc.cover_path,
+                    cover_thumb_path,
                 }
             })
             .collect();
@@ -3936,7 +3986,7 @@ fn build_probed_local_track(
         cue_path: None,
         start_secs: 0.0,
         end_secs: None,
-        duration_secs: audio_meta.duration_secs,
+        duration_secs: sanitize_finite_nonneg_secs(audio_meta.duration_secs),
         format: audio_meta.format,
         sample_rate: audio_meta.sample_rate,
         bit_depth: audio_meta.bit_depth,
@@ -3944,6 +3994,7 @@ fn build_probed_local_track(
         bitrate_kbps: audio_meta.bitrate_kbps,
         is_favorite: false,
         cover_path: folder_cover.map(str::to_string),
+        cover_thumb_path: None,
         composer: audio_meta.composer.unwrap_or_default(),
     }
 }
@@ -6017,5 +6068,158 @@ FILE "KindOfBlue.flac" WAVE
 
         let preserved = db.get_local_album(&user_edited_id).unwrap().unwrap();
         assert_eq!(preserved.label, "User Custom DG");
+    }
+
+    #[test]
+    fn sanitize_non_finite_track_timings_prevents_json_poison() {
+        assert_eq!(sanitize_finite_nonneg_secs(f64::INFINITY), 0.0);
+        assert_eq!(sanitize_finite_nonneg_secs(f64::NEG_INFINITY), 0.0);
+        assert_eq!(sanitize_finite_nonneg_secs(f64::NAN), 0.0);
+        assert_eq!(sanitize_finite_nonneg_secs(-15.0), 0.0);
+        assert_eq!(sanitize_finite_nonneg_secs(0.0), 0.0);
+        assert!((sanitize_finite_nonneg_secs(180.5) - 180.5).abs() < 1e-9);
+
+        assert_eq!(sanitize_optional_finite_nonneg_secs(Some(f64::INFINITY)), None);
+        assert_eq!(
+            sanitize_optional_finite_nonneg_secs(Some(f64::NEG_INFINITY)),
+            None
+        );
+        assert_eq!(sanitize_optional_finite_nonneg_secs(Some(f64::NAN)), None);
+        assert_eq!(sanitize_optional_finite_nonneg_secs(Some(-1.0)), None);
+        assert_eq!(sanitize_optional_finite_nonneg_secs(Some(0.0)), Some(0.0));
+        assert_eq!(
+            sanitize_optional_finite_nonneg_secs(Some(245.25)),
+            Some(245.25)
+        );
+
+        // Verify CachedProbeMeta round-trip sanitizes non-finite durations.
+        for bad_dur in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let meta = AudioFileMeta {
+                title: Some("Test".to_string()),
+                artist: Some("Artist".to_string()),
+                album: Some("Album".to_string()),
+                track_no: Some(1),
+                disc_no: Some(1),
+                composer: None,
+                label: None,
+                catalog_no: None,
+                release_year: None,
+                format: "FLAC".to_string(),
+                sample_rate: 96_000,
+                bit_depth: 24,
+                channels: 2,
+                duration_secs: bad_dur,
+                bitrate_kbps: 2800,
+                embedded_cover: None,
+            };
+            let cached = CachedProbeMeta::from_audio_meta(&meta, Some(false));
+            assert_eq!(cached.duration_secs, 0.0);
+            let restored = cached.into_audio_meta();
+            assert_eq!(restored.duration_secs, 0.0);
+        }
+
+        let tracks = vec![
+            LocalTrack {
+                id: "t-inf".to_string(),
+                album_id: "alb-1".to_string(),
+                disc_no: 1,
+                track_no: 1,
+                title: "Pos Inf".to_string(),
+                artist: "Artist".to_string(),
+                file_path: "01.flac".to_string(),
+                start_secs: sanitize_finite_nonneg_secs(f64::INFINITY),
+                end_secs: sanitize_optional_finite_nonneg_secs(Some(f64::INFINITY)),
+                duration_secs: sanitize_finite_nonneg_secs(f64::INFINITY),
+                format: "FLAC".to_string(),
+                ..Default::default()
+            },
+            LocalTrack {
+                id: "t-neginf".to_string(),
+                album_id: "alb-1".to_string(),
+                disc_no: 1,
+                track_no: 2,
+                title: "Neg Inf".to_string(),
+                artist: "Artist".to_string(),
+                file_path: "02.flac".to_string(),
+                start_secs: sanitize_finite_nonneg_secs(f64::NEG_INFINITY),
+                end_secs: sanitize_optional_finite_nonneg_secs(Some(f64::NEG_INFINITY)),
+                duration_secs: sanitize_finite_nonneg_secs(f64::NEG_INFINITY),
+                format: "FLAC".to_string(),
+                ..Default::default()
+            },
+            LocalTrack {
+                id: "t-nan".to_string(),
+                album_id: "alb-1".to_string(),
+                disc_no: 1,
+                track_no: 3,
+                title: "NaN".to_string(),
+                artist: "Artist".to_string(),
+                file_path: "03.flac".to_string(),
+                start_secs: sanitize_finite_nonneg_secs(f64::NAN),
+                end_secs: sanitize_optional_finite_nonneg_secs(Some(f64::NAN)),
+                duration_secs: sanitize_finite_nonneg_secs(f64::NAN),
+                format: "FLAC".to_string(),
+                ..Default::default()
+            },
+            LocalTrack {
+                id: "t-valid".to_string(),
+                album_id: "alb-1".to_string(),
+                disc_no: 1,
+                track_no: 4,
+                title: "Valid".to_string(),
+                artist: "Artist".to_string(),
+                file_path: "04.flac".to_string(),
+                start_secs: sanitize_finite_nonneg_secs(12.5),
+                end_secs: sanitize_optional_finite_nonneg_secs(Some(193.0)),
+                duration_secs: sanitize_finite_nonneg_secs(180.5),
+                format: "FLAC".to_string(),
+                ..Default::default()
+            },
+        ];
+
+        let total_duration_secs = sum_finite_track_durations(&tracks);
+        assert!((total_duration_secs - 180.5).abs() < 1e-9);
+
+        // Verify sum overflow to Infinity also sanitizes cleanly.
+        let overflow_tracks = vec![
+            LocalTrack {
+                id: "ov-1".to_string(),
+                duration_secs: f64::MAX / 1.5,
+                ..Default::default()
+            },
+            LocalTrack {
+                id: "ov-2".to_string(),
+                duration_secs: f64::MAX / 1.5,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(sum_finite_track_durations(&overflow_tracks), 0.0);
+
+        let album = LocalAlbum {
+            id: "alb-1".to_string(),
+            title: "Sanitized Album".to_string(),
+            artist: "Artist".to_string(),
+            format_badge: "FLAC 24/96".to_string(),
+            sample_rate: 96_000,
+            bit_depth: 24,
+            folder_path: r"E:\Music\Sanitized".to_string(),
+            track_count: tracks.len() as u32,
+            total_duration_secs,
+            ..Default::default()
+        };
+
+        let tracks_json = serde_json::to_string(&tracks)
+            .expect("sanitized LocalTrack list must serialize to valid JSON");
+        let parsed_tracks: Vec<LocalTrack> = serde_json::from_str(&tracks_json)
+            .expect("sanitized LocalTrack JSON must round-trip without null f64 poison");
+        assert_eq!(parsed_tracks.len(), 4);
+        assert!((parsed_tracks[3].duration_secs - 180.5).abs() < 1e-9);
+        assert_eq!(parsed_tracks[3].end_secs, Some(193.0));
+
+        let album_json = serde_json::to_string(&album)
+            .expect("sanitized LocalAlbum must serialize to valid JSON");
+        let parsed_album: LocalAlbum = serde_json::from_str(&album_json)
+            .expect("sanitized LocalAlbum JSON must round-trip without null f64 poison");
+        assert!((parsed_album.total_duration_secs - 180.5).abs() < 1e-9);
     }
 }

@@ -370,6 +370,8 @@ pub struct LocalAlbum {
     pub bit_depth: u16,
     pub cover_path: Option<String>,
     #[serde(default)]
+    pub cover_thumb_path: Option<String>,
+    #[serde(default)]
     pub cover_updated_at: i64,
     pub folder_path: String,
     pub track_count: u32,
@@ -411,6 +413,8 @@ pub struct LocalTrack {
     #[serde(default)]
     pub cover_path: Option<String>,
     #[serde(default)]
+    pub cover_thumb_path: Option<String>,
+    #[serde(default)]
     pub composer: String,
 }
 
@@ -426,6 +430,8 @@ pub struct LibraryFolderNode {
     pub total_track_count: u32,
     pub format_summary: String,
     pub cover_path: Option<String>,
+    #[serde(default)]
+    pub cover_thumb_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -600,6 +606,64 @@ pub struct PlaybackState {
     pub signal_path: AudioSignalPath,
     pub queue: Vec<LocalTrack>,
     pub queue_index: usize,
+    #[serde(default)]
+    pub queue_revision: u64,
+    #[serde(default)]
+    pub queue_total: usize,
+    #[serde(default)]
+    pub queue_omitted: bool,
+}
+
+impl PlaybackState {
+    /// Build a slim event/control snapshot omitting `queue` without cloning `Vec<LocalTrack>`.
+    pub fn slim_without_queue(&self) -> Self {
+        let total = self.queue.len().max(self.queue_total);
+        Self {
+            is_playing: self.is_playing,
+            is_audition: self.is_audition,
+            current_track: self.current_track.clone(),
+            audition_track: self.audition_track.clone(),
+            position_secs: self.position_secs,
+            duration_secs: self.duration_secs,
+            volume: self.volume,
+            muted: self.muted,
+            loop_mode: self.loop_mode.clone(),
+            codec_info: self.codec_info.clone(),
+            sample_rate: self.sample_rate,
+            bit_depth: self.bit_depth,
+            channels: self.channels,
+            bitrate_kbps: self.bitrate_kbps,
+            wasapi_exclusive: self.wasapi_exclusive,
+            bit_perfect_mode: self.bit_perfect_mode,
+            dsd_output_mode: self.dsd_output_mode.clone(),
+            audio_device: self.audio_device.clone(),
+            configured_device_name: self.configured_device_name.clone(),
+            active_audio_device: self.active_audio_device.clone(),
+            active_device_name: self.active_device_name.clone(),
+            standby_device_name: self.standby_device_name.clone(),
+            device_fallback_reason: self.device_fallback_reason.clone(),
+            idle_exclusive_released: self.idle_exclusive_released,
+            playback_error: self.playback_error.clone(),
+            buffering: self.buffering,
+            buffering_text: self.buffering_text.clone(),
+            graceful_stop_mode: self.graceful_stop_mode.clone(),
+            graceful_stop_target_at: self.graceful_stop_target_at,
+            graceful_stop_wait_track_end: self.graceful_stop_wait_track_end,
+            ram_preload_active: self.ram_preload_active,
+            ram_preload_bytes: self.ram_preload_bytes,
+            dop_active: self.dop_active,
+            pro_audio_active: self.pro_audio_active,
+            channel_guard_enabled: self.channel_guard_enabled,
+            channel_guard_active: self.channel_guard_active,
+            channel_guard_note: self.channel_guard_note.clone(),
+            signal_path: self.signal_path.clone(),
+            queue: Vec::new(),
+            queue_index: self.queue_index,
+            queue_revision: self.queue_revision,
+            queue_total: total,
+            queue_omitted: total > 0,
+        }
+    }
 }
 
 impl Default for PlaybackState {
@@ -645,6 +709,9 @@ impl Default for PlaybackState {
             signal_path: AudioSignalPath::default(),
             queue: Vec::new(),
             queue_index: 0,
+            queue_revision: 0,
+            queue_total: 0,
+            queue_omitted: false,
         }
     }
 }
@@ -780,6 +847,8 @@ pub struct OnlineCoverCandidate {
 pub struct AlbumCoverUpdateResult {
     pub album_id: String,
     pub cover_path: Option<String>,
+    #[serde(default)]
+    pub cover_thumb_path: Option<String>,
     pub cover_updated_at: i64,
     pub written_to_folder: bool,
     pub embedded_tracks_updated: u32,
@@ -970,6 +1039,8 @@ pub struct DapAlbum {
     pub total_duration_secs: f64,
     #[serde(default)]
     pub cover_path: Option<String>,
+    #[serde(default)]
+    pub cover_thumb_path: Option<String>,
     #[serde(default)]
     pub cover_updated_at: i64,
 }

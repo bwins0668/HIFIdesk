@@ -118,7 +118,7 @@ export const DapMaintenancePopover: React.FC<DapMaintenancePopoverProps> = ({
         aria-modal="true"
         data-top-modal="true"
         aria-label="维护工具"
-        className={`absolute right-0 top-10 z-30 w-[356px] max-w-[calc(100vw-2rem)] ${maxHeightClass} overflow-y-auto rounded-xl bg-[#121419]/95 backdrop-blur-xl border border-white/[0.1] shadow-popover`}
+        className={`absolute right-0 top-10 z-30 w-[356px] max-w-[calc(100vw-2rem)] ${maxHeightClass} overflow-y-auto rounded-xl bg-[#121419] border border-white/[0.09] shadow-popover`}
       >
         {/* Popover Header */}
         <div className="sticky top-0 z-10 px-4 py-3 bg-[#0C0D10] border-b border-white/[0.07] flex items-center justify-between gap-2">

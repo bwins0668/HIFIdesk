@@ -187,7 +187,7 @@ const AlphaIndexRailInner: React.FC<AlphaIndexRailProps> = ({
           onPointerUp={handlePointerEnd}
           onPointerCancel={handlePointerEnd}
           onLostPointerCapture={handlePointerEnd}
-          className="w-5 bg-[#121419]/[0.92] border border-white/[0.07] rounded-full py-1.5 backdrop-blur-md shadow-panel select-none touch-none flex flex-col items-center"
+          className="w-5 bg-[#121419] border border-white/[0.09] rounded-full py-1.5 shadow-panel select-none touch-none flex flex-col items-center"
         >
           <div ref={itemsRef} className="w-full flex flex-col items-center">
             {ALPHA_BUCKETS.map((bucket) => {

@@ -284,6 +284,7 @@ function matchesFormatFilter(formatStr: string, filter: FormatFilter): boolean {
 function dapTrackToQueueItem(
   track: DapTrack,
   albumCoverPath?: string | null,
+  albumCoverThumbPath?: string | null,
 ): LocalTrack {
   return {
     id: track.id.startsWith('dap::') ? track.id : `dap::${track.id}`,
@@ -308,6 +309,7 @@ function dapTrackToQueueItem(
     bitrateKbps: track.bitrateKbps,
     isFavorite: false,
     coverPath: albumCoverPath ?? null,
+    coverThumbPath: albumCoverThumbPath ?? null,
   };
 }
 
@@ -575,6 +577,8 @@ export const DapPage: React.FC = () => {
   const appendTracksToQueue = useAppStore((s) => s.appendTracksToQueue);
   const focusDapAlbumId = useAppStore((s) => s.focusDapAlbumId);
   const setFocusDapAlbumId = useAppStore((s) => s.setFocusDapAlbumId);
+  const pendingDapToolModal = useAppStore((s) => s.pendingDapToolModal);
+  const setPendingDapToolModal = useAppStore((s) => s.setPendingDapToolModal);
   const importDapItemsToLocal = useAppStore((s) => s.importDapItemsToLocal);
   const batchImportDapItemsToLocal = useAppStore((s) => s.batchImportDapItemsToLocal);
   const batchUpdateDapAlbumsArtist = useAppStore((s) => s.batchUpdateDapAlbumsArtist);
@@ -728,7 +732,21 @@ export const DapPage: React.FC = () => {
   const [lanSyncBusy, setLanSyncBusy] = useState(false);
   const [lanAlbumTracksCache, setLanAlbumTracksCache] = useState<Record<string, DapTrack[]>>({});
   const [lanAlbumTracksLoadingId, setLanAlbumTracksLoadingId] = useState<string | null>(null);
+  const [lanTracksHydratingProgress, setLanTracksHydratingProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
   const lanAlbumTracksAttemptedRef = useRef<Set<string>>(new Set());
+  const lastDapToolTriggerRef = useRef<{
+    kind: 'dedup' | 'coverRematch';
+    at: number;
+  } | null>(null);
+  const latestDapAlbumsRef = useRef(dapSnapshot.albums);
+  latestDapAlbumsRef.current = dapSnapshot.albums;
+  const latestDapTracksRef = useRef(dapSnapshot.tracks);
+  latestDapTracksRef.current = dapSnapshot.tracks;
+  const latestLanAlbumTracksCacheRef = useRef(lanAlbumTracksCache);
+  latestLanAlbumTracksCacheRef.current = lanAlbumTracksCache;
   const lanPinInputRef = useRef<HTMLInputElement | null>(null);
   const lanIpInputRef = useRef<HTMLInputElement | null>(null);
   const lastLanEndpointRef = useRef<{ ip: string; port: number; deviceName: string } | null>(null);
@@ -1013,6 +1031,7 @@ export const DapPage: React.FC = () => {
       setSelectedDiscFilter('ALL');
       setLanAlbumTracksCache({});
       setLanAlbumTracksLoadingId(null);
+      setLanTracksHydratingProgress(null);
       lanAlbumTracksAttemptedRef.current.clear();
       albumGridScrollRef.current = 0;
       persistedDapVirtualScroll.allTracks.current = 0;
@@ -1145,7 +1164,37 @@ export const DapPage: React.FC = () => {
 
   // Global Ctrl+K Command Palette triggers for DAP Full Dedup & Batch Cover Re-Match
   useEffect(() => {
+    if (!pendingDapToolModal) return;
+    const requested = pendingDapToolModal;
+    setPendingDapToolModal(null);
+    lastDapToolTriggerRef.current = { kind: requested, at: Date.now() };
+    setImportMenuOpen(false);
+    setHandoffMenuOpen(false);
+    setMaintenanceOpen(false);
+    if (!isConnected || !device) {
+      pushToast({
+        tone: 'warning',
+        title: '请先连接便携播放器或绑定 TF 存储卡',
+      });
+      return;
+    }
+    if (requested === 'dedup') {
+      setDapCoverRematchOpen(false);
+      setDapDedupOpen(true);
+    } else if (requested === 'coverRematch') {
+      setDapDedupOpen(false);
+      setDapCoverRematchOpen(true);
+    }
+  }, [pendingDapToolModal, setPendingDapToolModal, isConnected, device, pushToast]);
+
+  useEffect(() => {
     const handleOpenDedup = () => {
+      if (
+        lastDapToolTriggerRef.current?.kind === 'dedup' &&
+        Date.now() - lastDapToolTriggerRef.current.at < 500
+      ) {
+        return;
+      }
       setImportMenuOpen(false);
       setHandoffMenuOpen(false);
       setMaintenanceOpen(false);
@@ -1161,6 +1210,12 @@ export const DapPage: React.FC = () => {
     };
 
     const handleOpenCoverRematch = () => {
+      if (
+        lastDapToolTriggerRef.current?.kind === 'coverRematch' &&
+        Date.now() - lastDapToolTriggerRef.current.at < 500
+      ) {
+        return;
+      }
       setImportMenuOpen(false);
       setHandoffMenuOpen(false);
       setMaintenanceOpen(false);
@@ -1213,13 +1268,65 @@ export const DapPage: React.FC = () => {
     return map;
   }, [dapSnapshot.albums]);
 
+  const effectiveAllDapTracks = useMemo(() => {
+    if (!isLanWifi || !device) {
+      return dapSnapshot.tracks;
+    }
+    const prefix = `${device.deviceId}::`;
+    const cacheKeys = Object.keys(lanAlbumTracksCache);
+    const hasDeviceCache = cacheKeys.some((k) => k.startsWith(prefix));
+    if (!hasDeviceCache) {
+      return dapSnapshot.tracks;
+    }
+    const seen = new Set<string>();
+    const merged: DapTrack[] = [];
+    for (const tr of dapSnapshot.tracks) {
+      if (!seen.has(tr.id)) {
+        seen.add(tr.id);
+        merged.push(tr);
+      }
+    }
+    for (const key of cacheKeys) {
+      if (!key.startsWith(prefix)) continue;
+      const list = lanAlbumTracksCache[key];
+      if (!list) continue;
+      for (const tr of list) {
+        if (!seen.has(tr.id)) {
+          seen.add(tr.id);
+          merged.push(tr);
+        }
+      }
+    }
+    return merged;
+  }, [isLanWifi, device, dapSnapshot.tracks, lanAlbumTracksCache]);
+
+  const isLanTracksFullyHydrated = useMemo(() => {
+    if (!isLanWifi) return true;
+    if (!device) return false;
+    if (dapSnapshot.albums.length === 0) return true;
+    const snapshotAlbumIds = new Set<string>();
+    for (const tr of dapSnapshot.tracks) {
+      snapshotAlbumIds.add(tr.albumId);
+    }
+    const deviceId = device.deviceId;
+    return dapSnapshot.albums.every(
+      (album) =>
+        (album.trackCount || 0) === 0 ||
+        snapshotAlbumIds.has(album.id) ||
+        Object.prototype.hasOwnProperty.call(
+          lanAlbumTracksCache,
+          `${deviceId}::${album.id}`,
+        ),
+    );
+  }, [isLanWifi, device, dapSnapshot.albums, dapSnapshot.tracks, lanAlbumTracksCache]);
+
   const trackByObjectId = useMemo(() => {
     const map = new Map<string, DapTrack>();
-    for (const tr of dapSnapshot.tracks) {
+    for (const tr of effectiveAllDapTracks) {
       map.set(tr.objectId, tr);
     }
     return map;
-  }, [dapSnapshot.tracks]);
+  }, [effectiveAllDapTracks]);
 
   const handleSortKeyChange = useCallback((nextKey: DapSortKey) => {
     setSortKey(nextKey);
@@ -1326,7 +1433,7 @@ export const DapPage: React.FC = () => {
         const gap = 16;
         const minColumns = 2;
         const maxColumns = 6;
-        const metaHeight = 142;
+        const metaHeight = 146;
         const rawCols = Math.floor((effectiveWidth + gap) / (minItemWidth + gap));
         const cols = Math.max(minColumns, Math.min(maxColumns, rawCols || minColumns));
         const colWidth = Math.max(120, (effectiveWidth - gap * (cols - 1)) / cols);
@@ -1391,7 +1498,7 @@ export const DapPage: React.FC = () => {
 
   const filteredTracks = useMemo(() => {
     const q = deferredQuery.trim().toLowerCase();
-    const list = dapSnapshot.tracks.filter((tr) => {
+    const list = effectiveAllDapTracks.filter((tr) => {
       if (storageFilterId && tr.storageId !== storageFilterId) return false;
       if (!matchesFormatFilter(tr.format, formatFilter)) return false;
       if (q) {
@@ -1435,7 +1542,131 @@ export const DapPage: React.FC = () => {
         : (a.title || a.fileName).localeCompare(b.title || b.fileName, 'zh-CN');
     });
     return sorted;
-  }, [dapSnapshot.tracks, storageFilterId, formatFilter, deferredQuery, sortKey, sortDir]);
+  }, [effectiveAllDapTracks, storageFilterId, formatFilter, deferredQuery, sortKey, sortDir]);
+
+  const tracksTabCount = useMemo(() => {
+    if (isLanTracksFullyHydrated) {
+      return filteredTracks.length;
+    }
+    if (!storageFilterId && formatFilter === 'ALL' && !deferredQuery.trim()) {
+      return (
+        dapSnapshot.totalTracks ||
+        dapSnapshot.albums.reduce((sum, a) => sum + (a.trackCount || 0), 0)
+      );
+    }
+    return filteredAlbums.reduce((sum, a) => sum + (a.trackCount || 0), 0);
+  }, [
+    isLanTracksFullyHydrated,
+    filteredTracks.length,
+    storageFilterId,
+    formatFilter,
+    deferredQuery,
+    dapSnapshot.totalTracks,
+    dapSnapshot.albums,
+    filteredAlbums,
+  ]);
+
+  const lanAlbumsRosterKey = useMemo(() => {
+    if (!isLanWifi || !device) return '';
+    return `${device.deviceId}|${dapSnapshot.scannedAt}|${dapSnapshot.albums
+      .map((a) => a.id)
+      .join(',')}`;
+  }, [isLanWifi, device, dapSnapshot.scannedAt, dapSnapshot.albums]);
+
+  useEffect(() => {
+    const activeDeviceId = device?.deviceId ?? null;
+    if (subTab !== 'tracks' || !isConnected || !isLanWifi || !activeDeviceId) {
+      setLanTracksHydratingProgress(null);
+      return;
+    }
+    const albumsSnapshot = latestDapAlbumsRef.current;
+    if (albumsSnapshot.length === 0) {
+      setLanTracksHydratingProgress(null);
+      return;
+    }
+    const snapshotAlbumIds = new Set<string>();
+    for (const tr of latestDapTracksRef.current) {
+      snapshotAlbumIds.add(tr.albumId);
+    }
+    const existingCache = latestLanAlbumTracksCacheRef.current;
+    const uncachedAlbums = albumsSnapshot.filter((album) => {
+      if ((album.trackCount || 0) === 0) return false;
+      if (snapshotAlbumIds.has(album.id)) return false;
+      const cacheKey = `${activeDeviceId}::${album.id}`;
+      return !Object.prototype.hasOwnProperty.call(existingCache, cacheKey);
+    });
+
+    if (uncachedAlbums.length === 0) {
+      setLanTracksHydratingProgress(null);
+      return;
+    }
+
+    let cancelled = false;
+    const totalCount = albumsSnapshot.length;
+    let doneCount = totalCount - uncachedAlbums.length;
+    setLanTracksHydratingProgress({ done: doneCount, total: totalCount });
+
+    let nextIndex = 0;
+    let pendingBatch: Record<string, DapTrack[]> = {};
+    let pendingBatchSize = 0;
+    const flushBatch = () => {
+      if (pendingBatchSize === 0) return;
+      const batchToCommit = pendingBatch;
+      pendingBatch = {};
+      pendingBatchSize = 0;
+      setLanAlbumTracksCache((prev) => ({ ...prev, ...batchToCommit }));
+    };
+
+    const CONCURRENCY = 4;
+    const runWorker = async () => {
+      while (!cancelled) {
+        const currentIdx = nextIndex;
+        if (currentIdx >= uncachedAlbums.length) break;
+        nextIndex += 1;
+        const album = uncachedAlbums[currentIdx];
+        const cacheKey = `${activeDeviceId}::${album.id}`;
+        try {
+          const tracks = await loadDapLanAlbumTracks(activeDeviceId, album.id);
+          if (cancelled) break;
+          pendingBatch[cacheKey] = Array.isArray(tracks) ? tracks : [];
+          pendingBatchSize += 1;
+        } catch {
+          if (cancelled) break;
+          pendingBatch[cacheKey] = [];
+          pendingBatchSize += 1;
+        }
+        doneCount += 1;
+        if (pendingBatchSize >= CONCURRENCY || doneCount >= totalCount) {
+          flushBatch();
+        }
+        if (!cancelled) {
+          setLanTracksHydratingProgress({
+            done: Math.min(doneCount, totalCount),
+            total: totalCount,
+          });
+        }
+      }
+    };
+
+    const workerCount = Math.min(CONCURRENCY, uncachedAlbums.length);
+    void Promise.all(Array.from({ length: workerCount }, () => runWorker())).finally(() => {
+      if (!cancelled) {
+        flushBatch();
+        setLanTracksHydratingProgress(null);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    subTab,
+    isConnected,
+    isLanWifi,
+    device?.deviceId,
+    lanAlbumsRosterKey,
+    loadDapLanAlbumTracks,
+  ]);
 
   const filteredTrackIds = useMemo(
     () => filteredTracks.map((t) => t.id),
@@ -1648,7 +1879,7 @@ export const DapPage: React.FC = () => {
   }, [dapSnapshot.albums, setAlbumSelectedIds]);
 
   useEffect(() => {
-    const validTrackIds = new Set(dapSnapshot.tracks.map((t) => t.id));
+    const validTrackIds = new Set(effectiveAllDapTracks.map((t) => t.id));
     setTrackSelectedIds((prev) => {
       if (prev.length === 0) return prev;
       const next = prev.filter((id) => validTrackIds.has(id));
@@ -1663,7 +1894,7 @@ export const DapPage: React.FC = () => {
       const next = prev.filter((id) => validDrillTrackIds.has(id));
       return next.length === prev.length ? prev : next;
     });
-  }, [dapSnapshot.tracks, selectedAlbumTracks, setTrackSelectedIds, setAlbumDrillSelectedIds]);
+  }, [effectiveAllDapTracks, selectedAlbumTracks, setTrackSelectedIds, setAlbumDrillSelectedIds]);
 
   useEffect(() => {
     const validEntryIds = new Set(folderEntries.map((e) => e.objectId));
@@ -1985,14 +2216,14 @@ export const DapPage: React.FC = () => {
         seen.add(tr.id);
       }
     }
-    for (const tr of dapSnapshot.tracks) {
+    for (const tr of effectiveAllDapTracks) {
       if (trackBatch.selectedSet.has(tr.id) && !seen.has(tr.id)) {
         ordered.push(tr);
         seen.add(tr.id);
       }
     }
     return ordered;
-  }, [trackBatch.selectedCount, trackBatch.selectedSet, filteredTracks, dapSnapshot.tracks]);
+  }, [trackBatch.selectedCount, trackBatch.selectedSet, filteredTracks, effectiveAllDapTracks]);
 
   const selectedTracksBytes = useMemo(
     () => selectedTracksList.reduce((acc, t) => acc + (t.sizeBytes || 0), 0),
@@ -2144,7 +2375,9 @@ export const DapPage: React.FC = () => {
           a.trackNo - b.trackNo ||
           a.fileName.localeCompare(b.fileName),
       );
-      return tracks.map((t) => dapTrackToQueueItem(t, album.coverPath ?? null));
+      return tracks.map((t) =>
+        dapTrackToQueueItem(t, album.coverPath ?? null, album.coverThumbPath ?? null),
+      );
     },
     [dapSnapshot.tracks, device?.deviceId, lanAlbumTracksCache],
   );
@@ -2153,11 +2386,11 @@ export const DapPage: React.FC = () => {
     (tracks: DapTrack[], mode: 'next' | 'append', coverOverride?: string | null) => {
       if (tracks.length === 0) return;
       const items = tracks.map((t) => {
+        const parent = albumById.get(t.albumId);
         const cover =
-          coverOverride !== undefined
-            ? coverOverride
-            : (albumById.get(t.albumId)?.coverPath ?? null);
-        return dapTrackToQueueItem(t, cover);
+          coverOverride !== undefined ? coverOverride : (parent?.coverPath ?? null);
+        const coverThumb = parent?.coverThumbPath ?? null;
+        return dapTrackToQueueItem(t, cover, coverThumb);
       });
       if (mode === 'next') {
         void playNextInQueue(items);
@@ -2352,6 +2585,7 @@ export const DapPage: React.FC = () => {
       try {
         const snapshot = await tauriApi.dapScanLibrary(targetDev.deviceId);
         setLanAlbumTracksCache({});
+        setLanTracksHydratingProgress(null);
         lanAlbumTracksAttemptedRef.current.clear();
         useAppStore.getState().handleDapLibraryUpdated(snapshot);
         if (snapshot.device) {
@@ -3062,7 +3296,7 @@ export const DapPage: React.FC = () => {
     if (!device || selectedDapAlbums.length === 0) return;
     const albumOrder = new Map<string, number>();
     selectedDapAlbums.forEach((a, idx) => albumOrder.set(a.id, idx));
-    const orderedTracks = dapSnapshot.tracks
+    const orderedTracks = effectiveAllDapTracks
       .filter((t) => albumOrder.has(t.albumId))
       .sort((a, b) => {
         const ao = albumOrder.get(a.albumId) ?? 0;
@@ -3079,7 +3313,7 @@ export const DapPage: React.FC = () => {
       return;
     }
     await handleBatchPlayTracks(orderedTracks, 'batch:albums');
-  }, [device, selectedDapAlbums, dapSnapshot.tracks, pushToast, handleBatchPlayTracks]);
+  }, [device, selectedDapAlbums, effectiveAllDapTracks, pushToast, handleBatchPlayTracks]);
 
   const openBatchArtistModal = useCallback(() => {
     if (selectedDapAlbums.length === 0) return;
@@ -3462,7 +3696,7 @@ export const DapPage: React.FC = () => {
   return (
     <div ref={pageRootRef} className="min-h-full flex flex-col">
       {/* Sticky Header */}
-      <header className="sticky top-0 z-20 bg-[#0C0D10]/90 backdrop-blur-xl border-b border-white/[0.07] px-6 py-4 space-y-3.5">
+      <header className="sticky top-0 z-20 bg-[#0C0D10]/[0.97] border-b border-white/[0.07] px-6 py-4 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="min-w-0">
             <div className="flex items-center gap-2.5 flex-wrap">
@@ -3692,7 +3926,7 @@ export const DapPage: React.FC = () => {
                     />
                     <div
                       role="menu"
-                      className="absolute right-0 top-10 z-30 w-56 rounded-xl bg-[#121419]/95 backdrop-blur-xl border border-white/[0.09] shadow-popover py-1.5"
+                      className="absolute right-0 top-10 z-30 w-56 rounded-xl bg-[#161920] border border-white/[0.09] shadow-popover py-1.5"
                     >
                       <button
                         type="button"
@@ -4142,7 +4376,7 @@ export const DapPage: React.FC = () => {
                   {
                     id: 'tracks',
                     label: '全部曲目',
-                    count: filteredTracks.length,
+                    count: tracksTabCount,
                     icon: ListMusic,
                   },
                   {
@@ -5052,7 +5286,7 @@ export const DapPage: React.FC = () => {
                                   />
                                   <div
                                     role="menu"
-                                    className="absolute left-0 top-full mt-1.5 z-40 w-48 py-1.5 rounded-xl bg-[#121419]/98 backdrop-blur-xl border border-white/[0.09] shadow-panel"
+                                    className="absolute left-0 top-full mt-1.5 z-40 w-48 py-1.5 rounded-xl bg-[#161920] border border-white/[0.09] shadow-panel"
                                   >
                                     <button
                                       type="button"
@@ -5316,7 +5550,7 @@ export const DapPage: React.FC = () => {
                         gap={16}
                         minColumns={2}
                         maxColumns={6}
-                        metaHeight={142}
+                        metaHeight={146}
                         overscanRows={3}
                         getKey={(album) => album.id}
                         resetScrollKey={virtualScrollKey}
@@ -5332,7 +5566,10 @@ export const DapPage: React.FC = () => {
                           const isSelected = selectedAlbumId === album.id;
                           const isLastViewed =
                             !isSelected && !isBatchChecked && lastViewedAlbumId === album.id;
-                          const coverSrc = resolveCoverSrc(album.coverPath, album.coverUpdatedAt);
+                          const coverSrc = resolveCoverSrc(
+                            album.coverThumbPath || album.coverPath,
+                            album.coverUpdatedAt,
+                          );
                           const isStartingAlbum = startingKey === `album:${album.id}`;
                           const audioSpecText = formatAudioSpec(
                             album.sampleRate,
@@ -5470,7 +5707,7 @@ export const DapPage: React.FC = () => {
                             </div>
 
                             {/* Metadata & Quick Actions */}
-                            <div className="p-3 flex-1 flex flex-col gap-1.5 min-h-0">
+                            <div className="px-2 py-2.5 flex-1 flex flex-col gap-1.5 min-h-0">
                               <div className="flex items-center justify-between gap-1.5">
                                 <h3
                                   title={album.title}
@@ -5504,7 +5741,7 @@ export const DapPage: React.FC = () => {
                               </div>
 
                               <div
-                                className="mt-auto pt-2 border-t border-white/[0.06] flex items-center justify-between gap-1"
+                                className="mt-auto pt-2 border-t border-white/[0.06] flex items-center justify-between gap-0.5 min-w-0"
                                 onClick={(e) => e.stopPropagation()}
                               >
                                 <button
@@ -5516,13 +5753,13 @@ export const DapPage: React.FC = () => {
                                       album,
                                     })
                                   }
-                                  className="px-2 py-1 rounded bg-white/[0.04] hover:bg-white/[0.09] text-[#9BA1AE] hover:text-[#D4A853] text-[11px] inline-flex items-center gap-1 transition-colors"
+                                  className="px-1.5 py-1 rounded bg-white/[0.04] hover:bg-white/[0.09] text-[#9BA1AE] hover:text-[#D4A853] text-[11px] leading-none whitespace-nowrap shrink-0 inline-flex items-center gap-1 transition-colors"
                                 >
-                                  <ImageIcon className="w-3 h-3" />
+                                  <ImageIcon className="w-3 h-3 shrink-0" />
                                   <span>更换封面</span>
                                 </button>
 
-                                <div className="flex items-center gap-0.5">
+                                <div className="flex items-center gap-0.5 shrink-0">
                                   <button
                                     type="button"
                                     onClick={() => void handleRematchSingleDapAlbumCover(album)}
@@ -5530,7 +5767,7 @@ export const DapPage: React.FC = () => {
                                       Boolean(rematchingDapAlbumIds[album.id]) || isTransferBusy
                                     }
                                     title="重新匹配封面"
-                                    className="p-1.5 rounded text-[#636978] hover:text-[#D4A853] hover:bg-white/[0.07] transition-colors disabled:opacity-45"
+                                    className="w-5 h-6 inline-flex items-center justify-center rounded text-[#636978] hover:text-[#D4A853] hover:bg-white/[0.07] transition-colors disabled:opacity-45"
                                   >
                                     {rematchingDapAlbumIds[album.id] ? (
                                       <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D4A853]" />
@@ -5542,7 +5779,7 @@ export const DapPage: React.FC = () => {
                                     type="button"
                                     onClick={() => openEditAlbumModal(album)}
                                     title="编辑专辑与标签"
-                                    className="p-1.5 rounded text-[#636978] hover:text-[#ECEEF2] hover:bg-white/[0.07] transition-colors"
+                                    className="w-5 h-6 inline-flex items-center justify-center rounded text-[#636978] hover:text-[#ECEEF2] hover:bg-white/[0.07] transition-colors"
                                   >
                                     <Edit3 className="w-3.5 h-3.5" />
                                   </button>
@@ -5551,7 +5788,7 @@ export const DapPage: React.FC = () => {
                                     onClick={() => void handleExportToLocal([album.folderObjectId])}
                                     disabled={exportingBusy}
                                     title="导出到本地曲库"
-                                    className="p-1.5 rounded text-[#636978] hover:text-emerald-300 hover:bg-white/[0.07] transition-colors disabled:opacity-40"
+                                    className="w-5 h-6 inline-flex items-center justify-center rounded text-[#636978] hover:text-emerald-300 hover:bg-white/[0.07] transition-colors disabled:opacity-40"
                                   >
                                     <ArrowDownToLine className="w-3.5 h-3.5" />
                                   </button>
@@ -5559,7 +5796,7 @@ export const DapPage: React.FC = () => {
                                     type="button"
                                     onClick={() => openDeleteAlbumConfirm(album)}
                                     title="从播放器删除"
-                                    className="p-1.5 rounded text-[#636978] hover:text-rose-400 hover:bg-rose-500/10 transition-colors"
+                                    className="w-5 h-6 inline-flex items-center justify-center rounded text-[#636978] hover:text-rose-400 hover:bg-rose-500/10 transition-colors"
                                   >
                                     <Trash2 className="w-3.5 h-3.5" />
                                   </button>
@@ -5593,6 +5830,40 @@ export const DapPage: React.FC = () => {
                   actions={trackBatchActions}
                 />
 
+                {lanTracksHydratingProgress && (
+                  <div className="px-3.5 py-2 rounded-lg bg-[#121419] border border-white/[0.07] flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2 text-[12px] text-[#9BA1AE] min-w-0">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D4A853] shrink-0" />
+                      <span className="truncate">正在同步无线曲目列表...</span>
+                    </div>
+                    <div className="flex items-center gap-2.5 shrink-0">
+                      <div className="w-28 h-1.5 rounded-full bg-white/[0.06] overflow-hidden hidden sm:block">
+                        <div
+                          className="h-full bg-[#D4A853] transition-[width] duration-150"
+                          style={{
+                            width: `${
+                              lanTracksHydratingProgress.total > 0
+                                ? Math.min(
+                                    100,
+                                    Math.round(
+                                      (lanTracksHydratingProgress.done /
+                                        lanTracksHydratingProgress.total) *
+                                        100,
+                                    ),
+                                  )
+                                : 0
+                            }%`,
+                          }}
+                        />
+                      </div>
+                      <span className="text-[11px] font-mono tabular-nums text-[#9BA1AE]">
+                        {lanTracksHydratingProgress.done} / {lanTracksHydratingProgress.total}{' '}
+                        张专辑
+                      </span>
+                    </div>
+                  </div>
+                )}
+
                 <div className="rounded-xl bg-[#121419] border border-white/[0.07] overflow-hidden">
                   <VirtualTable
                     items={filteredTracks}
@@ -5605,10 +5876,23 @@ export const DapPage: React.FC = () => {
                     className="h-[calc(100vh-300px)] min-h-[420px] overflow-auto"
                     tableClassName="w-full text-left border-collapse table-fixed"
                     emptyState={
-                      <div className="py-16 text-center space-y-2 text-[#636978]">
-                        <Music2 className="w-8 h-8 mx-auto opacity-35" />
-                        <p className="text-[15px] font-medium text-[#ECEEF2]">无匹配曲目</p>
-                      </div>
+                      lanTracksHydratingProgress ? (
+                        <div className="py-16 text-center space-y-2 text-[#9BA1AE]">
+                          <Loader2 className="w-6 h-6 mx-auto animate-spin text-[#D4A853]" />
+                          <p className="text-[13px] font-medium text-[#ECEEF2]">
+                            正在加载无线播放器曲目...
+                          </p>
+                          <p className="text-[11px] font-mono tabular-nums text-[#636978]">
+                            {lanTracksHydratingProgress.done} /{' '}
+                            {lanTracksHydratingProgress.total} 张专辑
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="py-16 text-center space-y-2 text-[#636978]">
+                          <Music2 className="w-8 h-8 mx-auto opacity-35" />
+                          <p className="text-[15px] font-medium text-[#ECEEF2]">无匹配曲目</p>
+                        </div>
+                      )
                     }
                     header={
                       <tr className="text-[11px] font-medium text-[#636978] shadow-[inset_0_-1px_0_rgba(255,255,255,0.07)]">
@@ -5756,7 +6040,7 @@ export const DapPage: React.FC = () => {
                         currentPlayingTrackId === `dap::${track.deviceId}::${track.objectId}`;
                       const parentAlbum = albumById.get(track.albumId);
                       const coverThumbSrc = resolveCoverSrc(
-                        parentAlbum?.coverPath,
+                        parentAlbum?.coverThumbPath || parentAlbum?.coverPath,
                         parentAlbum?.coverUpdatedAt,
                       );
                       const coverThumbValid = Boolean(
@@ -6467,7 +6751,7 @@ export const DapPage: React.FC = () => {
           role="dialog"
           aria-modal="true"
           data-top-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75"
           onClick={(e) => {
             if (e.target === e.currentTarget && !savingTrack) setEditingTrack(null);
           }}
@@ -6602,7 +6886,7 @@ export const DapPage: React.FC = () => {
           role="dialog"
           aria-modal="true"
           data-top-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75"
           onClick={(e) => {
             if (e.target === e.currentTarget && !savingAlbum) setEditingAlbum(null);
           }}
@@ -6721,7 +7005,7 @@ export const DapPage: React.FC = () => {
           role="dialog"
           aria-modal="true"
           data-top-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75"
           onClick={(e) => {
             if (e.target === e.currentTarget && !creatingFolder) setNewFolderModalOpen(false);
           }}
@@ -6787,7 +7071,7 @@ export const DapPage: React.FC = () => {
           role="dialog"
           aria-modal="true"
           data-top-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75"
           onClick={(e) => {
             if (e.target === e.currentTarget && !savingBatchArtist) {
               setBatchArtistModalOpen(false);
@@ -6907,7 +7191,7 @@ export const DapPage: React.FC = () => {
           role="dialog"
           aria-modal="true"
           data-top-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75"
           onClick={(e) => {
             if (e.target === e.currentTarget && !deleting) setDeleteConfirm(null);
           }}
@@ -7013,7 +7297,7 @@ export const DapPage: React.FC = () => {
           aria-modal="true"
           data-top-modal="true"
           aria-label="连接无线播放器"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75"
           onClick={(e) => {
             if (e.target === e.currentTarget && !lanPairing && !lanConnectingId) {
               setLanModalOpen(false);

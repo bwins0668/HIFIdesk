@@ -261,6 +261,7 @@ export interface LocalAlbum {
   sampleRate: number;
   bitDepth: number;
   coverPath: string | null;
+  coverThumbPath?: string | null;
   coverUpdatedAt?: number;
   folderPath: string;
   trackCount: number;
@@ -293,6 +294,7 @@ export interface LocalTrack {
   bitrateKbps: number;
   isFavorite: boolean;
   coverPath?: string | null;
+  coverThumbPath?: string | null;
   composer?: string;
 }
 
@@ -306,6 +308,7 @@ export interface LibraryFolderNode {
   totalTrackCount: number;
   formatSummary: string;
   coverPath: string | null;
+  coverThumbPath?: string | null;
 }
 
 export interface LibraryFolderBrowseResult {
@@ -755,6 +758,9 @@ export interface PlaybackState {
   signalPath?: AudioSignalPath;
   queue: LocalTrack[];
   queueIndex: number;
+  queueRevision?: number;
+  queueTotal?: number;
+  queueOmitted?: boolean;
 }
 
 export interface AppSettings {
@@ -807,6 +813,7 @@ export interface OnlineCoverCandidate {
 export interface AlbumCoverUpdateResult {
   albumId: string;
   coverPath: string | null;
+  coverThumbPath?: string | null;
   coverUpdatedAt: number;
   writtenToFolder: boolean;
   embeddedTracksUpdated: number;
@@ -942,6 +949,7 @@ export interface DapAlbum {
   totalBytes: number;
   totalDurationSecs: number;
   coverPath?: string | null;
+  coverThumbPath?: string | null;
   coverUpdatedAt?: number;
 }
 

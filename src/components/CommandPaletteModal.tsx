@@ -543,10 +543,8 @@ export const CommandPaletteModal: React.FC = () => {
         badgeTone: dapConnected ? 'emerald' : 'neutral',
         run: () => {
           closePalette();
+          useAppStore.getState().setPendingDapToolModal('dedup');
           setWorkspace('dap');
-          window.setTimeout(() => {
-            window.dispatchEvent(new CustomEvent('hiresdesk:open-dap-dedup'));
-          }, 60);
         },
       },
       {
@@ -583,10 +581,8 @@ export const CommandPaletteModal: React.FC = () => {
         badgeTone: dapMissingCoverCount > 0 ? 'gold' : dapConnected ? 'emerald' : 'neutral',
         run: () => {
           closePalette();
+          useAppStore.getState().setPendingDapToolModal('coverRematch');
           setWorkspace('dap');
-          window.setTimeout(() => {
-            window.dispatchEvent(new CustomEvent('hiresdesk:open-dap-cover-rematch'));
-          }, 60);
         },
       },
       {
@@ -843,7 +839,10 @@ export const CommandPaletteModal: React.FC = () => {
               kind: 'local-album',
               title: album.title,
               subtitle: subtitleParts.join(' · '),
-              coverSrc: resolveCoverSrc(album.coverPath, album.coverUpdatedAt),
+              coverSrc: resolveCoverSrc(
+                album.coverThumbPath || album.coverPath,
+                album.coverUpdatedAt,
+              ),
               icon: Disc3,
               metaPrimary: formatAudioSpec(album.sampleRate, album.bitDepth, album.formatBadge),
               metaSecondary: `${album.trackCount} 首`,
@@ -873,7 +872,10 @@ export const CommandPaletteModal: React.FC = () => {
           items: localTracks.map((track) => {
             const parentAlbum = localAlbumById.get(track.albumId);
             const coverSrc = resolveCoverSrc(
-              track.coverPath || parentAlbum?.coverPath,
+              track.coverThumbPath ||
+                parentAlbum?.coverThumbPath ||
+                track.coverPath ||
+                parentAlbum?.coverPath,
               parentAlbum?.coverUpdatedAt,
             );
             const artistText = track.artist || parentAlbum?.artist || '未知艺人';
@@ -950,7 +952,10 @@ export const CommandPaletteModal: React.FC = () => {
             kind: 'dap-album',
             title: album.title,
             subtitle: `${album.artist || '未知艺人'}${album.storageName ? ` · ${album.storageName}` : ''}`,
-            coverSrc: resolveCoverSrc(album.coverPath, album.coverUpdatedAt),
+            coverSrc: resolveCoverSrc(
+              album.coverThumbPath || album.coverPath,
+              album.coverUpdatedAt,
+            ),
             icon: Smartphone,
             badge: '播放器专辑',
             badgeTone: 'emerald',
@@ -1256,7 +1261,7 @@ export const CommandPaletteModal: React.FC = () => {
   return (
     <div
       ref={modalRef}
-      className="fixed inset-0 z-[70] flex items-start justify-center pt-[9vh] px-4 bg-black/75 backdrop-blur-sm"
+      className="fixed inset-0 z-[70] flex items-start justify-center pt-[9vh] px-4 bg-black/75"
       onClick={(e) => {
         if (e.target === e.currentTarget) closePalette();
       }}

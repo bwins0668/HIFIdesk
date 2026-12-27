@@ -117,16 +117,21 @@ const MiniTransportBarInner: React.FC = () => {
     : currentTrack?.artist || '';
 
   const albumCoverLookup = useMemo(() => {
-    const map = new Map<string, { coverPath: string | null; coverUpdatedAt?: number }>();
+    const map = new Map<
+      string,
+      { coverPath: string | null; coverThumbPath: string | null; coverUpdatedAt?: number }
+    >();
     for (const album of localAlbums) {
       map.set(album.id, {
         coverPath: album.coverPath,
+        coverThumbPath: album.coverThumbPath ?? null,
         coverUpdatedAt: album.coverUpdatedAt,
       });
     }
     for (const dapAlbum of dapAlbums) {
       const entry = {
         coverPath: dapAlbum.coverPath ?? null,
+        coverThumbPath: dapAlbum.coverThumbPath ?? null,
         coverUpdatedAt: dapAlbum.coverUpdatedAt,
       };
       map.set(dapAlbum.id, entry);
@@ -143,11 +148,17 @@ const MiniTransportBarInner: React.FC = () => {
     }
     if (!currentTrack) return null;
     if (currentTrack.id.startsWith('optical::') || currentTrack.albumId.startsWith('optical::')) {
-      const rawOptical = opticalCoverPath || currentTrack.coverPath || null;
+      const rawOptical =
+        opticalCoverPath || currentTrack.coverThumbPath || currentTrack.coverPath || null;
       return resolveCoverSrc(rawOptical, opticalCoverUpdatedAt > 0 ? opticalCoverUpdatedAt : undefined);
     }
     const fromAlbum = albumCoverLookup.get(currentTrack.albumId);
-    const rawCover = currentTrack.coverPath || fromAlbum?.coverPath || null;
+    const rawCover =
+      currentTrack.coverThumbPath ||
+      fromAlbum?.coverThumbPath ||
+      currentTrack.coverPath ||
+      fromAlbum?.coverPath ||
+      null;
     return resolveCoverSrc(rawCover, fromAlbum?.coverUpdatedAt);
   }, [
     isAudition,

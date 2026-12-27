@@ -610,7 +610,7 @@ const OpticalMetaEditorModal: React.FC<OpticalMetaEditorModalProps> = ({
       aria-modal="true"
       data-top-modal="true"
       aria-labelledby="optical-meta-editor-title"
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75"
       onClick={(e) => {
         if (e.target === e.currentTarget && !saving) {
           onClose();
@@ -905,7 +905,7 @@ const OpticalArtworkLightbox: React.FC<OpticalArtworkLightboxProps> = ({
       aria-modal="true"
       data-top-modal="true"
       aria-label="高清封面与内页画册检视器"
-      className="fixed inset-0 z-50 bg-[#08090C]/95 backdrop-blur-md flex flex-col select-none"
+      className="fixed inset-0 z-50 bg-[#08090C]/95 flex flex-col select-none"
       onClick={(e) => {
         if (e.target === e.currentTarget) {
           onClose();
@@ -1470,7 +1470,7 @@ export const OpticalPage: React.FC = () => {
   return (
     <div className="min-h-full flex flex-col bg-[#0C0D10] text-[#ECEEF2]">
       {/* 1. Top Studio Hardware Header */}
-      <header className="sticky top-0 z-20 bg-[#0C0D10]/92 backdrop-blur-xl border-b border-white/[0.07] px-6 py-4">
+      <header className="sticky top-0 z-20 bg-[#0C0D10]/[0.97] border-b border-white/[0.07] px-6 py-4">
         <div className="flex flex-wrap items-center justify-between gap-3.5">
           {/* Left: Title + Active Drive Selector Dropdown */}
           <div className="flex items-center gap-3 flex-wrap min-w-0">
@@ -1986,7 +1986,7 @@ export const OpticalPage: React.FC = () => {
                       {/* Subtle top-right live cover refresh indicator when cover already displayed */}
                       {hasValidCover &&
                         (opticalSnapshot.coverLoading || refreshingCover) && (
-                          <div className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-md bg-[#0C0D10]/85 backdrop-blur-md border border-[#D4A853]/35 text-[11px] text-[#D4A853] inline-flex items-center gap-1.5 pointer-events-none">
+                          <div className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-md bg-[#0C0D10]/90 border border-[#D4A853]/35 text-[11px] text-[#D4A853] inline-flex items-center gap-1.5 pointer-events-none">
                             <Loader2 className="w-3 h-3 animate-spin" />
                             <span>匹配中</span>
                           </div>
@@ -1994,14 +1994,14 @@ export const OpticalPage: React.FC = () => {
 
                       {/* Booklet count indicator on bottom-left when not hovered */}
                       {bookletCount > 0 && (
-                        <div className="absolute bottom-2.5 left-2.5 px-2 py-0.5 rounded-md bg-[#0C0D10]/85 backdrop-blur-md border border-white/[0.12] text-[11px] font-mono tabular-nums text-[#ECEEF2] inline-flex items-center gap-1 group-hover:opacity-0 transition-opacity pointer-events-none">
+                        <div className="absolute bottom-2.5 left-2.5 px-2 py-0.5 rounded-md bg-[#0C0D10]/90 border border-white/[0.12] text-[11px] font-mono tabular-nums text-[#ECEEF2] inline-flex items-center gap-1 group-hover:opacity-0 transition-opacity pointer-events-none">
                           <BookOpen className="w-3 h-3 text-[#D4A853]" />
                           <span>画册 {bookletCount} 页</span>
                         </div>
                       )}
 
                       {/* Hover Overlay Actions on Large Cover */}
-                      <div className="absolute inset-0 bg-[#0C0D10]/82 backdrop-blur-[2px] opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity p-3.5 flex flex-col justify-end gap-2">
+                      <div className="absolute inset-0 bg-[#0C0D10]/88 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity p-3.5 flex flex-col justify-end gap-2">
                         {galleryItems.length > 0 && (
                           <button
                             type="button"

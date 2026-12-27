@@ -779,7 +779,7 @@ export const BaiduSetupWizard: React.FC<BaiduSetupWizardProps> = ({
         aria-modal="true"
         data-top-modal="true"
         aria-label="百度网盘授权"
-        className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+        className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75"
         onClick={(e) => {
           if (e.target === e.currentTarget && !isModalBusy && onClose) onClose();
         }}

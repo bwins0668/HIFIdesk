@@ -74,11 +74,13 @@ const dapAlbumCoverIndexCache = new WeakMap<DapAlbum[], Map<string, string>>();
 function encodeAlbumCoverComposite(
   coverPath?: string | null,
   coverUpdatedAt?: number,
+  coverThumbPath?: string | null,
 ): string {
+  const thumb = coverThumbPath || '';
   const path = coverPath || '';
   const updated = coverUpdatedAt || 0;
-  if (!path && updated === 0) return '';
-  return `${path}\0${updated}`;
+  if (!thumb && !path && updated === 0) return '';
+  return `${thumb}\0${path}\0${updated}`;
 }
 
 function getLocalAlbumCoverKey(albums: LocalAlbum[], albumId: string): string {
@@ -87,7 +89,11 @@ function getLocalAlbumCoverKey(albums: LocalAlbum[], albumId: string): string {
   if (!index) {
     index = new Map<string, string>();
     for (const album of albums) {
-      const composite = encodeAlbumCoverComposite(album.coverPath, album.coverUpdatedAt);
+      const composite = encodeAlbumCoverComposite(
+        album.coverPath,
+        album.coverUpdatedAt,
+        album.coverThumbPath,
+      );
       if (composite) {
         index.set(album.id, composite);
       }
@@ -103,7 +109,11 @@ function getDapAlbumCoverKey(albums: DapAlbum[], albumId: string): string {
   if (!index) {
     index = new Map<string, string>();
     for (const dapAlbum of albums) {
-      const composite = encodeAlbumCoverComposite(dapAlbum.coverPath, dapAlbum.coverUpdatedAt);
+      const composite = encodeAlbumCoverComposite(
+        dapAlbum.coverPath,
+        dapAlbum.coverUpdatedAt,
+        dapAlbum.coverThumbPath,
+      );
       if (composite) {
         index.set(dapAlbum.id, composite);
         if (!dapAlbum.id.startsWith('dap::')) {
@@ -144,13 +154,61 @@ const SLEEP_TIMER_DURATION_OPTIONS: readonly { mode: GracefulStopMode; label: st
   { mode: 'timer90', label: '90 分钟' },
 ];
 
+const COUNTDOWN_SLEEP_MODES = new Set<string>([
+  'timer15',
+  'timer30',
+  'timer60',
+  'timer90',
+]);
+
+function computeRemainingSleepSecs(targetAt?: number | null): number {
+  if (typeof targetAt !== 'number' || !Number.isFinite(targetAt) || targetAt <= 0) {
+    return 0;
+  }
+  const targetSecs = targetAt > 1e12 ? targetAt / 1000 : targetAt;
+  return Math.ceil(targetSecs - Date.now() / 1000);
+}
+
+interface SleepTimerButtonLabelProps {
+  mode: GracefulStopMode;
+  targetAt: number | null;
+  waitTrackEnd: boolean;
+}
+
+const SleepTimerButtonLabel = React.memo<SleepTimerButtonLabelProps>(
+  ({ mode, targetAt, waitTrackEnd }) => {
+    const [, setTick] = useState(0);
+    const isCountdownMode = COUNTDOWN_SLEEP_MODES.has(mode);
+    const remainingSecs = isCountdownMode ? computeRemainingSleepSecs(targetAt) : 0;
+    const shouldTick = isCountdownMode && remainingSecs > 0;
+
+    useEffect(() => {
+      if (!shouldTick) return;
+      const timer = window.setInterval(() => {
+        if (computeRemainingSleepSecs(targetAt) <= 0) {
+          setTick((t) => (t + 1) % 1_000_000);
+          window.clearInterval(timer);
+          return;
+        }
+        setTick((t) => (t + 1) % 1_000_000);
+      }, 1000);
+      return () => window.clearInterval(timer);
+    }, [shouldTick, targetAt]);
+
+    const label = formatGracefulStopLabel(mode, targetAt, waitTrackEnd);
+    if (!label) return null;
+    return <span>{label}</span>;
+  },
+);
+SleepTimerButtonLabel.displayName = 'SleepTimerButtonLabel';
+
 interface SleepTimerPopoverProps {
   open: boolean;
   onClose: () => void;
   triggerRef: React.RefObject<HTMLButtonElement | null>;
   currentMode: GracefulStopMode;
+  targetAt: number | null;
   waitTrackEnd: boolean;
-  countdownLabel: string | null;
   onSelectMode: (mode: GracefulStopMode, waitTrackEnd?: boolean) => Promise<void>;
 }
 
@@ -159,8 +217,8 @@ const SleepTimerPopover: React.FC<SleepTimerPopoverProps> = ({
   onClose,
   triggerRef,
   currentMode,
+  targetAt,
   waitTrackEnd,
-  countdownLabel,
   onSelectMode,
 }) => {
   const popoverRef = useRef<HTMLDivElement | null>(null);
@@ -260,13 +318,17 @@ const SleepTimerPopover: React.FC<SleepTimerPopoverProps> = ({
       role="dialog"
       aria-label="定时停止播放"
       style={{ right: `${rightOffsetPx}px` }}
-      className="fixed bottom-[90px] z-[42] w-[248px] max-w-[calc(100vw-24px)] rounded-xl bg-[#121419]/98 backdrop-blur-xl border border-white/[0.09] shadow-panel p-2 select-none"
+      className="fixed bottom-[90px] z-[42] w-[248px] max-w-[calc(100vw-24px)] rounded-xl bg-[#161920] border border-white/[0.09] shadow-panel p-2 select-none"
     >
       <div className="px-2.5 py-1.5 flex items-center justify-between gap-2">
         <span className="text-[12px] font-medium text-[#ECEEF2]">定时停止</span>
-        {countdownLabel && (
+        {currentMode !== 'off' && (
           <span className="text-[11px] font-mono tabular-nums text-[#D4A853]">
-            {countdownLabel}
+            <SleepTimerButtonLabel
+              mode={currentMode}
+              targetAt={targetAt}
+              waitTrackEnd={waitTrackEnd}
+            />
           </span>
         )}
       </div>
@@ -736,16 +798,7 @@ export const PlayerBar: React.FC = () => {
   const [audioPopoverOpen, setAudioPopoverOpen] = useState(false);
   const [sleepTimerOpen, setSleepTimerOpen] = useState(false);
   const [togglingBitPerfect, setTogglingBitPerfect] = useState(false);
-  const [, setGracefulStopTick] = useState(0);
   const sleepTimerButtonRef = useRef<HTMLButtonElement | null>(null);
-
-  useEffect(() => {
-    if (!playback.gracefulStopTargetAt) return;
-    const timer = window.setInterval(() => {
-      setGracefulStopTick((t) => (t + 1) % 1_000_000);
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [playback.gracefulStopTargetAt]);
 
   useEffect(() => {
     if (queueDrawerOpen) {
@@ -829,22 +882,25 @@ export const PlayerBar: React.FC = () => {
   const fallbackAlbumCover = useMemo(() => {
     if (!fallbackCoverComposite) {
       return {
+        coverThumbPath: null as string | null,
         coverPath: null as string | null,
         coverUpdatedAt: undefined as number | undefined,
       };
     }
-    const sepIdx = fallbackCoverComposite.indexOf('\0');
-    if (sepIdx < 0) {
+    const parts = fallbackCoverComposite.split('\0');
+    if (parts.length < 3) {
       return {
-        coverPath: fallbackCoverComposite || null,
+        coverThumbPath: null as string | null,
+        coverPath: parts[0] || null,
         coverUpdatedAt: undefined as number | undefined,
       };
     }
-    const coverPath = fallbackCoverComposite.slice(0, sepIdx) || null;
-    const updatedRaw = Number(fallbackCoverComposite.slice(sepIdx + 1));
+    const coverThumbPath = parts[0] || null;
+    const coverPath = parts[1] || null;
+    const updatedRaw = Number(parts[2]);
     const coverUpdatedAt =
       Number.isFinite(updatedRaw) && updatedRaw > 0 ? updatedRaw : undefined;
-    return { coverPath, coverUpdatedAt };
+    return { coverThumbPath, coverPath, coverUpdatedAt };
   }, [fallbackCoverComposite]);
 
   const matchedAlbumCover = useMemo(() => {
@@ -863,14 +919,19 @@ export const PlayerBar: React.FC = () => {
       const matchesLoadedDisc =
         !opticalDiscId || !trackOpticalDiscId || trackOpticalDiscId === opticalDiscId;
       const rawOpticalCover = matchesLoadedDisc
-        ? opticalCoverPath || track.coverPath || null
-        : track.coverPath || null;
+        ? opticalCoverPath || track.coverThumbPath || track.coverPath || null
+        : track.coverThumbPath || track.coverPath || null;
       const cacheBust =
         matchesLoadedDisc && opticalCoverUpdatedAt > 0 ? opticalCoverUpdatedAt : undefined;
       return resolveCoverSrc(rawOpticalCover, cacheBust);
     }
 
-    const rawCover = track.coverPath || fallbackAlbumCover.coverPath || null;
+    const rawCover =
+      track.coverThumbPath ||
+      fallbackAlbumCover.coverThumbPath ||
+      track.coverPath ||
+      fallbackAlbumCover.coverPath ||
+      null;
     return resolveCoverSrc(rawCover, fallbackAlbumCover.coverUpdatedAt);
   }, [
     playback.isAudition,
@@ -960,12 +1021,20 @@ export const PlayerBar: React.FC = () => {
   const dopActive = Boolean(playback.dopActive);
   const ramPreloadActive = Boolean(playback.ramPreloadActive);
   const gracefulStopMode = (playback.gracefulStopMode || 'off') as GracefulStopMode;
+  const gracefulStopTargetAt = playback.gracefulStopTargetAt ?? null;
   const gracefulStopWaitTrackEnd = playback.gracefulStopWaitTrackEnd ?? true;
-  const gracefulStopLabel = formatGracefulStopLabel(
-    gracefulStopMode,
-    playback.gracefulStopTargetAt,
-    gracefulStopWaitTrackEnd,
-  );
+  const hasActiveGracefulStop =
+    gracefulStopMode === 'afterTrack' ||
+    gracefulStopMode === 'afterAlbum' ||
+    COUNTDOWN_SLEEP_MODES.has(gracefulStopMode);
+  const gracefulStopButtonTitle =
+    gracefulStopMode === 'afterTrack'
+      ? '定时停止：本曲后停'
+      : gracefulStopMode === 'afterAlbum'
+        ? '定时停止：本专后停'
+        : hasActiveGracefulStop
+          ? '定时停止已开启（点击调整）'
+          : '定时停止播放';
 
   const fallbackReasonText = useMemo(
     () => sanitizeFallbackReason(playback.deviceFallbackReason),
@@ -1274,8 +1343,8 @@ export const PlayerBar: React.FC = () => {
         onClose={() => setSleepTimerOpen(false)}
         triggerRef={sleepTimerButtonRef}
         currentMode={gracefulStopMode}
+        targetAt={gracefulStopTargetAt}
         waitTrackEnd={gracefulStopWaitTrackEnd}
-        countdownLabel={gracefulStopLabel}
         onSelectMode={setGracefulStopMode}
       />
 
@@ -1287,7 +1356,7 @@ export const PlayerBar: React.FC = () => {
       )}
 
       {/* Main Player Surface */}
-      <footer className="relative h-[82px] bg-[#121419]/98 backdrop-blur-xl border-t border-white/[0.07] px-5 flex items-center justify-between gap-4">
+      <footer className="relative h-[82px] bg-[#121419] border-t border-white/[0.07] px-5 flex items-center justify-between gap-4">
         {/* Left: Square Album Cover + Track Info + Source Spec & Signal Purity */}
         <div className="flex items-center gap-3 min-w-0 w-[35%]">
           <button
@@ -1740,9 +1809,9 @@ export const PlayerBar: React.FC = () => {
             onClick={handleToggleSleepTimer}
             aria-expanded={sleepTimerOpen}
             aria-label="定时停止播放"
-            title={gracefulStopLabel ? `定时停止：${gracefulStopLabel}` : '定时停止播放'}
+            title={gracefulStopButtonTitle}
             className={`inline-flex items-center gap-1 rounded-lg border shrink-0 whitespace-nowrap transition-colors ${
-              gracefulStopLabel
+              hasActiveGracefulStop
                 ? 'px-2 py-1.5 bg-[#D4A853]/12 hover:bg-[#D4A853]/20 border-[#D4A853]/35 text-[#D4A853] text-[11px] font-mono font-medium tabular-nums'
                 : sleepTimerOpen
                   ? 'p-1.5 bg-[#D4A853]/12 border-[#D4A853]/30 text-[#D4A853]'
@@ -1750,7 +1819,13 @@ export const PlayerBar: React.FC = () => {
             }`}
           >
             <Timer className="w-4 h-4 shrink-0" />
-            {gracefulStopLabel && <span>{gracefulStopLabel}</span>}
+            {hasActiveGracefulStop && (
+              <SleepTimerButtonLabel
+                mode={gracefulStopMode}
+                targetAt={gracefulStopTargetAt}
+                waitTrackEnd={gracefulStopWaitTrackEnd}
+              />
+            )}
           </button>
 
           <button

@@ -1211,6 +1211,15 @@ pub async fn scan_lan_library_detailed_async(
     Ok(convert_wire_library(device, wire, cached_meta))
 }
 
+#[inline]
+fn sanitize_finite_nonneg_secs(v: f64) -> f64 {
+    if v.is_finite() && v > 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
+
 fn convert_wire_library(
     device: &DapDeviceInfo,
     wire: LanLibraryWirePayload,
@@ -1371,8 +1380,9 @@ fn convert_wire_library(
                 bitrate_kbps: ra.bitrate_kbps,
                 track_count: ra.track_count,
                 total_bytes: ra.total_bytes,
-                total_duration_secs: ra.total_duration_secs,
+                total_duration_secs: sanitize_finite_nonneg_secs(ra.total_duration_secs),
                 cover_path: None,
+                cover_thumb_path: None,
                 cover_updated_at: 0,
             },
         );
@@ -1485,6 +1495,7 @@ fn convert_wire_library(
                         total_bytes: 0,
                         total_duration_secs: 0.0,
                         cover_path: None,
+                        cover_thumb_path: None,
                         cover_updated_at: 0,
                     }
                 });
@@ -1519,7 +1530,7 @@ fn convert_wire_library(
         let mut sample_rate = rt.sample_rate;
         let mut bit_depth = rt.bit_depth;
         let mut channels = if rt.channels > 0 { rt.channels } else { 2 };
-        let mut duration_secs = rt.duration_secs.max(0.0);
+        let mut duration_secs = sanitize_finite_nonneg_secs(rt.duration_secs);
         let mut bitrate_kbps = rt.bitrate_kbps;
 
         let meta_key = dap_track_meta_cache_key(
@@ -1538,8 +1549,9 @@ fn convert_wire_library(
             if channels == 0 && cached.channels > 0 {
                 channels = cached.channels;
             }
-            if duration_secs <= 0.0 && cached.duration_secs > 0.0 {
-                duration_secs = cached.duration_secs;
+            let cached_duration_secs = sanitize_finite_nonneg_secs(cached.duration_secs);
+            if duration_secs <= 0.0 && cached_duration_secs > 0.0 {
+                duration_secs = cached_duration_secs;
             }
             if bitrate_kbps == 0 && cached.bitrate_kbps > 0 {
                 bitrate_kbps = cached.bitrate_kbps;
@@ -1583,8 +1595,9 @@ fn convert_wire_library(
             if bitrate_kbps == 0 && est_br > 0 {
                 bitrate_kbps = est_br;
             }
-            if duration_secs <= 0.0 && est_dur > 0.0 {
-                duration_secs = est_dur;
+            let safe_est_dur = sanitize_finite_nonneg_secs(est_dur);
+            if duration_secs <= 0.0 && safe_est_dur > 0.0 {
+                duration_secs = safe_est_dur;
             }
         }
 
@@ -1665,8 +1678,15 @@ fn convert_wire_library(
             }
             alb.track_count = alb_tracks.len() as u32;
             alb.total_bytes = alb_tracks.iter().map(|t| t.size_bytes).sum();
-            alb.total_duration_secs = alb_tracks.iter().map(|t| t.duration_secs.max(0.0)).sum();
+            alb.total_duration_secs = sanitize_finite_nonneg_secs(
+                alb_tracks
+                    .iter()
+                    .map(|t| sanitize_finite_nonneg_secs(t.duration_secs))
+                    .sum(),
+            );
             tracks.extend(alb_tracks);
+        } else {
+            alb.total_duration_secs = sanitize_finite_nonneg_secs(alb.total_duration_secs);
         }
         albums.push(alb);
     }
@@ -1870,7 +1890,7 @@ pub async fn fetch_lan_album_tracks_async(
         let mut sample_rate = rt.sample_rate;
         let mut bit_depth = rt.bit_depth;
         let channels = if rt.channels > 0 { rt.channels } else { 2 };
-        let mut duration_secs = rt.duration_secs.max(0.0);
+        let mut duration_secs = sanitize_finite_nonneg_secs(rt.duration_secs);
         let mut bitrate_kbps = rt.bitrate_kbps;
 
         if sample_rate == 0 && bit_depth == 0 {
@@ -1903,8 +1923,9 @@ pub async fn fetch_lan_album_tracks_async(
             if bitrate_kbps == 0 && est_br > 0 {
                 bitrate_kbps = est_br;
             }
-            if duration_secs <= 0.0 && est_dur > 0.0 {
-                duration_secs = est_dur;
+            let safe_est_dur = sanitize_finite_nonneg_secs(est_dur);
+            if duration_secs <= 0.0 && safe_est_dur > 0.0 {
+                duration_secs = safe_est_dur;
             }
         }
 
@@ -2431,11 +2452,7 @@ impl From<LanNowPlayingTrackWire> for HandoffTrackDescriptor {
             bit_depth: wire.bit_depth,
             channels: if wire.channels > 0 { wire.channels } else { 2 },
             bitrate_kbps: wire.bitrate_kbps,
-            duration_secs: if wire.duration_secs.is_finite() {
-                wire.duration_secs.max(0.0)
-            } else {
-                0.0
-            },
+            duration_secs: sanitize_finite_nonneg_secs(wire.duration_secs),
             stream_url: wire.stream_url,
         }
     }
@@ -2486,16 +2503,15 @@ impl From<LanNowPlayingSnapshotWire> for LanNowPlayingSnapshot {
             None => wire,
         };
         let current_track = effective.current_track.map(HandoffTrackDescriptor::from);
-        let duration_secs =
-            if effective.duration_secs.is_finite() && effective.duration_secs > 0.0 {
-                effective.duration_secs
-            } else {
-                current_track
-                    .as_ref()
-                    .map(|t| t.duration_secs)
-                    .filter(|d| d.is_finite() && *d > 0.0)
-                    .unwrap_or(0.0)
-            };
+        let direct_dur = sanitize_finite_nonneg_secs(effective.duration_secs);
+        let duration_secs = if direct_dur > 0.0 {
+            direct_dur
+        } else {
+            current_track
+                .as_ref()
+                .map(|t| sanitize_finite_nonneg_secs(t.duration_secs))
+                .unwrap_or(0.0)
+        };
         let volume_scalar = effective
             .volume_scalar
             .filter(|v| v.is_finite())
@@ -7354,5 +7370,231 @@ mod tests {
         .expect("LyricLine must accept simultaneous timeSecs + timeMs");
         assert!((direct_dual.time_secs - 18.75).abs() < 1e-6);
         assert_eq!(direct_dual.text, "Direct dual fields");
+    }
+
+    #[test]
+    fn sanitize_non_finite_durations_keeps_snapshot_json_valid() {
+        assert_eq!(sanitize_finite_nonneg_secs(f64::INFINITY), 0.0);
+        assert_eq!(sanitize_finite_nonneg_secs(f64::NEG_INFINITY), 0.0);
+        assert_eq!(sanitize_finite_nonneg_secs(f64::NAN), 0.0);
+        assert_eq!(sanitize_finite_nonneg_secs(-42.5), 0.0);
+        assert_eq!(sanitize_finite_nonneg_secs(0.0), 0.0);
+        assert!((sanitize_finite_nonneg_secs(215.5) - 215.5).abs() < 1e-9);
+
+        let device = DapDeviceInfo {
+            device_id: "lan::nonfinite-test".to_string(),
+            name: "FiiO M21".to_string(),
+            model: "M21".to_string(),
+            manufacturer: "FiiO".to_string(),
+            transport: DapTransport::LanWifi,
+            is_fiio_matched: true,
+            connected: true,
+            root_path_hint: None,
+            storages: vec![DapStorageInfo {
+                storage_id: LAN_STORAGE_ID.to_string(),
+                name: "SD Card".to_string(),
+                kind: DapStorageKind::SdCard,
+                file_system: "Wi-Fi HTTP".to_string(),
+                total_bytes: 512_000_000_000,
+                free_bytes: 256_000_000_000,
+                used_bytes: 256_000_000_000,
+                read_only: false,
+            }],
+        };
+
+        let cached_rel_path = "Artist - Mixed/04 - CachedInf.flac";
+        let cached_key = dap_track_meta_cache_key(&device.device_id, cached_rel_path, 0, 100);
+        let mut cached_meta = HashMap::new();
+        cached_meta.insert(
+            cached_key.clone(),
+            CachedDapTrackMeta {
+                cache_key: cached_key,
+                device_id: device.device_id.clone(),
+                sample_rate: 96_000,
+                bit_depth: 24,
+                channels: 2,
+                duration_secs: f64::INFINITY,
+                bitrate_kbps: 2800,
+                cover_path: None,
+            },
+        );
+
+        let wire = LanLibraryWirePayload::Structured(LanLibraryStructured {
+            albums: vec![
+                LanRemoteAlbum {
+                    id: Some("alb-empty-inf".to_string()),
+                    title: "Empty Inf Album".to_string(),
+                    artist: "Artist".to_string(),
+                    folder_name: "Artist - Empty Inf".to_string(),
+                    relative_dir: "Artist - Empty Inf".to_string(),
+                    total_duration_secs: f64::INFINITY,
+                    ..Default::default()
+                },
+                LanRemoteAlbum {
+                    id: Some("alb-mixed".to_string()),
+                    title: "Mixed Durations".to_string(),
+                    artist: "Artist".to_string(),
+                    folder_name: "Artist - Mixed".to_string(),
+                    relative_dir: "Artist - Mixed".to_string(),
+                    total_duration_secs: f64::NAN,
+                    ..Default::default()
+                },
+                LanRemoteAlbum {
+                    id: Some("alb-overflow".to_string()),
+                    title: "Overflow Sum".to_string(),
+                    artist: "Artist".to_string(),
+                    folder_name: "Artist - Overflow".to_string(),
+                    relative_dir: "Artist - Overflow".to_string(),
+                    total_duration_secs: f64::NEG_INFINITY,
+                    ..Default::default()
+                },
+            ],
+            tracks: vec![
+                LanRemoteTrack {
+                    id: Some("t-inf".to_string()),
+                    album_id: Some("alb-mixed".to_string()),
+                    title: "Pos Inf".to_string(),
+                    artist: "Artist".to_string(),
+                    file_name: "01 - PosInf.flac".to_string(),
+                    relative_path: "Artist - Mixed/01 - PosInf.flac".to_string(),
+                    track_no: Some(1),
+                    duration_secs: f64::INFINITY,
+                    format: "FLAC".to_string(),
+                    ..Default::default()
+                },
+                LanRemoteTrack {
+                    id: Some("t-neginf".to_string()),
+                    album_id: Some("alb-mixed".to_string()),
+                    title: "Neg Inf".to_string(),
+                    artist: "Artist".to_string(),
+                    file_name: "02 - NegInf.flac".to_string(),
+                    relative_path: "Artist - Mixed/02 - NegInf.flac".to_string(),
+                    track_no: Some(2),
+                    duration_secs: f64::NEG_INFINITY,
+                    format: "FLAC".to_string(),
+                    ..Default::default()
+                },
+                LanRemoteTrack {
+                    id: Some("t-nan".to_string()),
+                    album_id: Some("alb-mixed".to_string()),
+                    title: "NaN".to_string(),
+                    artist: "Artist".to_string(),
+                    file_name: "03 - NaN.flac".to_string(),
+                    relative_path: "Artist - Mixed/03 - NaN.flac".to_string(),
+                    track_no: Some(3),
+                    duration_secs: f64::NAN,
+                    format: "FLAC".to_string(),
+                    ..Default::default()
+                },
+                LanRemoteTrack {
+                    id: Some("t-cached-inf".to_string()),
+                    album_id: Some("alb-mixed".to_string()),
+                    title: "Cached Inf".to_string(),
+                    artist: "Artist".to_string(),
+                    file_name: "04 - CachedInf.flac".to_string(),
+                    relative_path: cached_rel_path.to_string(),
+                    track_no: Some(4),
+                    duration_secs: 0.0,
+                    modified_at: 100,
+                    format: "FLAC".to_string(),
+                    ..Default::default()
+                },
+                LanRemoteTrack {
+                    id: Some("t-valid".to_string()),
+                    album_id: Some("alb-mixed".to_string()),
+                    title: "Valid".to_string(),
+                    artist: "Artist".to_string(),
+                    file_name: "05 - Valid.flac".to_string(),
+                    relative_path: "Artist - Mixed/05 - Valid.flac".to_string(),
+                    track_no: Some(5),
+                    duration_secs: 215.5,
+                    format: "FLAC".to_string(),
+                    ..Default::default()
+                },
+                LanRemoteTrack {
+                    id: Some("t-huge-1".to_string()),
+                    album_id: Some("alb-overflow".to_string()),
+                    title: "Huge 1".to_string(),
+                    artist: "Artist".to_string(),
+                    file_name: "01 - Huge1.flac".to_string(),
+                    relative_path: "Artist - Overflow/01 - Huge1.flac".to_string(),
+                    track_no: Some(1),
+                    duration_secs: f64::MAX / 1.5,
+                    format: "FLAC".to_string(),
+                    ..Default::default()
+                },
+                LanRemoteTrack {
+                    id: Some("t-huge-2".to_string()),
+                    album_id: Some("alb-overflow".to_string()),
+                    title: "Huge 2".to_string(),
+                    artist: "Artist".to_string(),
+                    file_name: "02 - Huge2.flac".to_string(),
+                    relative_path: "Artist - Overflow/02 - Huge2.flac".to_string(),
+                    track_no: Some(2),
+                    duration_secs: f64::MAX / 1.5,
+                    format: "FLAC".to_string(),
+                    ..Default::default()
+                },
+            ],
+            target_dir: None,
+            target_music_dir: None,
+            track_count: Some(7),
+        });
+
+        let out = convert_wire_library(&device, wire, &cached_meta);
+        assert_eq!(out.albums.len(), 3);
+        assert_eq!(out.tracks.len(), 7);
+        for tr in &out.tracks {
+            assert!(
+                tr.duration_secs.is_finite() && tr.duration_secs >= 0.0,
+                "track '{}' duration_secs must be finite non-negative, got {}",
+                tr.title,
+                tr.duration_secs
+            );
+        }
+        for alb in &out.albums {
+            assert!(
+                alb.total_duration_secs.is_finite() && alb.total_duration_secs >= 0.0,
+                "album '{}' total_duration_secs must be finite non-negative, got {}",
+                alb.title,
+                alb.total_duration_secs
+            );
+        }
+        let mixed_alb = out
+            .albums
+            .iter()
+            .find(|a| a.title == "Mixed Durations")
+            .expect("mixed album present");
+        assert!((mixed_alb.total_duration_secs - 215.5).abs() < 1e-6);
+
+        let empty_alb = out
+            .albums
+            .iter()
+            .find(|a| a.title == "Empty Inf Album")
+            .expect("empty inf album present");
+        assert_eq!(empty_alb.total_duration_secs, 0.0);
+
+        let overflow_alb = out
+            .albums
+            .iter()
+            .find(|a| a.title == "Overflow Sum")
+            .expect("overflow album present");
+        assert_eq!(overflow_alb.total_duration_secs, 0.0);
+
+        let snapshot = crate::models::DapLibrarySnapshot {
+            device: Some(device),
+            available_devices: Vec::new(),
+            total_albums: out.albums.len() as u32,
+            total_tracks: out.tracks.len() as u32,
+            albums: out.albums,
+            tracks: out.tracks,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&snapshot)
+            .expect("DapLibrarySnapshot must serialize to valid JSON");
+        let parsed: crate::models::DapLibrarySnapshot = serde_json::from_str(&json)
+            .expect("DapLibrarySnapshot JSON must round-trip without null f64 poison");
+        assert_eq!(parsed.albums.len(), 3);
+        assert_eq!(parsed.tracks.len(), 7);
     }
 }

@@ -2251,61 +2251,55 @@ pub(crate) fn fold_cjk_and_fullwidth(raw: &str) -> String {
     out
 }
 
-static RE_LEADING_TRACK_NO: Lazy<Regex> = Lazy::new(|| {
+static RE_LEADING_TRACK_NO: Lazy<Option<Regex>> = Lazy::new(|| {
     Regex::new(
         r"(?i)^\s*(?:(?:(?:cd|disc|disk)\s*\d{1,2}\s*[-_./\s]\s*\d{1,3}|[0-9]{1,2}\s*[-_]\s*[0-9]{2,3}|\[\s*\d{1,3}\s*\]|\(\s*\d{1,3}\s*\)|track\s*\d{1,3})\s*(?:[-_.:)\]\s]+)|[0-9]{1,3}\s*[._:]\s*|[0-9]{1,3}\s+-\s+|0[0-9]\s*-\s*|0[0-9]\s+)(.+)$",
     )
-    .expect("valid RE_LEADING_TRACK_NO")
+    .ok()
 });
 
-static RE_BRACKET_SEGMENT: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"\(([^()]*)\)|\[([^\[\]]*)\]|\{([^{}]*)\}")
-        .expect("valid RE_BRACKET_SEGMENT")
-});
+static RE_BRACKET_SEGMENT: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r"\(([^()]*)\)|\[([^\[\]]*)\]|\{([^{}]*)\}").ok());
 
-static RE_FORMAT_OR_EDITION_NOISE: Lazy<Regex> = Lazy::new(|| {
+static RE_FORMAT_OR_EDITION_NOISE: Lazy<Option<Regex>> = Lazy::new(|| {
     Regex::new(
         r"(?i)(?:\b(?:dsd\s*(?:1024|512|256|128|64)?|sacd|shm[-\s]?sacd|shm[-\s]?cd|xrcd(?:24|2)?|k2hd|uhqcd|hqcd|blu[-\s]?spec(?:\s*cd2?)?|mqa|flac|wav|wave|aiff|aif|alac|ape|wavpack|wv|mp3|aac|m4a|ogg|opus|wma|pcm|hi[-\s]?res|hires|lossless|remaster(?:ed)?(?:\s*\d{4})?|\d{4}\s*remaster(?:ed)?|deluxe\s+edition|expanded\s+edition|special\s+edition|anniversary\s+edition|collector'?s\s+edition|limited\s+edition|first\s+press|jp\s+press|\d{2}\s*[-/]\s*(?:44\.1|44|48|88\.2|88|96|176\.4|176|192|352\.8|352|384|705\.6|768)(?:\s*k(?:hz)?)?|(?:16|24|32)\s*[-]?\s*bit|(?:44\.1|44|48|88\.2|88|96|176\.4|176|192|352\.8|352|384|705\.6|768)\s*khz|(?:128|192|256|320)\s*k(?:bps)?)\b|(?:无损|高解析|母带版?|数字重制|数码重制|重制版|日首版|港首版|德首版|美首版|首版|日版|港版|台版|豪华版|典藏版))",
     )
-    .expect("valid RE_FORMAT_OR_EDITION_NOISE")
+    .ok()
 });
 
-static RE_TRAILING_QUALIFIER_SUFFIX: Lazy<Regex> = Lazy::new(|| {
+static RE_TRAILING_QUALIFIER_SUFFIX: Lazy<Option<Regex>> = Lazy::new(|| {
     Regex::new(
         r"(?i)(?:(?:\s*[-/:|]\s*|\s+)(?:live(?:\s+(?:in|at|from)\b.*|\s*\d{2,4})?|in\s+concert|concert|unplugged|acoustic(?:\s+ver(?:sion)?\.?)?|instrumental|inst\.?|karaoke|off[-\s]?vocal|vocal\s+off|demo(?:\s+ver(?:sion)?\.?)?|remix|club\s+mix|radio\s+edit|japanese\s+ver(?:sion)?\.?|english\s+ver(?:sion)?\.?)|(?:\s*[-/:|]?\s*)(?:现场版|现场|演唱会版?|不插电版?|伴奏版?|纯音乐伴奏|卡拉ok版?|混音版|粤语版|粤语|国语版|国语|日语版|日文版|英语版|英文版))\s*$",
     )
-    .expect("valid RE_TRAILING_QUALIFIER_SUFFIX")
+    .ok()
 });
 
-static RE_ARTIST_SPLIT: Lazy<Regex> = Lazy::new(|| {
+static RE_ARTIST_SPLIT: Lazy<Option<Regex>> = Lazy::new(|| {
     Regex::new(
         r"(?i)(?:\s+(?:feat\.?|featuring|ft\.?|with|vs\.?|x|×|and)\s+|\s*[/&,;×]\s*)",
     )
-    .expect("valid RE_ARTIST_SPLIT")
+    .ok()
 });
 
-static RE_KBPS_NUM: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(?:^|[^0-9])(\d{2,4})\s*k(?:bps)?(?:$|[^a-z0-9])")
-        .expect("valid RE_KBPS_NUM")
-});
+static RE_KBPS_NUM: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r"(?i)(?:^|[^0-9])(\d{2,4})\s*k(?:bps)?(?:$|[^a-z0-9])").ok());
 
-static RE_BADGE_PAIR: Lazy<Regex> = Lazy::new(|| {
+static RE_BADGE_PAIR: Lazy<Option<Regex>> = Lazy::new(|| {
     Regex::new(
         r"(?i)(?:^|[^0-9])(32|24|16)\s*(?:bit)?\s*[-_/]\s*(768|705\.6|384|352\.8|192|176\.4|96|88\.2|48|44\.1|44)",
     )
-    .expect("valid RE_BADGE_PAIR")
+    .ok()
 });
 
-static RE_BADGE_BITS: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(?:^|[^0-9])(32|24|16)\s*[-]?\s*bit(?:$|[^a-z0-9])")
-        .expect("valid RE_BADGE_BITS")
-});
+static RE_BADGE_BITS: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r"(?i)(?:^|[^0-9])(32|24|16)\s*[-]?\s*bit(?:$|[^a-z0-9])").ok());
 
-static RE_BADGE_KHZ: Lazy<Regex> = Lazy::new(|| {
+static RE_BADGE_KHZ: Lazy<Option<Regex>> = Lazy::new(|| {
     Regex::new(
         r"(?i)(?:^|[^0-9.])(768|705\.6|384|352\.8|192|176\.4|96|88\.2|48|44\.1)\s*k(?:hz)?(?:$|[^a-z0-9])",
     )
-    .expect("valid RE_BADGE_KHZ")
+    .ok()
 });
 
 fn extract_qualifiers_from_segment(seg: &str, tags: &mut BTreeMap<&'static str, ()>) {
@@ -2428,7 +2422,10 @@ pub(crate) fn normalize_title_and_qualifier(raw: &str) -> (String, String) {
     }
 
     // Strip leading track numbers when remainder is non-empty
-    let mut working = if let Some(caps) = RE_LEADING_TRACK_NO.captures(trimmed) {
+    let mut working = if let Some(caps) = RE_LEADING_TRACK_NO
+        .as_ref()
+        .and_then(|re| re.captures(trimmed))
+    {
         let rest = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
         if rest.is_empty() {
             trimmed.to_string()
@@ -2445,35 +2442,39 @@ pub(crate) fn normalize_title_and_qualifier(raw: &str) -> (String, String) {
     let mut rebuilt = String::with_capacity(working.len());
     let mut last_end = 0usize;
     let mut had_brackets = false;
-    for caps in RE_BRACKET_SEGMENT.captures_iter(&working) {
-        had_brackets = true;
-        let m = caps.get(0).unwrap();
-        if let Some(before) = working.get(last_end..m.start()) {
-            rebuilt.push_str(before);
-        }
-        let inner = caps
-            .get(1)
-            .or_else(|| caps.get(2))
-            .or_else(|| caps.get(3))
-            .map(|g| g.as_str().trim())
-            .unwrap_or("");
+    if let Some(re) = RE_BRACKET_SEGMENT.as_ref() {
+        for caps in re.captures_iter(&working) {
+            let Some(m) = caps.get(0) else {
+                continue;
+            };
+            had_brackets = true;
+            if let Some(before) = working.get(last_end..m.start()) {
+                rebuilt.push_str(before);
+            }
+            let inner = caps
+                .get(1)
+                .or_else(|| caps.get(2))
+                .or_else(|| caps.get(3))
+                .map(|g| g.as_str().trim())
+                .unwrap_or("");
 
-        let before_q = qualifiers.len();
-        extract_qualifiers_from_segment(inner, &mut qualifiers);
-        let found_qualifier = qualifiers.len() > before_q
-            || inner.eq_ignore_ascii_case("live")
-            || inner.contains("伴奏")
-            || inner.contains("现场");
-        let is_noise = found_qualifier || is_bracket_format_or_edition_noise(inner);
+            let before_q = qualifiers.len();
+            extract_qualifiers_from_segment(inner, &mut qualifiers);
+            let found_qualifier = qualifiers.len() > before_q
+                || inner.eq_ignore_ascii_case("live")
+                || inner.contains("伴奏")
+                || inner.contains("现场");
+            let is_noise = found_qualifier || is_bracket_format_or_edition_noise(inner);
 
-        if is_noise {
-            rebuilt.push(' ');
-        } else {
-            rebuilt.push(' ');
-            rebuilt.push_str(inner);
-            rebuilt.push(' ');
+            if is_noise {
+                rebuilt.push(' ');
+            } else {
+                rebuilt.push(' ');
+                rebuilt.push_str(inner);
+                rebuilt.push(' ');
+            }
+            last_end = m.end();
         }
-        last_end = m.end();
     }
     if had_brackets {
         if let Some(after) = working.get(last_end..) {
@@ -2486,7 +2487,10 @@ pub(crate) fn normalize_title_and_qualifier(raw: &str) -> (String, String) {
 
     // Extract & strip trailing unbracketed version qualifiers (`晴天 - Live`, `晴天 伴奏`, etc.)
     loop {
-        let Some(m) = RE_TRAILING_QUALIFIER_SUFFIX.find(&working) else {
+        let Some(m) = RE_TRAILING_QUALIFIER_SUFFIX
+            .as_ref()
+            .and_then(|re| re.find(&working))
+        else {
             break;
         };
         let prefix = working.get(..m.start()).unwrap_or("").trim();
@@ -2498,7 +2502,10 @@ pub(crate) fn normalize_title_and_qualifier(raw: &str) -> (String, String) {
     }
 
     // Strip unbracketed audio format / remaster / edition keywords (`SACD`, `XRCD`, `Deluxe Edition`, etc.)
-    let stripped_noise = RE_FORMAT_OR_EDITION_NOISE.replace_all(&working, " ");
+    let stripped_noise = match RE_FORMAT_OR_EDITION_NOISE.as_ref() {
+        Some(re) => re.replace_all(&working, " "),
+        None => std::borrow::Cow::Borrowed(working.as_str()),
+    };
     let clean_base = collapse_alnum_text(&stripped_noise);
     let final_base = if clean_base.is_empty() {
         collapse_alnum_text(&working)
@@ -2515,7 +2522,10 @@ fn is_bracket_format_or_edition_noise(inner: &str) -> bool {
     if t.is_empty() {
         return true;
     }
-    if RE_FORMAT_OR_EDITION_NOISE.is_match(t) {
+    if RE_FORMAT_OR_EDITION_NOISE
+        .as_ref()
+        .is_some_and(|re| re.is_match(t))
+    {
         return true;
     }
     // Disc / CD markers like `(Disc 1)`, `[CD2]` are NOT noise if they distinguish Disc 1 vs Disc 2,
@@ -2557,11 +2567,21 @@ pub(crate) fn strip_redundant_leading_artist(norm_title: &str, norm_artist: &str
 
 pub(crate) fn normalize_artist_profile(raw_artist: &str) -> ArtistProfile {
     let folded = fold_cjk_and_fullwidth(raw_artist);
-    let cleaned_brackets = RE_FORMAT_OR_EDITION_NOISE.replace_all(&folded, " ");
+    let cleaned_brackets = match RE_FORMAT_OR_EDITION_NOISE.as_ref() {
+        Some(re) => re.replace_all(&folded, " "),
+        None => std::borrow::Cow::Borrowed(folded.as_str()),
+    };
     let mut entities: Vec<String> = Vec::new();
-    for part in RE_ARTIST_SPLIT.split(&cleaned_brackets) {
-        let norm = collapse_alnum_text(part);
-        if !norm.is_empty() && !entities.contains(&norm) {
+    if let Some(re) = RE_ARTIST_SPLIT.as_ref() {
+        for part in re.split(&cleaned_brackets) {
+            let norm = collapse_alnum_text(part);
+            if !norm.is_empty() && !entities.contains(&norm) {
+                entities.push(norm);
+            }
+        }
+    } else {
+        let norm = collapse_alnum_text(&cleaned_brackets);
+        if !norm.is_empty() {
             entities.push(norm);
         }
     }
@@ -3004,13 +3024,17 @@ fn is_lossless_badge_label(badge_upper: &str) -> bool {
 
 fn parse_kbps_from_badge(badge_upper: &str) -> Option<u32> {
     RE_KBPS_NUM
-        .captures(badge_upper)
+        .as_ref()
+        .and_then(|re| re.captures(badge_upper))
         .and_then(|c| c.get(1))
         .and_then(|m| m.as_str().parse::<u32>().ok())
 }
 
 fn parse_pcm_bits_and_rate(badge_upper: &str) -> (u16, u32) {
-    if let Some(caps) = RE_BADGE_PAIR.captures(badge_upper) {
+    if let Some(caps) = RE_BADGE_PAIR
+        .as_ref()
+        .and_then(|re| re.captures(badge_upper))
+    {
         let bits = caps
             .get(1)
             .and_then(|m| m.as_str().parse::<u16>().ok())
@@ -3023,12 +3047,14 @@ fn parse_pcm_bits_and_rate(badge_upper: &str) -> (u16, u32) {
     }
 
     let bits = RE_BADGE_BITS
-        .captures(badge_upper)
+        .as_ref()
+        .and_then(|re| re.captures(badge_upper))
         .and_then(|c| c.get(1))
         .and_then(|m| m.as_str().parse::<u16>().ok())
         .unwrap_or(0);
     let rate = RE_BADGE_KHZ
-        .captures(badge_upper)
+        .as_ref()
+        .and_then(|re| re.captures(badge_upper))
         .and_then(|c| c.get(1))
         .map(|m| khz_token_to_hz(m.as_str()))
         .unwrap_or(0);

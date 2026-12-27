@@ -285,7 +285,7 @@ export const SmartPlaylistModal: React.FC<SmartPlaylistModalProps> = ({
       aria-modal="true"
       data-top-modal="true"
       aria-labelledby="smart-playlist-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75"
       onClick={(e) => {
         if (e.target === e.currentTarget && !saving) {
           onClose();

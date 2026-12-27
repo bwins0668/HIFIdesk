@@ -780,6 +780,20 @@ fn is_ignored_temp_file_cleanup(final_path: &Path) {
     let _ = fs::remove_file(seg_path_for(final_path));
 }
 
+fn cleanup_cancelled_partial_files(
+    part_path: &Path,
+    seg_path: Option<&Path>,
+    meta_path: Option<&Path>,
+) {
+    let _ = fs::remove_file(part_path);
+    if let Some(p) = seg_path {
+        let _ = fs::remove_file(p);
+    }
+    if let Some(p) = meta_path {
+        let _ = fs::remove_file(p);
+    }
+}
+
 fn resolve_safe_relative_path(work_dir: &Path, spec: &DownloadFileSpec) -> PathBuf {
     let rel = if spec.relative_path.trim().is_empty() {
         spec.filename.as_str()
@@ -945,6 +959,11 @@ where
 
                 async move {
                     if ctrl.is_cancelled() {
+                        cleanup_cancelled_partial_files(
+                            &part_path,
+                            Some(&seg_path),
+                            Some(&meta_path_for(&final_path)),
+                        );
                         return (idx, Ok(SingleFileOutcome::Cancelled));
                     }
                     if ctrl.is_paused() {
@@ -1377,6 +1396,12 @@ where
     RefTok: Fn() -> RefTokFut,
     RefTokFut: Future<Output = AppResult<String>>,
 {
+    let meta_path = meta_path_for(final_path);
+    if control.is_cancelled() {
+        cleanup_cancelled_partial_files(part_path, Some(seg_path), Some(&meta_path));
+        return Ok(ParallelFileResult::Cancelled);
+    }
+
     let initial_segments = if part_path.is_file() {
         load_seg_checkpoint(seg_path, spec.fs_id, spec.size)
             .unwrap_or_else(|| build_segments(spec.size))
@@ -1423,6 +1448,7 @@ where
 
         let probed_resp = loop {
             if control.is_cancelled() {
+                cleanup_cancelled_partial_files(part_path, Some(seg_path), Some(&meta_path));
                 return Ok(ParallelFileResult::Cancelled);
             }
             if control.is_paused() {
@@ -1442,7 +1468,10 @@ where
             let res = tokio::select! {
                 r = req.send() => r,
                 _ = control.notified() => {
-                    if control.is_cancelled() { return Ok(ParallelFileResult::Cancelled); }
+                    if control.is_cancelled() {
+                        cleanup_cancelled_partial_files(part_path, Some(seg_path), Some(&meta_path));
+                        return Ok(ParallelFileResult::Cancelled);
+                    }
                     if control.is_paused() { return Ok(ParallelFileResult::Paused); }
                     continue;
                 }
@@ -1966,6 +1995,10 @@ where
                     let mut window_bytes = 0u64;
 
                     loop {
+                        let ctrl_notified = ctrl_w.notified();
+                        tokio::pin!(ctrl_notified);
+                        let _ = ctrl_notified.as_mut().enable();
+
                         if ctrl_w.is_cancelled()
                             || ctrl_w.is_paused()
                             || batch_abort_w.is_aborted()
@@ -1989,7 +2022,7 @@ where
                                     }
                                 }
                             }
-                            _ = ctrl_w.notified() => { break; }
+                            _ = &mut ctrl_notified => { break; }
                             _ = batch_abort_w.notified() => { break; }
                             _ = local_abort_w.notified() => { break; }
                         };
@@ -2054,8 +2087,9 @@ where
                                         }
                                         let now_ms = file_started.elapsed().as_millis() as u64;
                                         let prev_ms = last_flush_w.load(Ordering::Relaxed);
-                                        if now_ms.saturating_sub(prev_ms)
-                                            >= SEG_CHECKPOINT_THROTTLE_MS
+                                        if !ctrl_w.is_cancelled()
+                                            && now_ms.saturating_sub(prev_ms)
+                                                >= SEG_CHECKPOINT_THROTTLE_MS
                                             && last_flush_w
                                                 .compare_exchange(
                                                     prev_ms,
@@ -2073,7 +2107,9 @@ where
                                                     updated_at: Utc::now().to_rfc3339(),
                                                 };
                                                 drop(q);
-                                                write_seg_checkpoint(seg_path, &snap);
+                                                if !ctrl_w.is_cancelled() {
+                                                    write_seg_checkpoint(seg_path, &snap);
+                                                }
                                             }
                                         }
                                         bytes_since_seg_save = 0;
@@ -2222,8 +2258,15 @@ where
 
     join_all(worker_futs).await;
 
-    let _ = shared_file.sync_data();
+    if !control.is_cancelled() {
+        let _ = shared_file.sync_data();
+    }
     drop(shared_file);
+
+    if control.is_cancelled() {
+        cleanup_cancelled_partial_files(part_path, Some(seg_path), Some(&meta_path));
+        return Ok(ParallelFileResult::Cancelled);
+    }
 
     let save_current_seg_state = || {
         if let Ok(q) = queue.lock() {
@@ -2237,10 +2280,6 @@ where
         }
     };
 
-    if control.is_cancelled() {
-        save_current_seg_state();
-        return Ok(ParallelFileResult::Cancelled);
-    }
     if control.is_paused() {
         save_current_seg_state();
         return Ok(ParallelFileResult::Paused);
@@ -2299,6 +2338,7 @@ where
     RefTokFut: Future<Output = AppResult<String>>,
 {
     let meta_path = meta_path_for(final_path);
+    let seg_path = seg_path_for(final_path);
     let mut token: Option<String> = pre_opened.as_ref().map(|(_, t)| t.clone());
     let mut refreshed_on_401 = false;
     let mut candidate_idx: usize = 0;
@@ -2328,6 +2368,7 @@ where
 
     loop {
         if control.is_cancelled() {
+            cleanup_cancelled_partial_files(part_path, Some(&seg_path), Some(&meta_path));
             return Ok(LinearFileResult::Cancelled);
         }
         if control.is_paused() {
@@ -2405,7 +2446,10 @@ where
             let response_res = tokio::select! {
                 res = req.send() => res,
                 _ = control.notified() => {
-                    if control.is_cancelled() { return Ok(LinearFileResult::Cancelled); }
+                    if control.is_cancelled() {
+                        cleanup_cancelled_partial_files(part_path, Some(&seg_path), Some(&meta_path));
+                        return Ok(LinearFileResult::Cancelled);
+                    }
                     if control.is_paused() { return Ok(LinearFileResult::Paused); }
                     continue;
                 }
@@ -2434,7 +2478,10 @@ where
                     tokio::select! {
                         _ = tokio::time::sleep(backoff) => {}
                         _ = control.notified() => {
-                            if control.is_cancelled() { return Ok(LinearFileResult::Cancelled); }
+                            if control.is_cancelled() {
+                                cleanup_cancelled_partial_files(part_path, Some(&seg_path), Some(&meta_path));
+                                return Ok(LinearFileResult::Cancelled);
+                            }
                             if control.is_paused() { return Ok(LinearFileResult::Paused); }
                         }
                         _ = abort.notified() => {
@@ -2498,7 +2545,10 @@ where
             tokio::select! {
                 _ = tokio::time::sleep(backoff) => {}
                 _ = control.notified() => {
-                    if control.is_cancelled() { return Ok(LinearFileResult::Cancelled); }
+                    if control.is_cancelled() {
+                        cleanup_cancelled_partial_files(part_path, Some(&seg_path), Some(&meta_path));
+                        return Ok(LinearFileResult::Cancelled);
+                    }
                     if control.is_paused() { return Ok(LinearFileResult::Paused); }
                 }
                 _ = abort.notified() => {
@@ -2543,20 +2593,13 @@ where
         let mut stream_err: Option<reqwest::Error> = None;
 
         loop {
+            let ctrl_notified = control.notified();
+            tokio::pin!(ctrl_notified);
+            let _ = ctrl_notified.as_mut().enable();
+
             if control.is_cancelled() {
-                let _ = file.flush();
-                write_checkpoint(
-                    &meta_path,
-                    &DownloadCheckpoint {
-                        fs_id: spec.fs_id,
-                        filename: spec.filename.clone(),
-                        total_size: spec.size,
-                        downloaded_bytes: current_offset,
-                        expected_md5: spec.md5.clone(),
-                        etag: etag.clone(),
-                        updated_at: Utc::now().to_rfc3339(),
-                    },
-                );
+                drop(file);
+                cleanup_cancelled_partial_files(part_path, Some(&seg_path), Some(&meta_path));
                 return Ok(LinearFileResult::Cancelled);
             }
             if control.is_paused() {
@@ -2594,7 +2637,12 @@ where
 
             let next_chunk = tokio::select! {
                 c = response.chunk() => c,
-                _ = control.notified() => {
+                _ = &mut ctrl_notified => {
+                    if control.is_cancelled() {
+                        drop(file);
+                        cleanup_cancelled_partial_files(part_path, Some(&seg_path), Some(&meta_path));
+                        return Ok(LinearFileResult::Cancelled);
+                    }
                     let _ = file.flush();
                     write_checkpoint(
                         &meta_path,
@@ -2608,7 +2656,6 @@ where
                             updated_at: Utc::now().to_rfc3339(),
                         },
                     );
-                    if control.is_cancelled() { return Ok(LinearFileResult::Cancelled); }
                     if control.is_paused() { return Ok(LinearFileResult::Paused); }
                     continue;
                 }
@@ -2642,7 +2689,7 @@ where
                         first_byte_notify.notify_one();
                     }
 
-                    if bytes_since_checkpoint >= CHECKPOINT_FLUSH_BYTES {
+                    if bytes_since_checkpoint >= CHECKPOINT_FLUSH_BYTES && !control.is_cancelled() {
                         let _ = file.flush();
                         write_checkpoint(
                             &meta_path,
@@ -2665,6 +2712,12 @@ where
                     break;
                 }
             }
+        }
+
+        if control.is_cancelled() {
+            drop(file);
+            cleanup_cancelled_partial_files(part_path, Some(&seg_path), Some(&meta_path));
+            return Ok(LinearFileResult::Cancelled);
         }
 
         let _ = file.flush();
@@ -2697,7 +2750,10 @@ where
             tokio::select! {
                 _ = tokio::time::sleep(backoff) => {}
                 _ = control.notified() => {
-                    if control.is_cancelled() { return Ok(LinearFileResult::Cancelled); }
+                    if control.is_cancelled() {
+                        cleanup_cancelled_partial_files(part_path, Some(&seg_path), Some(&meta_path));
+                        return Ok(LinearFileResult::Cancelled);
+                    }
                     if control.is_paused() { return Ok(LinearFileResult::Paused); }
                 }
                 _ = abort.notified() => {
@@ -2735,5 +2791,345 @@ where
                 continue;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_stalled_chunk_server(
+        total_len: usize,
+        initial_chunk_len: usize,
+        support_range: bool,
+    ) -> (SocketAddr, Arc<Notify>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(Notify::new());
+        let shutdown_srv = Arc::clone(&shutdown);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    res = listener.accept() => res,
+                    _ = shutdown_srv.notified() => break,
+                };
+                let Ok((mut sock, _)) = accepted else {
+                    break;
+                };
+                let shutdown_conn = Arc::clone(&shutdown_srv);
+                tokio::spawn(async move {
+                    let mut req_buf = vec![0u8; 4096];
+                    let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                    let mut start: usize = 0;
+                    let mut end: usize = total_len.saturating_sub(1);
+                    let mut has_range = false;
+
+                    if support_range {
+                        for line in req_str.lines() {
+                            if let Some(rest) = line
+                                .strip_prefix("Range: bytes=")
+                                .or_else(|| line.strip_prefix("range: bytes="))
+                            {
+                                let parts: Vec<&str> = rest.trim().split('-').collect();
+                                if let Some(s_ok) =
+                                    parts.first().and_then(|s| s.parse::<usize>().ok())
+                                {
+                                    start = s_ok.min(total_len.saturating_sub(1));
+                                    has_range = true;
+                                }
+                                if let Some(e_ok) = parts
+                                    .get(1)
+                                    .filter(|e| !e.is_empty())
+                                    .and_then(|e| e.parse::<usize>().ok())
+                                {
+                                    end = e_ok.min(total_len.saturating_sub(1));
+                                }
+                            }
+                        }
+                    }
+
+                    let advertised_len = if has_range {
+                        end.saturating_sub(start).saturating_add(1)
+                    } else {
+                        total_len
+                    };
+                    let hdr = if has_range {
+                        format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                            advertised_len, start, end, total_len
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            total_len
+                        )
+                    };
+                    let send_len = initial_chunk_len.min(advertised_len.saturating_sub(1)).max(1);
+                    let chunk = vec![0x5Au8; send_len];
+                    if sock.write_all(hdr.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if sock.write_all(&chunk).await.is_err() {
+                        return;
+                    }
+                    let _ = sock.flush().await;
+
+                    tokio::select! {
+                        _ = shutdown_conn.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                    }
+                });
+            }
+        });
+
+        (addr, shutdown, handle)
+    }
+
+    #[tokio::test]
+    async fn cancelled_download_deletes_part_and_checkpoint_files() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Direct helper verification across `.part`, `.part.seg.json`, and `.part.json`.
+        let helper_part = tmp.path().join("direct.flac.part");
+        let helper_seg = tmp.path().join("direct.flac.part.seg.json");
+        let helper_meta = tmp.path().join("direct.flac.part.json");
+        fs::write(&helper_part, b"partial-data").unwrap();
+        fs::write(&helper_seg, b"{}").unwrap();
+        fs::write(&helper_meta, b"{}").unwrap();
+        cleanup_cancelled_partial_files(&helper_part, Some(&helper_seg), Some(&helper_meta));
+        assert!(!helper_part.exists());
+        assert!(!helper_seg.exists());
+        assert!(!helper_meta.exists());
+
+        let client = Client::builder().no_proxy().build().unwrap();
+
+        // 2. Parallel download (>= 4 MiB): Cancel removes `.part` + `.seg.json` + `.meta.json`,
+        //    while Pause preserves `.part` + `.seg.json` for resume.
+        let parallel_size: usize = 5 * 1024 * 1024;
+        let (p_addr, p_shutdown, p_srv) =
+            spawn_stalled_chunk_server(parallel_size, 32 * 1024, true).await;
+
+        let p_cancel_dir = tmp.path().join("parallel_cancel");
+        fs::create_dir_all(&p_cancel_dir).unwrap();
+        let p_cancel_final = p_cancel_dir.join("album_parallel.7z");
+        let p_cancel_part = part_path_for(&p_cancel_final);
+        let p_cancel_seg = seg_path_for(&p_cancel_final);
+        let p_cancel_meta = meta_path_for(&p_cancel_final);
+        // Pre-seed stale checkpoint files to verify cancellation purges them without resurrection.
+        fs::write(&p_cancel_seg, b"{}").unwrap();
+        fs::write(&p_cancel_meta, b"{}").unwrap();
+
+        let p_cancel_spec = DownloadFileSpec {
+            fs_id: 1001,
+            filename: "album_parallel.7z".to_string(),
+            relative_path: "album_parallel.7z".to_string(),
+            dlink: format!("http://{p_addr}/parallel"),
+            size: parallel_size as u64,
+            md5: None,
+            candidate_urls: Vec::new(),
+        };
+        let p_cancel_ctrl = Arc::new(TaskControl::new());
+        let p_cancel_ctrl_cb = Arc::clone(&p_cancel_ctrl);
+        let mut p_cancel_triggered = false;
+
+        let p_cancel_outcome = download_files_resumable(
+            &client,
+            &p_cancel_dir,
+            &[p_cancel_spec],
+            p_cancel_ctrl,
+            || async { Ok("tok".to_string()) },
+            || async { Ok("tok".to_string()) },
+            |prog| {
+                if prog.downloaded_bytes > 0 && !p_cancel_triggered {
+                    p_cancel_triggered = true;
+                    p_cancel_ctrl_cb.cancel();
+                }
+            },
+        )
+        .await
+        .expect("cancelled parallel download must return Ok(Cancelled)");
+
+        assert_eq!(p_cancel_outcome, DownloadOutcome::Cancelled);
+        assert!(p_cancel_triggered, "must cancel after receiving live bytes");
+        assert!(
+            !p_cancel_part.exists(),
+            "parallel cancel must delete .part file"
+        );
+        assert!(
+            !p_cancel_seg.exists(),
+            "parallel cancel must not resurrect or retain .seg.json checkpoint"
+        );
+        assert!(
+            !p_cancel_meta.exists(),
+            "parallel cancel must delete .meta.json checkpoint"
+        );
+
+        let p_pause_dir = tmp.path().join("parallel_pause");
+        fs::create_dir_all(&p_pause_dir).unwrap();
+        let p_pause_final = p_pause_dir.join("album_parallel_pause.7z");
+        let p_pause_part = part_path_for(&p_pause_final);
+        let p_pause_seg = seg_path_for(&p_pause_final);
+
+        let p_pause_spec = DownloadFileSpec {
+            fs_id: 1002,
+            filename: "album_parallel_pause.7z".to_string(),
+            relative_path: "album_parallel_pause.7z".to_string(),
+            dlink: format!("http://{p_addr}/parallel_pause"),
+            size: parallel_size as u64,
+            md5: None,
+            candidate_urls: Vec::new(),
+        };
+        let p_pause_ctrl = Arc::new(TaskControl::new());
+        let p_pause_ctrl_cb = Arc::clone(&p_pause_ctrl);
+        let mut p_pause_triggered = false;
+
+        let p_pause_outcome = download_files_resumable(
+            &client,
+            &p_pause_dir,
+            &[p_pause_spec],
+            p_pause_ctrl,
+            || async { Ok("tok".to_string()) },
+            || async { Ok("tok".to_string()) },
+            |prog| {
+                if prog.downloaded_bytes > 0 && !p_pause_triggered {
+                    p_pause_triggered = true;
+                    p_pause_ctrl_cb.pause();
+                }
+            },
+        )
+        .await
+        .expect("paused parallel download must return Ok(Paused)");
+
+        assert_eq!(p_pause_outcome, DownloadOutcome::Paused);
+        assert!(p_pause_triggered, "must pause after receiving live bytes");
+        assert!(
+            p_pause_part.is_file(),
+            "parallel pause must preserve .part file for resume"
+        );
+        assert!(
+            p_pause_seg.is_file(),
+            "parallel pause must persist .seg.json checkpoint for resume"
+        );
+
+        p_shutdown.notify_waiters();
+        p_srv.abort();
+
+        // 3. Linear download (< 4 MiB): Cancel removes `.part` + `.seg.json` + `.meta.json`,
+        //    while Pause preserves `.part` + `.meta.json` for resume.
+        let linear_size: usize = 256 * 1024;
+        let (l_addr, l_shutdown, l_srv) =
+            spawn_stalled_chunk_server(linear_size, 32 * 1024, false).await;
+
+        let l_cancel_dir = tmp.path().join("linear_cancel");
+        fs::create_dir_all(&l_cancel_dir).unwrap();
+        let l_cancel_final = l_cancel_dir.join("track_linear.flac");
+        let l_cancel_part = part_path_for(&l_cancel_final);
+        let l_cancel_seg = seg_path_for(&l_cancel_final);
+        let l_cancel_meta = meta_path_for(&l_cancel_final);
+        fs::write(&l_cancel_seg, b"{}").unwrap();
+        fs::write(&l_cancel_meta, b"{}").unwrap();
+
+        let l_cancel_spec = DownloadFileSpec {
+            fs_id: 2001,
+            filename: "track_linear.flac".to_string(),
+            relative_path: "track_linear.flac".to_string(),
+            dlink: format!("http://{l_addr}/linear"),
+            size: linear_size as u64,
+            md5: None,
+            candidate_urls: Vec::new(),
+        };
+        let l_cancel_ctrl = Arc::new(TaskControl::new());
+        let l_cancel_ctrl_cb = Arc::clone(&l_cancel_ctrl);
+        let mut l_cancel_triggered = false;
+
+        let l_cancel_outcome = download_files_resumable(
+            &client,
+            &l_cancel_dir,
+            &[l_cancel_spec],
+            l_cancel_ctrl,
+            || async { Ok("tok".to_string()) },
+            || async { Ok("tok".to_string()) },
+            |prog| {
+                if prog.downloaded_bytes > 0 && !l_cancel_triggered {
+                    l_cancel_triggered = true;
+                    l_cancel_ctrl_cb.cancel();
+                }
+            },
+        )
+        .await
+        .expect("cancelled linear download must return Ok(Cancelled)");
+
+        assert_eq!(l_cancel_outcome, DownloadOutcome::Cancelled);
+        assert!(l_cancel_triggered, "must cancel after receiving live bytes");
+        assert!(
+            !l_cancel_part.exists(),
+            "linear cancel must delete .part file"
+        );
+        assert!(
+            !l_cancel_seg.exists(),
+            "linear cancel must delete .seg.json file"
+        );
+        assert!(
+            !l_cancel_meta.exists(),
+            "linear cancel must not write or retain .meta.json checkpoint"
+        );
+
+        let l_pause_dir = tmp.path().join("linear_pause");
+        fs::create_dir_all(&l_pause_dir).unwrap();
+        let l_pause_final = l_pause_dir.join("track_linear_pause.flac");
+        let l_pause_part = part_path_for(&l_pause_final);
+        let l_pause_meta = meta_path_for(&l_pause_final);
+
+        let l_pause_spec = DownloadFileSpec {
+            fs_id: 2002,
+            filename: "track_linear_pause.flac".to_string(),
+            relative_path: "track_linear_pause.flac".to_string(),
+            dlink: format!("http://{l_addr}/linear_pause"),
+            size: linear_size as u64,
+            md5: None,
+            candidate_urls: Vec::new(),
+        };
+        let l_pause_ctrl = Arc::new(TaskControl::new());
+        let l_pause_ctrl_cb = Arc::clone(&l_pause_ctrl);
+        let mut l_pause_triggered = false;
+
+        let l_pause_outcome = download_files_resumable(
+            &client,
+            &l_pause_dir,
+            &[l_pause_spec],
+            l_pause_ctrl,
+            || async { Ok("tok".to_string()) },
+            || async { Ok("tok".to_string()) },
+            |prog| {
+                if prog.downloaded_bytes > 0 && !l_pause_triggered {
+                    l_pause_triggered = true;
+                    l_pause_ctrl_cb.pause();
+                }
+            },
+        )
+        .await
+        .expect("paused linear download must return Ok(Paused)");
+
+        assert_eq!(l_pause_outcome, DownloadOutcome::Paused);
+        assert!(l_pause_triggered, "must pause after receiving live bytes");
+        assert!(
+            l_pause_part.is_file(),
+            "linear pause must preserve .part file for resume"
+        );
+        assert!(
+            l_pause_meta.is_file(),
+            "linear pause must persist .meta.json checkpoint for resume"
+        );
+
+        l_shutdown.notify_waiters();
+        l_srv.abort();
     }
 }

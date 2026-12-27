@@ -744,7 +744,7 @@ export const App: React.FC = () => {
 
       {/* Drag-and-Drop Local Folder Import Overlay */}
       {isDragOver && (
-        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-[#0C0D10]/80 backdrop-blur-sm">
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-[#0C0D10]/90">
           <div className="rounded-2xl bg-[#121419] border border-[#D4A853]/40 px-10 py-8 flex flex-col items-center gap-3 shadow-popover">
             <div className="w-11 h-11 rounded-xl bg-[#D4A853]/12 border border-[#D4A853]/25 flex items-center justify-center text-[#D4A853]">
               <FolderDown className="w-5 h-5" />
@@ -769,14 +769,14 @@ export const App: React.FC = () => {
           {toasts.map((toast) => (
             <div
               key={toast.id}
-              className={`pointer-events-auto rounded-xl px-3.5 py-3 backdrop-blur-xl border shadow-popover flex items-start gap-2.5 transition-all ${
+              className={`pointer-events-auto rounded-xl px-3.5 py-3 border shadow-popover flex items-start gap-2.5 transition-all ${
                 toast.tone === 'success'
-                  ? 'bg-[#121815]/95 border-emerald-500/30 text-emerald-100'
+                  ? 'bg-[#121815] border-emerald-500/30 text-emerald-100'
                   : toast.tone === 'warning'
-                    ? 'bg-[#1A1610]/95 border-amber-500/35 text-amber-100'
+                    ? 'bg-[#1A1610] border-amber-500/35 text-amber-100'
                     : toast.tone === 'error'
-                      ? 'bg-[#1B1215]/95 border-rose-500/35 text-rose-100'
-                      : 'bg-[#161920]/95 border-white/[0.12] text-[#ECEEF2]'
+                      ? 'bg-[#1B1215] border-rose-500/35 text-rose-100'
+                      : 'bg-[#161920] border-white/[0.12] text-[#ECEEF2]'
               }`}
             >
               <div className="shrink-0 mt-0.5">

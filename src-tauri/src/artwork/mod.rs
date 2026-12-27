@@ -1,4 +1,5 @@
 pub mod optical_cover;
+pub mod thumb_cache;
 pub mod world_cover;
 
 pub use world_cover::{
@@ -1124,6 +1125,8 @@ impl ArtworkService {
             now
         };
         let cover_path_str = saved_path.to_string_lossy().into_owned();
+        let cover_thumb_path =
+            thumb_cache::resolve_or_generate_thumb_320_blocking(Some(&cover_path_str));
         self.db
             .update_local_album_cover(album_id, Some(&cover_path_str), updated_at)?;
         let _ = self
@@ -1133,6 +1136,7 @@ impl ArtworkService {
         let result = AlbumCoverUpdateResult {
             album_id: album_id.to_string(),
             cover_path: Some(cover_path_str),
+            cover_thumb_path,
             cover_updated_at: updated_at,
             written_to_folder,
             embedded_tracks_updated,
@@ -1247,9 +1251,14 @@ impl ArtworkService {
                                 "matched",
                                 Some("folder"),
                             );
+                            let cover_thumb_path =
+                                thumb_cache::resolve_or_generate_thumb_320_blocking(Some(
+                                    &cover_str,
+                                ));
                             svc.emit_cover_updated(&AlbumCoverUpdateResult {
                                 album_id: album.id.clone(),
                                 cover_path: Some(cover_str),
+                                cover_thumb_path,
                                 cover_updated_at: updated_at,
                                 written_to_folder: true,
                                 embedded_tracks_updated: 0,

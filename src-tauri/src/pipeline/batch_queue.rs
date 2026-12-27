@@ -1,8 +1,7 @@
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -65,55 +64,85 @@ pub struct LocalSpecMatchResult {
     pub local_spec_score: u32,
 }
 
-static RE_DSD_TIER: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(?:^|[^a-z0-9])dsd\s*[-_/]?\s*(1024|512|256|128|64)(?:$|[^0-9])")
-        .expect("valid RE_DSD_TIER regex")
-});
+fn re_dsd_tier() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^a-z0-9])dsd\s*[-_/]?\s*(1024|512|256|128|64)(?:$|[^0-9])").ok()
+    })
+    .as_ref()
+}
 
-static RE_DSD_MHZ: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(
-        r"(?i)(?:^|[^0-9.])(24\.5\d*|22\.5\d*|22\.6\d*|12\.2\d*|11\.2\d*|11\.3\d*|6\.1\d*|5\.6\d*|3\.0\d*|2\.8\d*)\s*mhz(?:$|[^a-z0-9])",
-    )
-    .expect("valid RE_DSD_MHZ regex")
-});
+fn re_dsd_mhz() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:^|[^0-9.])(24\.5\d*|22\.5\d*|22\.6\d*|12\.2\d*|11\.2\d*|11\.3\d*|6\.1\d*|5\.6\d*|3\.0\d*|2\.8\d*)\s*mhz(?:$|[^a-z0-9])",
+        )
+        .ok()
+    })
+    .as_ref()
+}
 
-static RE_BIT_RATE_PAIR: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(
-        r"(?i)(?:^|[^0-9])(32|24|16)\s*(?:bit|位)?\s*[-_/]\s*(768|705\.6|384|352\.8|192|176\.4|96|88\.2|48|44\.1|44)(?:\s*k(?:hz)?)?(?:$|[^0-9.])",
-    )
-    .expect("valid RE_BIT_RATE_PAIR regex")
-});
+fn re_bit_rate_pair() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:^|[^0-9])(32|24|16)\s*(?:bit|位)?\s*[-_/]\s*(768|705\.6|384|352\.8|192|176\.4|96|88\.2|48|44\.1|44)(?:\s*k(?:hz)?)?(?:$|[^0-9.])",
+        )
+        .ok()
+    })
+    .as_ref()
+}
 
-static RE_BIT_RATE_SPACE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(
-        r"(?i)(?:^|[^0-9])(32|24|16)\s+(768|705\.6|384|352\.8|192|176\.4|96|88\.2|48|44\.1)(?:$|[^0-9.])",
-    )
-    .expect("valid RE_BIT_RATE_SPACE regex")
-});
+fn re_bit_rate_space() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:^|[^0-9])(32|24|16)\s+(768|705\.6|384|352\.8|192|176\.4|96|88\.2|48|44\.1)(?:$|[^0-9.])",
+        )
+        .ok()
+    })
+    .as_ref()
+}
 
-static RE_BITS_EXPLICIT: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(?:^|[^0-9])(32|24|16|1)\s*[-]?\s*(?:bit|位)(?:$|[^a-z0-9])")
-        .expect("valid RE_BITS_EXPLICIT regex")
-});
+fn re_bits_explicit() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^0-9])(32|24|16|1)\s*[-]?\s*(?:bit|位)(?:$|[^a-z0-9])").ok()
+    })
+    .as_ref()
+}
 
-static RE_KHZ_RATE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(
-        r"(?i)(?:^|[^0-9.])(768|705\.6|384|352\.8|192|176\.4|96|88\.2|48|44\.1)\s*k(?:hz)?(?:$|[^a-z0-9])",
-    )
-    .expect("valid RE_KHZ_RATE regex")
-});
+fn re_khz_rate() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:^|[^0-9.])(768|705\.6|384|352\.8|192|176\.4|96|88\.2|48|44\.1)\s*k(?:hz)?(?:$|[^a-z0-9])",
+        )
+        .ok()
+    })
+    .as_ref()
+}
 
-static RE_HZ_RATE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(
-        r"(?i)(?:^|[^0-9])(768000|705600|384000|352800|192000|176400|96000|88200|48000|44100)(?:\s*hz)?(?:$|[^0-9])",
-    )
-    .expect("valid RE_HZ_RATE regex")
-});
+fn re_hz_rate() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:^|[^0-9])(768000|705600|384000|352800|192000|176400|96000|88200|48000|44100)(?:\s*hz)?(?:$|[^0-9])",
+        )
+        .ok()
+    })
+    .as_ref()
+}
 
-static RE_KBPS: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(?:^|[^0-9])(?:\d{2,4}\s*kbps|(?:320|256|192|128)\s*k)(?:$|[^a-z0-9])")
-        .expect("valid RE_KBPS regex")
-});
+fn re_kbps() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^0-9])(?:\d{2,4}\s*kbps|(?:320|256|192|128)\s*k)(?:$|[^a-z0-9])")
+            .ok()
+    })
+    .as_ref()
+}
 
 /// Normalize an album title for cross-catalog / local-library matching.
 ///
@@ -598,14 +627,14 @@ fn is_edition_or_spec_tag(inner: &str) -> bool {
     }
 
     // Audio resolution / rate / DSD patterns.
-    if RE_DSD_TIER.is_match(&lower)
-        || RE_DSD_MHZ.is_match(&lower)
-        || RE_BIT_RATE_PAIR.is_match(&lower)
-        || RE_BIT_RATE_SPACE.is_match(&lower)
-        || RE_BITS_EXPLICIT.is_match(&lower)
-        || RE_KHZ_RATE.is_match(&lower)
-        || RE_HZ_RATE.is_match(&lower)
-        || RE_KBPS.is_match(&lower)
+    if re_dsd_tier().is_some_and(|re| re.is_match(&lower))
+        || re_dsd_mhz().is_some_and(|re| re.is_match(&lower))
+        || re_bit_rate_pair().is_some_and(|re| re.is_match(&lower))
+        || re_bit_rate_space().is_some_and(|re| re.is_match(&lower))
+        || re_bits_explicit().is_some_and(|re| re.is_match(&lower))
+        || re_khz_rate().is_some_and(|re| re.is_match(&lower))
+        || re_hz_rate().is_some_and(|re| re.is_match(&lower))
+        || re_kbps().is_some_and(|re| re.is_match(&lower))
     {
         return true;
     }
@@ -797,7 +826,7 @@ fn detect_dsd_score(
     sample_rate: u32,
     bit_depth: u16,
 ) -> Option<u32> {
-    if let Some(cap) = RE_DSD_TIER.captures(lower) {
+    if let Some(cap) = re_dsd_tier().and_then(|re| re.captures(lower)) {
         if let Some(tier) = cap.get(1).map(|m| m.as_str()) {
             return Some(match tier {
                 "1024" => 980,
@@ -821,7 +850,7 @@ fn detect_dsd_score(
     }
 
     if badge_mentions_dsd {
-        if let Some(cap) = RE_DSD_MHZ.captures(lower) {
+        if let Some(cap) = re_dsd_mhz().and_then(|re| re.captures(lower)) {
             if let Some(mhz_str) = cap.get(1).map(|m| m.as_str()) {
                 if let Ok(mhz) = mhz_str.parse::<f64>() {
                     return Some(if mhz >= 20.0 {
@@ -873,9 +902,9 @@ fn parse_khz_token_to_hz(token: &str) -> u32 {
 }
 
 fn parse_pcm_spec_from_badge(lower: &str, tokens: &[&str]) -> (u16, u32) {
-    if let Some(cap) = RE_BIT_RATE_PAIR
-        .captures(lower)
-        .or_else(|| RE_BIT_RATE_SPACE.captures(lower))
+    if let Some(cap) = re_bit_rate_pair()
+        .and_then(|re| re.captures(lower))
+        .or_else(|| re_bit_rate_space().and_then(|re| re.captures(lower)))
     {
         let bits = cap
             .get(1)
@@ -890,21 +919,21 @@ fn parse_pcm_spec_from_badge(lower: &str, tokens: &[&str]) -> (u16, u32) {
         }
     }
 
-    let mut bits = RE_BITS_EXPLICIT
-        .captures(lower)
+    let mut bits = re_bits_explicit()
+        .and_then(|re| re.captures(lower))
         .and_then(|cap| cap.get(1))
         .and_then(|m| m.as_str().parse::<u16>().ok())
         .unwrap_or(0);
 
-    let mut rate = RE_KHZ_RATE
-        .captures(lower)
+    let mut rate = re_khz_rate()
+        .and_then(|re| re.captures(lower))
         .and_then(|cap| cap.get(1))
         .map(|m| parse_khz_token_to_hz(m.as_str()))
         .unwrap_or(0);
 
     if rate == 0 {
-        rate = RE_HZ_RATE
-            .captures(lower)
+        rate = re_hz_rate()
+            .and_then(|re| re.captures(lower))
             .and_then(|cap| cap.get(1))
             .and_then(|m| m.as_str().parse::<u32>().ok())
             .unwrap_or(0);

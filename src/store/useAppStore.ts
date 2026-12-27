@@ -282,6 +282,142 @@ function progressFromPlayback(state: PlaybackState): PlaybackProgressEvent {
   };
 }
 
+export function mergeIncomingPlaybackState(
+  prev: PlaybackState,
+  next: PlaybackState,
+): { merged: PlaybackState; needsFullQueueHydration: boolean } {
+  const nextRev = next.queueRevision ?? 0;
+  const prevRev = prev.queueRevision ?? 0;
+
+  if (next.queueOmitted === true) {
+    const expectedTotal =
+      typeof next.queueTotal === 'number' && Number.isFinite(next.queueTotal)
+        ? Math.max(0, next.queueTotal)
+        : 0;
+    if (expectedTotal === 0) {
+      return {
+        merged: {
+          ...next,
+          queue: prev.queue.length === 0 ? prev.queue : [],
+          queueTotal: 0,
+          queueOmitted: false,
+        },
+        needsFullQueueHydration: false,
+      };
+    }
+    if (
+      prev.queue.length === expectedTotal &&
+      (nextRev === 0 || prevRev === nextRev)
+    ) {
+      return {
+        merged: {
+          ...next,
+          queue: prev.queue,
+          queueTotal: expectedTotal,
+          queueRevision: nextRev || prevRev,
+          queueOmitted: false,
+        },
+        needsFullQueueHydration: false,
+      };
+    }
+    return {
+      merged: {
+        ...next,
+        queue: prev.queue,
+        queueTotal: expectedTotal,
+        queueRevision: prevRev,
+        queueOmitted: false,
+      },
+      needsFullQueueHydration: true,
+    };
+  }
+
+  const nextQueue = Array.isArray(next.queue) ? next.queue : [];
+  if (
+    nextRev > 0 &&
+    nextRev === prevRev &&
+    nextQueue.length === prev.queue.length &&
+    prev.queue.length > 0
+  ) {
+    return {
+      merged: {
+        ...next,
+        queue: prev.queue,
+        queueTotal: prev.queue.length,
+        queueOmitted: false,
+      },
+      needsFullQueueHydration: false,
+    };
+  }
+
+  return {
+    merged: {
+      ...next,
+      queue: nextQueue,
+      queueTotal: nextQueue.length,
+      queueOmitted: false,
+    },
+    needsFullQueueHydration: false,
+  };
+}
+
+let fullQueueHydrationInFlight = false;
+
+function applyIncomingPlaybackState(
+  next: PlaybackState,
+  _get: () => AppStoreState,
+  set: (
+    partial:
+      | Partial<AppStoreState>
+      | ((state: AppStoreState) => Partial<AppStoreState>),
+  ) => void,
+  extra?:
+    | Partial<AppStoreState>
+    | ((state: AppStoreState, merged: PlaybackState) => Partial<AppStoreState>),
+): PlaybackState {
+  let mergedResult: PlaybackState = next;
+  let shouldHydrate = false;
+
+  set((s) => {
+    const { merged, needsFullQueueHydration } = mergeIncomingPlaybackState(
+      s.playback,
+      next,
+    );
+    mergedResult = merged;
+    shouldHydrate = needsFullQueueHydration;
+    const extraPatch =
+      typeof extra === 'function' ? extra(s, merged) : (extra ?? {});
+    return {
+      ...extraPatch,
+      playback: merged,
+      playbackProgress: progressFromPlayback(merged),
+    };
+  });
+
+  if (shouldHydrate && !fullQueueHydrationInFlight) {
+    fullQueueHydrationInFlight = true;
+    void tauriApi
+      .playerGetState()
+      .then((fullState) => {
+        set((s) => {
+          const { merged } = mergeIncomingPlaybackState(s.playback, fullState);
+          return {
+            playback: merged,
+            playbackProgress: progressFromPlayback(merged),
+          };
+        });
+      })
+      .catch(() => {
+        // Ignore fallback hydration errors; next event or explicit refresh will retry
+      })
+      .finally(() => {
+        fullQueueHydrationInFlight = false;
+      });
+  }
+
+  return mergedResult;
+}
+
 function isTaskEventUnchanged(prev: DownloadTask, next: DownloadTask): boolean {
   return (
     prev.stage === next.stage &&
@@ -703,6 +839,9 @@ const DEFAULT_PLAYBACK_STATE: PlaybackState = {
   channelGuardNote: null,
   queue: [],
   queueIndex: 0,
+  queueRevision: 0,
+  queueTotal: 0,
+  queueOmitted: false,
   bitrateKbps: 0,
   bitPerfectMode: true,
   dsdOutputMode: 'pcm',
@@ -819,6 +958,7 @@ interface AppStoreState {
   batchPurityProgress: BatchPurityProgressEvent | null;
   focusLibraryAlbumId: string | null;
   focusDapAlbumId: string | null;
+  pendingDapToolModal: 'dedup' | 'coverRematch' | null;
 
   // Downloads Pipeline
   tasks: DownloadTask[];
@@ -943,6 +1083,7 @@ interface AppStoreState {
   closeTagFilenameModal: () => void;
   setFocusLibraryAlbumId: (albumId: string | null) => void;
   setFocusDapAlbumId: (albumId: string | null) => void;
+  setPendingDapToolModal: (modal: 'dedup' | 'coverRematch' | null) => void;
   locateCurrentTrackAlbum: () => void;
 
   // Actions — Bootstrap
@@ -1352,6 +1493,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   batchPurityProgress: null,
   focusLibraryAlbumId: null,
   focusDapAlbumId: null,
+  pendingDapToolModal: null,
 
   tasks: [],
   tasksLoading: false,
@@ -1734,6 +1876,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   setFocusLibraryAlbumId: (albumId) => set({ focusLibraryAlbumId: albumId }),
   setFocusDapAlbumId: (albumId) => set({ focusDapAlbumId: albumId }),
+  setPendingDapToolModal: (modal) => set({ pendingDapToolModal: modal }),
 
   locateCurrentTrackAlbum: () => {
     const { playback } = get();
@@ -3718,12 +3861,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   handleLibraryCoverUpdated: (res) => {
+    const nextCoverThumb = res.coverThumbPath ?? res.coverPath;
     set((s) => {
       const nextLocalAlbums = s.localAlbums.map((album) =>
         album.id === res.albumId
           ? {
               ...album,
               coverPath: res.coverPath,
+              coverThumbPath: nextCoverThumb,
               coverUpdatedAt: res.coverUpdatedAt,
             }
           : album,
@@ -3736,12 +3881,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           [res.albumId]: s.albumTracksById[res.albumId].map((track) => ({
             ...track,
             coverPath: res.coverPath,
+            coverThumbPath: nextCoverThumb,
           })),
         };
       }
 
       const nextFavoriteTracks = s.favoriteTracks.map((track) =>
-        track.albumId === res.albumId ? { ...track, coverPath: res.coverPath } : track,
+        track.albumId === res.albumId
+          ? { ...track, coverPath: res.coverPath, coverThumbPath: nextCoverThumb }
+          : track,
       );
 
       const hasMatchingDapAlbum = s.dapSnapshot.albums.some((a) => a.id === res.albumId);
@@ -3753,6 +3901,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
                 ? {
                     ...album,
                     coverPath: res.coverPath,
+                    coverThumbPath: nextCoverThumb,
                     coverUpdatedAt: res.coverUpdatedAt,
                   }
                 : album,
@@ -3768,12 +3917,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
               ...s.playback,
               currentTrack:
                 currentTrackMatches && s.playback.currentTrack
-                  ? { ...s.playback.currentTrack, coverPath: res.coverPath }
+                  ? {
+                      ...s.playback.currentTrack,
+                      coverPath: res.coverPath,
+                      coverThumbPath: nextCoverThumb,
+                    }
                   : s.playback.currentTrack,
               queue: queueMatches
                 ? s.playback.queue.map((t) =>
                     matchesAlbumId(t.albumId, res.albumId)
-                      ? { ...t, coverPath: res.coverPath }
+                      ? { ...t, coverPath: res.coverPath, coverThumbPath: nextCoverThumb }
                       : t,
                   )
                 : s.playback.queue,
@@ -5196,10 +5349,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   playDapTrack: async (deviceId, trackId) => {
     get().clearAbPassageLoop();
     try {
-      const playback = await tauriApi.dapPlayTrack(deviceId, trackId);
-      set({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
+      const rawPlayback = await tauriApi.dapPlayTrack(deviceId, trackId);
+      const playback = applyIncomingPlaybackState(rawPlayback, get, set, {
         cloudStreamQueue: null,
       });
       syncWaveformForPlayback(playback, get, set);
@@ -5216,10 +5367,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   playDapAlbum: async (deviceId, albumId, startTrackId) => {
     get().clearAbPassageLoop();
     try {
-      const playback = await tauriApi.dapPlayAlbum(deviceId, albumId, startTrackId ?? null);
-      set({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
+      const rawPlayback = await tauriApi.dapPlayAlbum(deviceId, albumId, startTrackId ?? null);
+      const playback = applyIncomingPlaybackState(rawPlayback, get, set, {
         cloudStreamQueue: null,
       });
       syncWaveformForPlayback(playback, get, set);
@@ -5236,10 +5385,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   playDapQueue: async (deviceId, trackIds, startTrackId) => {
     get().clearAbPassageLoop();
     try {
-      const playback = await tauriApi.dapPlayQueue(deviceId, trackIds, startTrackId);
-      set({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
+      const rawPlayback = await tauriApi.dapPlayQueue(deviceId, trackIds, startTrackId);
+      const playback = applyIncomingPlaybackState(rawPlayback, get, set, {
         cloudStreamQueue: null,
       });
       syncWaveformForPlayback(playback, get, set);
@@ -5726,28 +5873,25 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       cloudStreamQueue,
       cloudStreamLoadingFsId,
     } = get();
-    set({
-      playback: next,
-      playbackProgress: progressFromPlayback(next),
-    });
-    syncWaveformForPlayback(next, get, set);
-    syncPlayStatsForPlayback(next, get);
-    syncBookmarksAndAbLoopForPlayback(next, get, set);
+    const merged = applyIncomingPlaybackState(next, get, set);
+    syncWaveformForPlayback(merged, get, set);
+    syncPlayStatsForPlayback(merged, get);
+    syncBookmarksAndAbLoopForPlayback(merged, get, set);
     const prevPos = Math.max(prev.positionSecs || 0, prevProg.positionSecs || 0);
     const prevDur = prevProg.durationSecs || prev.durationSecs || 0;
     const reachedCloudEof =
       Boolean(cloudStreamQueue && cloudStreamQueue.items.length > 1) &&
       cloudStreamLoadingFsId === null &&
-      next.loopMode !== 'one' &&
+      merged.loopMode !== 'one' &&
       (prev.isPlaying || prevProg.isPlaying) &&
       prev.isAudition &&
       Boolean(prev.auditionTrack?.isCloudStream) &&
       prevDur > 1 &&
       prevPos >= prevDur - 2.0 &&
-      !next.isPlaying &&
-      next.isAudition &&
-      next.positionSecs === 0 &&
-      next.auditionTrack?.fsId === prev.auditionTrack?.fsId;
+      !merged.isPlaying &&
+      merged.isAudition &&
+      merged.positionSecs === 0 &&
+      merged.auditionTrack?.fsId === prev.auditionTrack?.fsId;
     if (reachedCloudEof) {
       void get().nextTrack();
     }
@@ -5821,13 +5965,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   refreshPlayerState: async () => {
     try {
-      const playback = await tauriApi.playerGetState();
-      const cur = !playback.isAudition ? playback.currentTrack : null;
+      const rawPlayback = await tauriApi.playerGetState();
+      const cur = !rawPlayback.isAudition ? rawPlayback.currentTrack : null;
       lastPlayStatTrackId =
         cur && !cur.id.startsWith('dap::') && !cur.id.startsWith('optical::')
           ? cur.id
           : null;
-      set({ playback, playbackProgress: progressFromPlayback(playback) });
+      const playback = applyIncomingPlaybackState(rawPlayback, get, set);
       syncWaveformForPlayback(playback, get, set);
       syncBookmarksAndAbLoopForPlayback(playback, get, set);
     } catch {
@@ -5851,16 +5995,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setAudioDevice: async (deviceId) => {
     const normalized = deviceId || 'auto';
     try {
-      const playback = await tauriApi.playerSetDevice(normalized);
+      const rawPlayback = await tauriApi.playerSetDevice(normalized);
       const matchedName =
         normalized === 'auto'
           ? null
-          : playback.configuredDeviceName && playback.configuredDeviceName !== '系统默认'
-            ? playback.configuredDeviceName
+          : rawPlayback.configuredDeviceName && rawPlayback.configuredDeviceName !== '系统默认'
+            ? rawPlayback.configuredDeviceName
             : get().audioDevices.find((d) => d.id === normalized)?.name ?? null;
-      set({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
+      applyIncomingPlaybackState(rawPlayback, get, set, {
         dacCapabilities: null,
       });
       await get().updateSettings(
@@ -5878,8 +6020,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   setWasapiExclusive: async (exclusive) => {
     try {
-      const playback = await tauriApi.playerSetWasapiExclusive(exclusive);
-      set({ playback, playbackProgress: progressFromPlayback(playback) });
+      const rawPlayback = await tauriApi.playerSetWasapiExclusive(exclusive);
+      applyIncomingPlaybackState(rawPlayback, get, set);
       await get().updateSettings({ wasapiExclusive: exclusive }, { silent: true });
       get().pushToast({
         tone: 'success',
@@ -5896,10 +6038,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   setBitPerfectMode: async (enabled) => {
     try {
-      const playback = await tauriApi.playerSetBitPerfect(enabled);
-      set((s) => ({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
+      const rawPlayback = await tauriApi.playerSetBitPerfect(enabled);
+      applyIncomingPlaybackState(rawPlayback, get, set, (s) => ({
         settings: { ...s.settings, bitPerfectMode: enabled },
       }));
       await get().updateSettings({ bitPerfectMode: enabled }, { silent: true });
@@ -5918,15 +6058,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   setDsdOutputMode: async (mode) => {
     try {
-      const playback = await tauriApi.playerSetDsdMode(mode);
+      const rawPlayback = await tauriApi.playerSetDsdMode(mode);
       const resolvedMode =
-        playback.dsdOutputMode ||
+        rawPlayback.dsdOutputMode ||
         (mode.trim().toLowerCase() === 'native' || mode.trim().toLowerCase() === 'dop'
           ? 'native'
           : 'pcm');
-      set((s) => ({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
+      applyIncomingPlaybackState(rawPlayback, get, set, (s) => ({
         settings: { ...s.settings, dsdOutputMode: resolvedMode },
       }));
       get().pushToast({
@@ -5947,10 +6085,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   applyAudiophileSettings: async (opts) => {
     try {
-      const playback = await tauriApi.playerApplyAudiophileSettings(opts);
-      set((s) => ({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
+      const rawPlayback = await tauriApi.playerApplyAudiophileSettings(opts);
+      applyIncomingPlaybackState(rawPlayback, get, set, (s) => ({
         settings: {
           ...s.settings,
           autoSwitchUsbDac: opts.autoSwitchUsbDac,
@@ -5982,10 +6118,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   playAlbum: async (albumId, startTrackId) => {
     get().clearAbPassageLoop();
     try {
-      const playback = await tauriApi.playerPlayAlbum(albumId, startTrackId);
-      set({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
+      const rawPlayback = await tauriApi.playerPlayAlbum(albumId, startTrackId);
+      const playback = applyIncomingPlaybackState(rawPlayback, get, set, {
         cloudStreamQueue: null,
       });
       syncWaveformForPlayback(playback, get, set);
@@ -6003,10 +6137,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   playTrack: async (trackId, queueTrackIds) => {
     get().clearAbPassageLoop();
     try {
-      const playback = await tauriApi.playerPlayTrack(trackId, queueTrackIds ?? null);
-      set({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
+      const rawPlayback = await tauriApi.playerPlayTrack(trackId, queueTrackIds ?? null);
+      const playback = applyIncomingPlaybackState(rawPlayback, get, set, {
         cloudStreamQueue: null,
       });
       syncWaveformForPlayback(playback, get, set);
@@ -6024,10 +6156,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   playAudition: async (track) => {
     get().clearAbPassageLoop();
     try {
-      const playback = await tauriApi.playerPlayAudition(track);
-      set({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
+      const rawPlayback = await tauriApi.playerPlayAudition(track);
+      const playback = applyIncomingPlaybackState(rawPlayback, get, set, {
         cloudStreamQueue: null,
       });
       syncWaveformForPlayback(playback, get, set);
@@ -6050,7 +6180,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     get().clearAbPassageLoop();
     set({ cloudStreamLoadingFsId: req.fsId });
     try {
-      const playback = await tauriApi.playerPlayCloudTrack(req);
+      const rawPlayback = await tauriApi.playerPlayCloudTrack(req);
       const prevQueue = get().cloudStreamQueue;
       let items: CloudStreamQueueItem[];
       if (req.queue && req.queue.length > 0) {
@@ -6077,9 +6207,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         items,
         currentIndex: foundIdx >= 0 ? foundIdx : 0,
       };
-      set({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
+      const playback = applyIncomingPlaybackState(rawPlayback, get, set, {
         cloudStreamQueue: nextQueue,
       });
       syncWaveformForPlayback(playback, get, set);
@@ -6157,8 +6285,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   togglePlay: async () => {
     try {
-      const playback = await tauriApi.playerTogglePlay();
-      set({ playback, playbackProgress: progressFromPlayback(playback) });
+      const rawPlayback = await tauriApi.playerTogglePlay();
+      applyIncomingPlaybackState(rawPlayback, get, set);
       syncAbPassageLoopTimer(get);
     } catch (err) {
       get().pushToast({
@@ -6195,11 +6323,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       },
     }));
     try {
-      const nextPlayback = await tauriApi.playerSeek(clampedTarget);
-      set({
-        playback: nextPlayback,
-        playbackProgress: progressFromPlayback(nextPlayback),
-      });
+      const rawNextPlayback = await tauriApi.playerSeek(clampedTarget);
+      applyIncomingPlaybackState(rawNextPlayback, get, set);
       syncAbPassageLoopTimer(get);
     } catch {
       // ignore rapid scrub errors
@@ -6234,8 +6359,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       return;
     }
     try {
-      const playbackNext = await tauriApi.playerNext();
-      set({ playback: playbackNext, playbackProgress: progressFromPlayback(playbackNext) });
+      const rawPlaybackNext = await tauriApi.playerNext();
+      const playbackNext = applyIncomingPlaybackState(rawPlaybackNext, get, set);
       syncWaveformForPlayback(playbackNext, get, set);
       syncPlayStatsForPlayback(playbackNext, get);
       syncBookmarksAndAbLoopForPlayback(playbackNext, get, set);
@@ -6272,8 +6397,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       return;
     }
     try {
-      const playbackPrev = await tauriApi.playerPrev();
-      set({ playback: playbackPrev, playbackProgress: progressFromPlayback(playbackPrev) });
+      const rawPlaybackPrev = await tauriApi.playerPrev();
+      const playbackPrev = applyIncomingPlaybackState(rawPlaybackPrev, get, set);
       syncWaveformForPlayback(playbackPrev, get, set);
       syncPlayStatsForPlayback(playbackPrev, get);
       syncBookmarksAndAbLoopForPlayback(playbackPrev, get, set);
@@ -6286,8 +6411,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const clamped = Math.max(0, Math.min(100, Math.round(volume)));
     set((s) => ({ playback: { ...s.playback, volume: clamped } }));
     try {
-      const playback = await tauriApi.playerSetVolume(clamped);
-      set({ playback, playbackProgress: progressFromPlayback(playback) });
+      const rawPlayback = await tauriApi.playerSetVolume(clamped);
+      applyIncomingPlaybackState(rawPlayback, get, set);
     } catch {
       // ignore
     }
@@ -6296,8 +6421,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setMuted: async (muted) => {
     set((s) => ({ playback: { ...s.playback, muted } }));
     try {
-      const playback = await tauriApi.playerSetMuted(muted);
-      set({ playback, playbackProgress: progressFromPlayback(playback) });
+      const rawPlayback = await tauriApi.playerSetMuted(muted);
+      applyIncomingPlaybackState(rawPlayback, get, set);
     } catch {
       // ignore
     }
@@ -6308,8 +6433,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const next: LoopMode =
       current === 'list' ? 'one' : current === 'one' ? 'shuffle' : 'list';
     try {
-      const playback = await tauriApi.playerSetLoopMode(next);
-      set({ playback, playbackProgress: progressFromPlayback(playback) });
+      const rawPlayback = await tauriApi.playerSetLoopMode(next);
+      applyIncomingPlaybackState(rawPlayback, get, set);
     } catch {
       // ignore
     }
@@ -6319,12 +6444,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const { trackIds, tracks } = splitQueueInput(tracksOrIds);
     if (trackIds.length === 0) return;
     try {
-      const playback = await tauriApi.playerPlayNext(trackIds, tracks);
-      set({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
-        ...(playback.isAudition ? {} : { cloudStreamQueue: null }),
-      });
+      const rawPlayback = await tauriApi.playerPlayNext(trackIds, tracks);
+      const playback = applyIncomingPlaybackState(rawPlayback, get, set, (_s, merged) =>
+        merged.isAudition ? {} : { cloudStreamQueue: null },
+      );
       syncWaveformForPlayback(playback, get, set);
       syncPlayStatsForPlayback(playback, get);
       syncBookmarksAndAbLoopForPlayback(playback, get, set);
@@ -6346,12 +6469,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const { trackIds, tracks } = splitQueueInput(tracksOrIds);
     if (trackIds.length === 0) return;
     try {
-      const playback = await tauriApi.playerAppendQueue(trackIds, tracks);
-      set({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
-        ...(playback.isAudition ? {} : { cloudStreamQueue: null }),
-      });
+      const rawPlayback = await tauriApi.playerAppendQueue(trackIds, tracks);
+      const playback = applyIncomingPlaybackState(rawPlayback, get, set, (_s, merged) =>
+        merged.isAudition ? {} : { cloudStreamQueue: null },
+      );
       syncWaveformForPlayback(playback, get, set);
       syncPlayStatsForPlayback(playback, get);
       syncBookmarksAndAbLoopForPlayback(playback, get, set);
@@ -6371,11 +6492,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   removeQueueIndex: async (index) => {
     try {
-      const playback = await tauriApi.playerRemoveQueueIndex(index);
-      set({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
-      });
+      const rawPlayback = await tauriApi.playerRemoveQueueIndex(index);
+      const playback = applyIncomingPlaybackState(rawPlayback, get, set);
       syncWaveformForPlayback(playback, get, set);
       syncPlayStatsForPlayback(playback, get);
       syncBookmarksAndAbLoopForPlayback(playback, get, set);
@@ -6392,12 +6510,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     if (!indices || indices.length === 0) return;
     const prevLen = get().playback.queue.length;
     try {
-      const playback = await tauriApi.playerRemoveQueueIndices(indices);
-      set({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
-        ...(playback.queue.length === 0 ? { cloudStreamQueue: null } : {}),
-      });
+      const rawPlayback = await tauriApi.playerRemoveQueueIndices(indices);
+      const playback = applyIncomingPlaybackState(rawPlayback, get, set, (_s, merged) =>
+        merged.queue.length === 0 ? { cloudStreamQueue: null } : {},
+      );
       syncWaveformForPlayback(playback, get, set);
       syncPlayStatsForPlayback(playback, get);
       syncBookmarksAndAbLoopForPlayback(playback, get, set);
@@ -6420,11 +6536,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   promoteQueueIndices: async (indices) => {
     if (!indices || indices.length === 0) return;
     try {
-      const playback = await tauriApi.playerPromoteQueueIndices(indices);
-      set({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
-      });
+      const rawPlayback = await tauriApi.playerPromoteQueueIndices(indices);
+      applyIncomingPlaybackState(rawPlayback, get, set);
       get().pushToast({
         tone: 'success',
         title: '已移至下一首播放',
@@ -6442,11 +6555,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   deduplicateQueue: async () => {
     const prevLen = get().playback.queue.length;
     try {
-      const playback = await tauriApi.playerDeduplicateQueue();
-      set({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
-      });
+      const rawPlayback = await tauriApi.playerDeduplicateQueue();
+      const playback = applyIncomingPlaybackState(rawPlayback, get, set);
       const removed = Math.max(0, prevLen - playback.queue.length);
       get().pushToast({
         tone: removed > 0 ? 'success' : 'info',
@@ -6467,11 +6577,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   clearPlayedQueue: async () => {
     const prevLen = get().playback.queue.length;
     try {
-      const playback = await tauriApi.playerClearPlayedQueue();
-      set({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
-      });
+      const rawPlayback = await tauriApi.playerClearPlayedQueue();
+      const playback = applyIncomingPlaybackState(rawPlayback, get, set);
       const removed = Math.max(0, prevLen - playback.queue.length);
       if (removed > 0) {
         get().pushToast({
@@ -6490,11 +6597,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   groupQueueByClockDomain: async () => {
     try {
-      const playback = await tauriApi.playerGroupQueueClockDomain();
-      set({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
-      });
+      const rawPlayback = await tauriApi.playerGroupQueueClockDomain();
+      applyIncomingPlaybackState(rawPlayback, get, set);
       get().pushToast({
         tone: 'success',
         title: '已按 DAC 晶振域归并待播队列',
@@ -6511,11 +6615,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   moveQueueItem: async (fromIndex, toIndex) => {
     if (fromIndex === toIndex) return;
     try {
-      const playback = await tauriApi.playerMoveQueueItem(fromIndex, toIndex);
-      set({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
-      });
+      const rawPlayback = await tauriApi.playerMoveQueueItem(fromIndex, toIndex);
+      applyIncomingPlaybackState(rawPlayback, get, set);
     } catch (err) {
       get().pushToast({
         tone: 'error',
@@ -6528,10 +6629,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   clearPlaybackQueue: async () => {
     get().clearAbPassageLoop();
     try {
-      const playback = await tauriApi.playerClearQueue();
-      set({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
+      const rawPlayback = await tauriApi.playerClearQueue();
+      const playback = applyIncomingPlaybackState(rawPlayback, get, set, {
         cloudStreamQueue: null,
       });
       syncWaveformForPlayback(playback, get, set);
@@ -6846,11 +6945,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const prevMode = (get().playback.gracefulStopMode || 'off') as string;
     const prevWait = get().playback.gracefulStopWaitTrackEnd ?? true;
     try {
-      const playback = await tauriApi.playerSetGracefulStop(mode, waitTrackEnd);
-      set({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
-      });
+      const rawPlayback = await tauriApi.playerSetGracefulStop(mode, waitTrackEnd);
+      const playback = applyIncomingPlaybackState(rawPlayback, get, set);
       const resolved = (playback.gracefulStopMode || mode) as string;
       const resolvedWait =
         playback.gracefulStopWaitTrackEnd ?? waitTrackEnd ?? prevWait;
@@ -6889,12 +6985,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   setRamPreloadMaxMb: async (maxMb) => {
     try {
-      const playback = await tauriApi.playerSetRamPreload(maxMb);
+      const rawPlayback = await tauriApi.playerSetRamPreload(maxMb);
       const normalized =
         maxMb <= 0 ? 0 : maxMb <= 256 ? 256 : maxMb <= 512 ? 512 : 1024;
-      set((s) => ({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
+      applyIncomingPlaybackState(rawPlayback, get, set, (s) => ({
         settings: { ...s.settings, ramPreloadMaxMb: normalized },
       }));
       await get().updateSettings({ ramPreloadMaxMb: normalized }, { silent: true });
@@ -6938,10 +7032,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   setChannelGuardEnabled: async (enabled) => {
     try {
-      const playback = await tauriApi.playerSetChannelGuard(enabled);
-      set((s) => ({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
+      const rawPlayback = await tauriApi.playerSetChannelGuard(enabled);
+      applyIncomingPlaybackState(rawPlayback, get, set, (s) => ({
         settings: { ...s.settings, channelGuardEnabled: enabled },
       }));
       await get().updateSettings({ channelGuardEnabled: enabled }, { silent: true });
@@ -6963,10 +7055,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   setReleaseExclusiveOnPause: async (enabled) => {
     try {
-      const playback = await tauriApi.playerSetReleaseExclusiveOnPause(enabled);
-      set((s) => ({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
+      const rawPlayback = await tauriApi.playerSetReleaseExclusiveOnPause(enabled);
+      applyIncomingPlaybackState(rawPlayback, get, set, (s) => ({
         settings: { ...s.settings, releaseExclusiveOnPause: enabled },
       }));
       get().pushToast({
@@ -7081,10 +7171,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           ? tracks.findIndex((track) => track.trackNo === startTrackNo)
           : 0;
       const startIndex = matchedIdx >= 0 ? matchedIdx : 0;
-      const playback = await tauriApi.playerPlayTracks(tracks, startIndex);
-      set({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
+      const rawPlayback = await tauriApi.playerPlayTracks(tracks, startIndex);
+      const playback = applyIncomingPlaybackState(rawPlayback, get, set, {
         cloudStreamQueue: null,
       });
       syncWaveformForPlayback(playback, get, set);
@@ -7112,10 +7200,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
       if (mode === 'replace') {
         get().clearAbPassageLoop();
-        const playback = await tauriApi.playerPlayTracks(tracks, 0);
-        set({
-          playback,
-          playbackProgress: progressFromPlayback(playback),
+        const rawPlayback = await tauriApi.playerPlayTracks(tracks, 0);
+        const playback = applyIncomingPlaybackState(rawPlayback, get, set, {
           cloudStreamQueue: null,
         });
         syncWaveformForPlayback(playback, get, set);
@@ -7124,12 +7210,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       }
 
       if (mode === 'next') {
-        const playback = await tauriApi.playerQueueNext(undefined, tracks);
-        set({
-          playback,
-          playbackProgress: progressFromPlayback(playback),
-          ...(playback.isAudition ? {} : { cloudStreamQueue: null }),
-        });
+        const rawPlayback = await tauriApi.playerQueueNext(undefined, tracks);
+        const playback = applyIncomingPlaybackState(rawPlayback, get, set, (_s, merged) =>
+          merged.isAudition ? {} : { cloudStreamQueue: null },
+        );
         syncWaveformForPlayback(playback, get, set);
         syncBookmarksAndAbLoopForPlayback(playback, get, set);
         get().pushToast({
@@ -7141,12 +7225,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         return;
       }
 
-      const playback = await tauriApi.playerQueueAppend(undefined, tracks);
-      set({
-        playback,
-        playbackProgress: progressFromPlayback(playback),
-        ...(playback.isAudition ? {} : { cloudStreamQueue: null }),
-      });
+      const rawPlayback = await tauriApi.playerQueueAppend(undefined, tracks);
+      const playback = applyIncomingPlaybackState(rawPlayback, get, set, (_s, merged) =>
+        merged.isAudition ? {} : { cloudStreamQueue: null },
+      );
       syncWaveformForPlayback(playback, get, set);
       syncBookmarksAndAbLoopForPlayback(playback, get, set);
       get().pushToast({

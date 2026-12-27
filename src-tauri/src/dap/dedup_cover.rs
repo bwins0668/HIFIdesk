@@ -1523,6 +1523,9 @@ impl DapService {
         )?;
 
         let now = Utc::now().timestamp().max(1);
+        let cover_thumb_path =
+            crate::artwork::thumb_cache::resolve_or_generate_thumb_320_blocking(Some(&saved_path));
+
         let (actual_album_id, updated_at, album_tracks, updated_snapshot) = {
             let mut snap = self
                 .inner
@@ -1547,6 +1550,7 @@ impl DapService {
             };
             let actual_id = alb.id.clone();
             alb.cover_path = Some(saved_path.clone());
+            alb.cover_thumb_path = cover_thumb_path.clone();
             alb.cover_updated_at = ts;
 
             let trs: Vec<DapTrack> = snap
@@ -1600,6 +1604,7 @@ impl DapService {
         let result = AlbumCoverUpdateResult {
             album_id: actual_album_id,
             cover_path: Some(saved_path),
+            cover_thumb_path,
             cover_updated_at: updated_at,
             written_to_folder: false,
             embedded_tracks_updated: 0,
@@ -3419,6 +3424,7 @@ mod tests {
             total_bytes: bytes,
             total_duration_secs: 269.0,
             cover_path: None,
+            cover_thumb_path: None,
             cover_updated_at: 0,
         }
     }

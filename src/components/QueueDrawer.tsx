@@ -483,16 +483,21 @@ const QueueDrawerContent: React.FC = () => {
 
   // Unified album cover lookup map for both local and portable player (`dap::*`) tracks
   const albumCoverLookup = useMemo(() => {
-    const map = new Map<string, { coverPath: string | null; coverUpdatedAt?: number }>();
+    const map = new Map<
+      string,
+      { coverPath: string | null; coverThumbPath: string | null; coverUpdatedAt?: number }
+    >();
     for (const album of localAlbums) {
       map.set(album.id, {
         coverPath: album.coverPath,
+        coverThumbPath: album.coverThumbPath ?? null,
         coverUpdatedAt: album.coverUpdatedAt,
       });
     }
     for (const dapAlbum of dapAlbums) {
       const entry = {
         coverPath: dapAlbum.coverPath ?? null,
+        coverThumbPath: dapAlbum.coverThumbPath ?? null,
         coverUpdatedAt: dapAlbum.coverUpdatedAt,
       };
       map.set(dapAlbum.id, entry);
@@ -946,7 +951,11 @@ const QueueDrawerContent: React.FC = () => {
           (activeLocalIndex < 0 && currentTrack?.id === track.id));
       const coverMeta = albumCoverLookup.get(track.albumId);
       const trackCover = resolveCoverSrc(
-        track.coverPath || coverMeta?.coverPath || null,
+        track.coverThumbPath ||
+          coverMeta?.coverThumbPath ||
+          track.coverPath ||
+          coverMeta?.coverPath ||
+          null,
         coverMeta?.coverUpdatedAt,
       );
       const isDapTrack = track.id.startsWith('dap::');
@@ -1192,7 +1201,7 @@ const QueueDrawerContent: React.FC = () => {
       <div
         role="dialog"
         aria-label={hasCloudQueue ? '云端播放队列' : '播放队列'}
-        className="fixed right-4 bottom-[92px] z-40 w-[464px] max-w-[calc(100vw-16px)] max-h-[min(72vh,calc(100vh-108px))] flex flex-col rounded-xl bg-[#121419]/98 backdrop-blur-xl border border-white/[0.07] shadow-popover overflow-hidden"
+        className="fixed right-4 bottom-[92px] z-40 w-[464px] max-w-[calc(100vw-16px)] max-h-[min(72vh,calc(100vh-108px))] flex flex-col rounded-xl bg-[#121419] border border-white/[0.07] shadow-popover overflow-hidden"
       >
         {/* Header */}
         <div className="shrink-0 px-3.5 py-2.5 border-b border-white/[0.07] space-y-2">
