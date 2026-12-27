@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  Crosshair,
   FolderPlus,
+  Layers,
   Loader2,
   Trash2,
   Unlink,
@@ -37,6 +39,9 @@ export interface DapMaintenancePopoverProps {
   onCancelJunkCleanup: () => void | Promise<void>;
   onOpenDedup?: () => void;
   onOpenCoverRematch?: () => void;
+  missingCoverCount?: number;
+  dedupDisabled?: boolean;
+  coverRematchDisabled?: boolean;
 }
 
 export const DapMaintenancePopover: React.FC<DapMaintenancePopoverProps> = ({
@@ -65,6 +70,9 @@ export const DapMaintenancePopover: React.FC<DapMaintenancePopoverProps> = ({
   onCancelJunkCleanup,
   onOpenDedup,
   onOpenCoverRematch,
+  missingCoverCount = 0,
+  dedupDisabled = false,
+  coverRematchDisabled = false,
 }) => {
   const abCompareActive = useAppStore((s) => s.abCompare.active);
   const [confirmingJunk, setConfirmingJunk] = useState(false);
@@ -109,14 +117,14 @@ export const DapMaintenancePopover: React.FC<DapMaintenancePopoverProps> = ({
         role="dialog"
         aria-modal="true"
         data-top-modal="true"
-        aria-label="设备维护"
-        className={`absolute right-0 top-10 z-30 w-[356px] max-w-[calc(100vw-2rem)] ${maxHeightClass} overflow-y-auto rounded-xl bg-[#121419]/98 backdrop-blur-xl border border-white/[0.1] shadow-popover`}
+        aria-label="维护工具"
+        className={`absolute right-0 top-10 z-30 w-[356px] max-w-[calc(100vw-2rem)] ${maxHeightClass} overflow-y-auto rounded-xl bg-[#121419]/95 backdrop-blur-xl border border-white/[0.1] shadow-popover`}
       >
         {/* Popover Header */}
         <div className="sticky top-0 z-10 px-4 py-3 bg-[#0C0D10] border-b border-white/[0.07] flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <Wrench className="w-3.5 h-3.5 text-[#D4A853] shrink-0" />
-            <span className="text-[13px] font-semibold text-[#ECEEF2] shrink-0">设备维护</span>
+            <span className="text-[13px] font-semibold text-[#ECEEF2] shrink-0">维护工具</span>
             <span
               title={deviceLabel}
               className="text-[11px] font-mono text-[#636978] truncate"
@@ -127,7 +135,7 @@ export const DapMaintenancePopover: React.FC<DapMaintenancePopoverProps> = ({
           <button
             type="button"
             onClick={onClose}
-            aria-label="关闭设备维护菜单"
+            aria-label="关闭维护工具菜单"
             className="p-1 rounded-md text-[#636978] hover:text-[#ECEEF2] hover:bg-white/[0.06] transition-colors shrink-0"
           >
             <X className="w-3.5 h-3.5" />
@@ -135,7 +143,69 @@ export const DapMaintenancePopover: React.FC<DapMaintenancePopoverProps> = ({
         </div>
 
         <div className="p-4 space-y-3.5">
-          {/* 1. Target Sync Root Directory */}
+          {/* 1. Library Maintenance Tools (Dedup & Cover Rematch) */}
+          {isConnected && (onOpenDedup || onOpenCoverRematch) && (
+            <>
+              <div className="space-y-1.5">
+                <span className="text-[12px] font-medium text-[#ECEEF2]">曲库整理</span>
+                <div className="space-y-1.5">
+                  {onOpenDedup && (
+                    <button
+                      type="button"
+                      disabled={dedupDisabled}
+                      onClick={() => {
+                        onClose();
+                        onOpenDedup();
+                      }}
+                      className="w-full px-3 py-2 rounded-lg bg-[#161920] hover:bg-white/[0.08] border border-white/[0.08] hover:border-[#D4A853]/35 text-left transition-colors disabled:opacity-45"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Layers className="w-3.5 h-3.5 text-[#D4A853] shrink-0" />
+                        <p className="text-[12px] font-medium text-[#ECEEF2] truncate">
+                          播放器去重
+                        </p>
+                      </div>
+                      <p className="text-[11px] text-[#636978] truncate mt-0.5 pl-5">
+                        清理重复曲目与低规格版本
+                      </p>
+                    </button>
+                  )}
+                  {onOpenCoverRematch && (
+                    <button
+                      type="button"
+                      disabled={coverRematchDisabled}
+                      onClick={() => {
+                        onClose();
+                        onOpenCoverRematch();
+                      }}
+                      className="w-full px-3 py-2 rounded-lg bg-[#161920] hover:bg-white/[0.08] border border-white/[0.08] hover:border-[#D4A853]/35 text-left transition-colors disabled:opacity-45"
+                    >
+                      <div className="flex items-center justify-between gap-2 min-w-0">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Crosshair className="w-3.5 h-3.5 text-[#D4A853] shrink-0" />
+                          <p className="text-[12px] font-medium text-[#ECEEF2] truncate">
+                            重新匹配封面
+                          </p>
+                        </div>
+                        {missingCoverCount > 0 && (
+                          <span className="px-1.5 py-0.5 rounded text-[11px] font-mono tabular-nums bg-amber-500/15 text-amber-300 shrink-0">
+                            缺 {missingCoverCount}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-[#636978] truncate mt-0.5 pl-5">
+                        补全缺失封面或重新匹配专辑封面
+                      </p>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="h-px bg-white/[0.06]" />
+            </>
+          )}
+
+          {/* 2. Target Sync Root Directory */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[12px] font-medium text-[#ECEEF2]">同步目录</span>
@@ -172,55 +242,9 @@ export const DapMaintenancePopover: React.FC<DapMaintenancePopoverProps> = ({
 
           <div className="h-px bg-white/[0.06]" />
 
-          {/* 2. Dedup & Cover Rematch + Metadata Enrichment */}
+          {/* 3. Metadata Enrichment & Residual Files Cleanup */}
           {isConnected && (
             <>
-              {(onOpenDedup || onOpenCoverRematch) && (
-                <>
-                  <div className="space-y-1.5">
-                    <span className="text-[12px] font-medium text-[#ECEEF2]">曲库整理</span>
-                    <div className="space-y-1.5">
-                      {onOpenDedup && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onClose();
-                            onOpenDedup();
-                          }}
-                          className="w-full px-3 py-2 rounded-lg bg-[#161920] hover:bg-white/[0.08] border border-white/[0.08] hover:border-[#D4A853]/35 text-left transition-colors"
-                        >
-                          <p className="text-[12px] font-medium text-[#ECEEF2] truncate">
-                            播放器去重
-                          </p>
-                          <p className="text-[11px] text-[#636978] truncate">
-                            清理重复曲目与低规格版本
-                          </p>
-                        </button>
-                      )}
-                      {onOpenCoverRematch && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onClose();
-                            onOpenCoverRematch();
-                          }}
-                          className="w-full px-3 py-2 rounded-lg bg-[#161920] hover:bg-white/[0.08] border border-white/[0.08] hover:border-[#D4A853]/35 text-left transition-colors"
-                        >
-                          <p className="text-[12px] font-medium text-[#ECEEF2] truncate">
-                            批量匹配专辑封面
-                          </p>
-                          <p className="text-[11px] text-[#636978] truncate">
-                            补全或更新专辑封面
-                          </p>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="h-px bg-white/[0.06]" />
-                </>
-              )}
-
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[12px] font-medium text-[#ECEEF2]">

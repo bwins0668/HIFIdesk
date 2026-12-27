@@ -1643,6 +1643,157 @@ export interface DapBatchCoverRematchRequest {
   minScore?: number | null;
 }
 
+// ============================================================================
+// v10.0 Handoff, Album DR & Lossless Repackager Shared DTOs
+// ============================================================================
+
+export interface HandoffTrackDescriptor {
+  id: string;
+  title: string;
+  artist: string;
+  album: string;
+  trackNo: number;
+  discNo: number;
+  relativePath: string;
+  format: string;
+  sampleRate: number;
+  bitDepth: number;
+  channels: number;
+  bitrateKbps: number;
+  durationSecs: number;
+  streamUrl: string;
+}
+
+export interface LanNowPlayingSnapshot {
+  ok: boolean;
+  isPlaying: boolean;
+  positionSecs: number;
+  loopMode: string;
+  deviceName: string;
+  currentTrack: HandoffTrackDescriptor | null;
+  queue: HandoffTrackDescriptor[];
+}
+
+export interface LanHandoffRequest {
+  positionSecs?: number;
+  autoPlay?: boolean;
+  loopMode?: string;
+  sourceBaseUrl?: string | null;
+  sourcePin?: string | null;
+  sourceDeviceName?: string | null;
+  currentTrack?: HandoffTrackDescriptor | null;
+  queue?: HandoffTrackDescriptor[];
+}
+
+export interface LanHandoffResult {
+  ok: boolean;
+  direction: string;
+  trackTitle: string;
+  positionSecs: number;
+  matchedLocal: boolean;
+  queueCount: number;
+  deviceName: string;
+}
+
+export interface AlbumDrTrackEntry {
+  trackId: string;
+  discNo: number;
+  trackNo: number;
+  title: string;
+  durationSecs: number;
+  format: string;
+  sampleRate: number;
+  containerBitDepth: number;
+  effectiveBitDepth: number;
+  dynamicRangeDr: number | null;
+  peakDbfs: number | null;
+  rmsDbfs: number | null;
+  clippedSamples: number;
+}
+
+export interface AlbumDrReport {
+  albumId: string;
+  albumTitle: string;
+  artist: string;
+  folderPath: string;
+  formatSummary: string;
+  trackCount: number;
+  measuredTracks: number;
+  officialDr: number | null;
+  analyzedAt: string;
+  tracks: AlbumDrTrackEntry[];
+  reportText: string;
+}
+
+export interface RepackageTrackCandidate {
+  trackId: string;
+  discNo: number;
+  trackNo: number;
+  title: string;
+  sourcePath: string;
+  sourceFormat: string;
+  targetFormat: string;
+  mode: string;
+  sampleRate: number;
+  bitDepth: number;
+  sizeBytes: number;
+  eligible: boolean;
+  skipReason: string | null;
+}
+
+export interface RepackagePreview {
+  albumId: string;
+  albumTitle: string;
+  folderPath: string;
+  availableModes: string[];
+  defaultMode: string | null;
+  tracks: RepackageTrackCandidate[];
+}
+
+export interface RepackageExecuteRequest {
+  albumId: string;
+  mode: string;
+  trackIds?: string[] | null;
+  replaceSource?: boolean;
+}
+
+export interface RepackageProgressEvent {
+  running: boolean;
+  albumId: string;
+  mode: string;
+  currentTrack: string;
+  stage: string;
+  tracksDone: number;
+  tracksTotal: number;
+  progress: number;
+  cancelled: boolean;
+  message: string;
+}
+
+export interface RepackageTrackOutcome {
+  trackId: string;
+  title: string;
+  sourcePath: string;
+  outputPath: string;
+  hashAlgorithm: string;
+  sourceHash: string;
+  verifiedOutputHash: string;
+  bytesBefore: number;
+  bytesAfter: number;
+  sourceReplaced: boolean;
+}
+
+export interface RepackageExecuteResult {
+  albumId: string;
+  mode: string;
+  convertedCount: number;
+  skippedCount: number;
+  cancelled: boolean;
+  bytesBefore: number;
+  bytesAfter: number;
+  outcomes: RepackageTrackOutcome[];
+}
+
 // Tauri Event Names & Payloads
 export const TAURI_EVENTS = {
   PIPELINE_UPDATED: "pipeline:updated",
@@ -1658,6 +1809,7 @@ export const TAURI_EVENTS = {
   LIBRARY_SCAN_PROGRESS: "library:scan-progress",
   LIBRARY_AUTO_REFRESHED: "library:auto-refreshed",
   LIBRARY_BATCH_PURITY_PROGRESS: "library:batch-purity-progress",
+  LIBRARY_REPACKAGE_PROGRESS: "library:repackage-progress",
   UPDATER_PROGRESS: "updater:progress",
   DAP_STATUS_CHANGED: "dap:status-changed",
   DAP_LIBRARY_UPDATED: "dap:library-updated",

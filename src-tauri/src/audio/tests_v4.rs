@@ -1073,10 +1073,10 @@ async fn test_v4_pipeline_live_concurrency_clear_empty_and_batch_shared_password
 
 #[test]
 fn test_v4_dap_batch_cancel_token_and_app_version_4_0() {
-    // Verify v9.0 release version constants & display formatter.
-    assert_eq!(CURRENT_APP_VERSION, "9.0.0");
-    assert_eq!(format_display_version(CURRENT_APP_VERSION), "9.0");
-    assert_eq!(parse_semver_tuple(CURRENT_APP_VERSION), (9, 0, 0));
+    // Verify v10.0 release version constants & display formatter.
+    assert_eq!(CURRENT_APP_VERSION, "10.0.0");
+    assert_eq!(format_display_version(CURRENT_APP_VERSION), "10.0");
+    assert_eq!(parse_semver_tuple(CURRENT_APP_VERSION), (10, 0, 0));
 
     // Verify DapBatchCancelToken shared atomic state & pre-cancelled batch safety (Bug #6 / Redline #1).
     let token = DapBatchCancelToken::new();

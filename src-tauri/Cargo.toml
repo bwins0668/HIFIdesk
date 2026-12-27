@@ -1,6 +1,6 @@
 [package]
 name = "hires-desk"
-version = "9.0.0"
+version = "10.0.0"
 description = "HiResDesk — Audiophile Hi-Res Lossless Music Desktop Client"
 authors = ["HiResDesk"]
 edition = "2021"

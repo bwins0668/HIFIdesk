@@ -29,7 +29,8 @@ use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
     CachedDapTrackMeta, DapAlbum, DapDeviceInfo, DapStorageInfo, DapStorageKind, DapTrack,
-    DapTransport, LanDiscoveredDap,
+    DapTransport, HandoffTrackDescriptor, LanDiscoveredDap, LanHandoffRequest,
+    LanNowPlayingSnapshot,
 };
 
 pub const LAN_DISCOVERY_PORT: u16 = 28921;
@@ -52,6 +53,8 @@ const LAN_ALBUM_TIMEOUT_SECS: u64 = 10;
 const LAN_COVER_TIMEOUT_SECS: u64 = 10;
 const LAN_DIFF_TIMEOUT_SECS: u64 = 15;
 const LAN_SYNC_META_TIMEOUT_SECS: u64 = 12;
+const LAN_HANDOFF_TIMEOUT_SECS: u64 = 6;
+const LAN_PAUSE_TIMEOUT_MS: u64 = 1500;
 
 /// Persisted paired wireless DAP endpoint stored in the encrypted local KV secret store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +67,9 @@ pub struct SavedLanEndpoint {
     pub pin: String,
     pub paired_at: i64,
 }
+
+/// Alias for `SavedLanEndpoint` used by cross-device playback handoff APIs.
+pub type LanEndpoint = SavedLanEndpoint;
 
 /// Parsed response from `GET /api/status`.
 #[derive(Debug, Clone)]
@@ -93,9 +99,12 @@ pub(crate) fn block_on_lan<F: Future>(fut: F) -> F::Output {
 /// Build an async `reqwest::Client` strictly bypassing Windows system proxies (`.no_proxy()`)
 /// so local proxy tools never hijack private LAN IP traffic.
 pub(crate) fn build_lan_http_client(request_timeout: Option<Duration>) -> AppResult<Client> {
+    let connect_timeout = request_timeout
+        .map(|t| t.min(Duration::from_millis(LAN_CONNECT_TIMEOUT_MS)))
+        .unwrap_or_else(|| Duration::from_millis(LAN_CONNECT_TIMEOUT_MS));
     let mut builder = Client::builder()
         .no_proxy()
-        .connect_timeout(Duration::from_millis(LAN_CONNECT_TIMEOUT_MS));
+        .connect_timeout(connect_timeout);
     if let Some(timeout) = request_timeout {
         builder = builder.timeout(timeout);
     }
@@ -2277,6 +2286,316 @@ pub async fn sync_lan_favorites_async(
 }
 
 // ============================================================================
+// `:28920` HTTP Protocol — Cross-Device Playback Handoff
+// (`GET /api/now-playing`, `POST /api/handoff`, `POST /api/playback/pause`)
+// ============================================================================
+
+fn default_handoff_wire_disc_one() -> u32 {
+    1
+}
+
+fn default_handoff_wire_channels_two() -> u16 {
+    2
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LanNowPlayingTrackWire {
+    #[serde(default, alias = "trackId", alias = "track_id")]
+    id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    artist: String,
+    #[serde(default)]
+    album: String,
+    #[serde(default, alias = "track_no")]
+    track_no: u32,
+    #[serde(default = "default_handoff_wire_disc_one", alias = "disc_no")]
+    disc_no: u32,
+    #[serde(default, alias = "relative_path", alias = "path")]
+    relative_path: String,
+    #[serde(default, alias = "file_name")]
+    file_name: String,
+    #[serde(default)]
+    format: String,
+    #[serde(default, alias = "sample_rate")]
+    sample_rate: u32,
+    #[serde(default, alias = "bit_depth")]
+    bit_depth: u16,
+    #[serde(default = "default_handoff_wire_channels_two")]
+    channels: u16,
+    #[serde(default, alias = "bitrate_kbps")]
+    bitrate_kbps: u32,
+    #[serde(default, alias = "duration_secs")]
+    duration_secs: f64,
+    #[serde(default, alias = "stream_url")]
+    stream_url: String,
+}
+
+impl From<LanNowPlayingTrackWire> for HandoffTrackDescriptor {
+    fn from(wire: LanNowPlayingTrackWire) -> Self {
+        let relative_path = if !wire.relative_path.trim().is_empty() {
+            wire.relative_path
+        } else {
+            wire.file_name
+        };
+        Self {
+            id: wire.id,
+            title: wire.title,
+            artist: wire.artist,
+            album: wire.album,
+            track_no: wire.track_no,
+            disc_no: wire.disc_no.max(1),
+            relative_path,
+            format: wire.format,
+            sample_rate: wire.sample_rate,
+            bit_depth: wire.bit_depth,
+            channels: if wire.channels > 0 { wire.channels } else { 2 },
+            bitrate_kbps: wire.bitrate_kbps,
+            duration_secs: if wire.duration_secs.is_finite() {
+                wire.duration_secs.max(0.0)
+            } else {
+                0.0
+            },
+            stream_url: wire.stream_url,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LanNowPlayingSnapshotWire {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default, alias = "is_playing")]
+    is_playing: bool,
+    #[serde(default, alias = "position_secs")]
+    position_secs: f64,
+    #[serde(default, alias = "loop_mode")]
+    loop_mode: String,
+    #[serde(default, alias = "device_name")]
+    device_name: String,
+    #[serde(default, alias = "current_track")]
+    current_track: Option<LanNowPlayingTrackWire>,
+    #[serde(default)]
+    queue: Vec<LanNowPlayingTrackWire>,
+}
+
+impl From<LanNowPlayingSnapshotWire> for LanNowPlayingSnapshot {
+    fn from(wire: LanNowPlayingSnapshotWire) -> Self {
+        Self {
+            ok: wire.ok,
+            is_playing: wire.is_playing,
+            position_secs: if wire.position_secs.is_finite() {
+                wire.position_secs.max(0.0)
+            } else {
+                0.0
+            },
+            loop_mode: wire.loop_mode,
+            device_name: wire.device_name,
+            current_track: wire.current_track.map(HandoffTrackDescriptor::from),
+            queue: wire
+                .queue
+                .into_iter()
+                .map(HandoffTrackDescriptor::from)
+                .collect(),
+        }
+    }
+}
+
+/// Fetch live playback state snapshot from a paired LAN player
+/// (`GET http://<host>:<port>/api/now-playing?pin=<urlencoded>` with `X-HiRes-Pin`).
+pub fn fetch_lan_now_playing(
+    endpoint: &LanEndpoint,
+    pin: &str,
+) -> AppResult<LanNowPlayingSnapshot> {
+    let ep = endpoint.clone();
+    let pin_owned = pin.to_string();
+    block_on_lan(async move { fetch_lan_now_playing_async(&ep, &pin_owned).await })
+}
+
+pub async fn fetch_lan_now_playing_async(
+    endpoint: &LanEndpoint,
+    pin: &str,
+) -> AppResult<LanNowPlayingSnapshot> {
+    let effective_pin = if !pin.trim().is_empty() {
+        pin.trim()
+    } else {
+        endpoint.pin.trim()
+    };
+
+    let client = build_lan_http_client(Some(Duration::from_secs(LAN_HANDOFF_TIMEOUT_SECS)))?;
+    let url = format!(
+        "{}/api/now-playing?pin={}",
+        format_base_url(&endpoint.last_ip, endpoint.port),
+        urlencoding::encode(effective_pin),
+    );
+    let headers = build_pin_headers(effective_pin)?;
+
+    let resp = client
+        .get(&url)
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|e| AppError::Network(format!("读取无线播放器当前播放状态失败: {e}")))?;
+
+    let status = resp.status();
+    check_lan_auth_status(status)?;
+    if status == StatusCode::NOT_FOUND || status == StatusCode::NOT_IMPLEMENTED {
+        return Err(AppError::Network(
+            "当前播放器版本暂不支持播放接力".to_string(),
+        ));
+    }
+    if !status.is_success() {
+        return Err(AppError::Network(format!(
+            "读取无线播放器当前播放状态返回异常 ({status})"
+        )));
+    }
+
+    let raw_bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| AppError::Network(format!("读取无线播放器当前播放响应失败: {e}")))?;
+    let wire: LanNowPlayingSnapshotWire = serde_json::from_slice(&raw_bytes)
+        .map_err(|e| AppError::Parse(format!("解析无线播放器当前播放状态失败: {e}")))?;
+    Ok(LanNowPlayingSnapshot::from(wire))
+}
+
+/// Push current desktop playback state and queue to a paired LAN player
+/// (`POST http://<host>:<port>/api/handoff?pin=<urlencoded>` with `X-HiRes-Pin`).
+pub fn push_lan_handoff(
+    endpoint: &LanEndpoint,
+    pin: &str,
+    payload: &LanHandoffRequest,
+) -> AppResult<serde_json::Value> {
+    let ep = endpoint.clone();
+    let pin_owned = pin.to_string();
+    let payload_owned = payload.clone();
+    block_on_lan(async move { push_lan_handoff_async(&ep, &pin_owned, &payload_owned).await })
+}
+
+pub async fn push_lan_handoff_async(
+    endpoint: &LanEndpoint,
+    pin: &str,
+    payload: &LanHandoffRequest,
+) -> AppResult<serde_json::Value> {
+    let effective_pin = if !pin.trim().is_empty() {
+        pin.trim()
+    } else {
+        endpoint.pin.trim()
+    };
+
+    let client = build_lan_http_client(Some(Duration::from_secs(LAN_HANDOFF_TIMEOUT_SECS)))?;
+    let url = format!(
+        "{}/api/handoff?pin={}",
+        format_base_url(&endpoint.last_ip, endpoint.port),
+        urlencoding::encode(effective_pin),
+    );
+    let headers = build_pin_headers(effective_pin)?;
+
+    let resp = client
+        .post(&url)
+        .headers(headers)
+        .json(payload)
+        .send()
+        .await
+        .map_err(|e| AppError::Network(format!("推送播放接力至无线播放器失败: {e}")))?;
+
+    let status = resp.status();
+    check_lan_auth_status(status)?;
+    if status == StatusCode::NOT_FOUND || status == StatusCode::NOT_IMPLEMENTED {
+        return Err(AppError::Network(
+            "当前播放器版本暂不支持播放接力".to_string(),
+        ));
+    }
+    if !status.is_success() {
+        let err_detail = resp
+            .bytes()
+            .await
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| {
+                v.get("message")
+                    .or_else(|| v.get("error"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+        return match err_detail {
+            Some(detail) => Err(AppError::Network(format!(
+                "无线播放器接力失败 ({status}): {detail}"
+            ))),
+            None => Err(AppError::Network(format!(
+                "无线播放器接力接口返回异常 ({status})"
+            ))),
+        };
+    }
+
+    let raw_bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| AppError::Network(format!("读取无线播放器接力响应失败: {e}")))?;
+    if raw_bytes.is_empty() {
+        return Ok(serde_json::json!({ "ok": true }));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&raw_bytes)
+        .map_err(|e| AppError::Parse(format!("解析无线播放器接力响应失败: {e}")))?;
+    Ok(parsed)
+}
+
+/// Best-effort non-fatal pause notification to a paired LAN player
+/// (`POST http://<host>:<port>/api/playback/pause`, falling back to `/api/pause` on 404/405).
+/// Uses a strict 1.5s timeout and silently ignores 404/405/network errors.
+pub fn pause_lan_player_best_effort(endpoint: &LanEndpoint, pin: &str) {
+    let ep = endpoint.clone();
+    let pin_owned = pin.to_string();
+    block_on_lan(async move {
+        pause_lan_player_best_effort_async(&ep, &pin_owned).await;
+    });
+}
+
+async fn pause_lan_player_best_effort_async(endpoint: &LanEndpoint, pin: &str) {
+    let effective_pin = if !pin.trim().is_empty() {
+        pin.trim()
+    } else {
+        endpoint.pin.trim()
+    };
+
+    let Ok(client) = build_lan_http_client(Some(Duration::from_millis(LAN_PAUSE_TIMEOUT_MS)))
+    else {
+        return;
+    };
+    let Ok(headers) = build_pin_headers(effective_pin) else {
+        return;
+    };
+
+    let base = format_base_url(&endpoint.last_ip, endpoint.port);
+    let encoded_pin = urlencoding::encode(effective_pin);
+    let primary_url = format!("{base}/api/playback/pause?pin={encoded_pin}");
+
+    match client
+        .post(&primary_url)
+        .headers(headers.clone())
+        .send()
+        .await
+    {
+        Ok(resp)
+            if resp.status() == StatusCode::NOT_FOUND
+                || resp.status() == StatusCode::METHOD_NOT_ALLOWED =>
+        {
+            let fallback_url = format!("{base}/api/pause?pin={encoded_pin}");
+            let _ = client.post(&fallback_url).headers(headers).send().await;
+        }
+        Ok(_) => {}
+        Err(err) => {
+            debug!("无线播放器暂停通知已忽略: {err}");
+        }
+    }
+}
+
+// ============================================================================
 // `:28920` HTTP Protocol — `POST /api/diff` & `PUT /api/upload` (64 KiB stream)
 // ============================================================================
 
@@ -2841,6 +3160,11 @@ mod tests {
         favorites_sync_enabled: bool,
         favorites_response_json: String,
         received_favorites_sync: Arc<Mutex<Vec<serde_json::Value>>>,
+        handoff_enabled: bool,
+        now_playing_json: String,
+        received_handoffs: Arc<Mutex<Vec<serde_json::Value>>>,
+        pause_calls: Arc<Mutex<Vec<String>>>,
+        last_pin_header: Arc<Mutex<Option<String>>>,
     }
 
     impl MockLanServerState {
@@ -2902,6 +3226,11 @@ mod tests {
                 favorites_sync_enabled: false,
                 favorites_response_json: r#"{"ok":true,"addedTracks":0,"addedAlbums":0,"tracks":[],"albums":[]}"#.to_string(),
                 received_favorites_sync: Arc::new(Mutex::new(Vec::new())),
+                handoff_enabled: false,
+                now_playing_json: r#"{"ok":true,"isPlaying":false,"positionSecs":0.0,"loopMode":"list","deviceName":"FiiO M21 Wireless","currentTrack":null,"queue":[]}"#.to_string(),
+                received_handoffs: Arc::new(Mutex::new(Vec::new())),
+                pause_calls: Arc::new(Mutex::new(Vec::new())),
+                last_pin_header: Arc::new(Mutex::new(None)),
             }
         }
     }
@@ -2980,9 +3309,9 @@ mod tests {
             }
         }
 
-        let provided_pin = headers
-            .get("x-hires-pin")
-            .cloned()
+        let header_pin = headers.get("x-hires-pin").cloned();
+        *state.last_pin_header.lock().unwrap() = header_pin.clone();
+        let provided_pin = header_pin
             .or_else(|| extract_mock_query_param(query, "pin"))
             .unwrap_or_default();
         if provided_pin != state.expected_pin {
@@ -3142,6 +3471,31 @@ mod tests {
                         serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
                     state.received_favorites_sync.lock().unwrap().push(parsed);
                     write_http_response(stream, 200, &state.favorites_response_json).await?;
+                }
+            }
+            ("GET", "/api/now-playing") => {
+                if !state.handoff_enabled {
+                    write_http_response(stream, 404, r#"{"error":"not supported"}"#).await?;
+                } else {
+                    write_http_response(stream, 200, &state.now_playing_json).await?;
+                }
+            }
+            ("POST", "/api/handoff") => {
+                if !state.handoff_enabled {
+                    write_http_response(stream, 404, r#"{"error":"not supported"}"#).await?;
+                } else {
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                    state.received_handoffs.lock().unwrap().push(parsed);
+                    write_http_response(stream, 200, r#"{"ok":true,"accepted":true}"#).await?;
+                }
+            }
+            ("POST", "/api/playback/pause") | ("POST", "/api/pause") => {
+                if !state.handoff_enabled {
+                    write_http_response(stream, 404, r#"{"error":"not supported"}"#).await?;
+                } else {
+                    state.pause_calls.lock().unwrap().push(path.to_string());
+                    write_http_response(stream, 200, r#"{"ok":true}"#).await?;
                 }
             }
             ("PUT", "/api/upload") => {
@@ -4324,5 +4678,474 @@ mod tests {
         assert_eq!(fallback_res.pulled_count, 0);
         assert!(!fallback_res.note.is_empty());
         handle2.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v10_fetch_now_playing_and_push_handoff_over_mock_server() {
+        let mut state = MockLanServerState::new("6789");
+        state.handoff_enabled = true;
+        state.now_playing_json = serde_json::json!({
+            "ok": true,
+            "isPlaying": true,
+            "positionSecs": 42.5,
+            "loopMode": "list",
+            "deviceName": "FiiO M21 Wireless",
+            "currentTrack": {
+                "id": "rem-trk-1",
+                "title": "So What",
+                "artist": "Miles Davis",
+                "album": "Kind of Blue",
+                "trackNo": 1,
+                "discNo": 1,
+                "relativePath": "Miles Davis - Kind of Blue/01 - So What.flac",
+                "format": "FLAC",
+                "sampleRate": 96000,
+                "bitDepth": 24,
+                "channels": 2,
+                "bitrateKbps": 2800,
+                "durationSecs": 562.0,
+                "streamUrl": "/api/stream?trackId=rem-trk-1"
+            },
+            "queue": [
+                {
+                    "id": "rem-trk-1",
+                    "title": "So What",
+                    "artist": "Miles Davis",
+                    "album": "Kind of Blue",
+                    "trackNo": 1,
+                    "discNo": 1,
+                    "relativePath": "Miles Davis - Kind of Blue/01 - So What.flac",
+                    "format": "FLAC",
+                    "sampleRate": 96000,
+                    "bitDepth": 24,
+                    "channels": 2,
+                    "bitrateKbps": 2800,
+                    "durationSecs": 562.0,
+                    "streamUrl": "/api/stream?trackId=rem-trk-1"
+                },
+                {
+                    "id": "rem-trk-2",
+                    "title": "Freddie Freeloader",
+                    "artist": "Miles Davis",
+                    "album": "Kind of Blue",
+                    "trackNo": 2,
+                    "discNo": 1,
+                    "relativePath": "Miles Davis - Kind of Blue/02 - Freddie Freeloader.flac",
+                    "format": "FLAC",
+                    "sampleRate": 96000,
+                    "bitDepth": 24,
+                    "channels": 2,
+                    "bitrateKbps": 2750,
+                    "durationSecs": 586.0,
+                    "streamUrl": "/api/stream?trackId=rem-trk-2"
+                }
+            ]
+        })
+        .to_string();
+
+        let (port, handle) = spawn_mock_lan_server(state.clone()).await;
+        let ep = LanEndpoint {
+            device_id: "lan::fiio-m21-wifi".to_string(),
+            device_name: "FiiO M21 Wireless".to_string(),
+            last_ip: "127.0.0.1".to_string(),
+            port,
+            pin: "6789".to_string(),
+            paired_at: Utc::now().timestamp(),
+        };
+
+        // 401 on wrong X-HiRes-Pin for both GET /api/now-playing and POST /api/handoff
+        let bad_now = fetch_lan_now_playing(&ep, "0000");
+        assert!(
+            matches!(bad_now, Err(AppError::LanPinRequired(_))),
+            "expected LanPinRequired on 401 now-playing, got: {bad_now:?}"
+        );
+
+        let handoff_req = LanHandoffRequest {
+            position_secs: 98.25,
+            auto_play: true,
+            loop_mode: "single".to_string(),
+            source_base_url: Some("http://192.168.1.10:28930".to_string()),
+            source_pin: Some("1122".to_string()),
+            source_device_name: Some("HiResDesk PC".to_string()),
+            current_track: Some(HandoffTrackDescriptor {
+                id: "pc-trk-1".to_string(),
+                title: "Blue in Green".to_string(),
+                artist: "Miles Davis".to_string(),
+                album: "Kind of Blue".to_string(),
+                track_no: 3,
+                disc_no: 1,
+                relative_path: "Miles Davis - Kind of Blue/03 - Blue in Green.flac".to_string(),
+                format: "FLAC".to_string(),
+                sample_rate: 96_000,
+                bit_depth: 24,
+                channels: 2,
+                bitrate_kbps: 2600,
+                duration_secs: 327.0,
+                stream_url: "/api/stream?trackId=pc-trk-1".to_string(),
+            }),
+            queue: vec![HandoffTrackDescriptor {
+                id: "pc-trk-1".to_string(),
+                title: "Blue in Green".to_string(),
+                artist: "Miles Davis".to_string(),
+                album: "Kind of Blue".to_string(),
+                track_no: 3,
+                disc_no: 1,
+                relative_path: "Miles Davis - Kind of Blue/03 - Blue in Green.flac".to_string(),
+                format: "FLAC".to_string(),
+                sample_rate: 96_000,
+                bit_depth: 24,
+                channels: 2,
+                bitrate_kbps: 2600,
+                duration_secs: 327.0,
+                stream_url: "/api/stream?trackId=pc-trk-1".to_string(),
+            }],
+        };
+
+        let bad_push = push_lan_handoff(&ep, "0000", &handoff_req);
+        assert!(
+            matches!(bad_push, Err(AppError::LanPinRequired(_))),
+            "expected LanPinRequired on 401 handoff push, got: {bad_push:?}"
+        );
+
+        // Valid GET /api/now-playing with X-HiRes-Pin header
+        let snap = fetch_lan_now_playing(&ep, "6789").expect("GET /api/now-playing should succeed");
+        assert_eq!(state.last_pin_header.lock().unwrap().as_deref(), Some("6789"));
+        assert!(snap.ok);
+        assert!(snap.is_playing);
+        assert!((snap.position_secs - 42.5).abs() < 1e-6);
+        assert_eq!(snap.loop_mode, "list");
+        assert_eq!(snap.device_name, "FiiO M21 Wireless");
+        assert_eq!(snap.queue.len(), 2);
+        let cur = snap.current_track.expect("currentTrack must be present");
+        assert_eq!(cur.id, "rem-trk-1");
+        assert_eq!(cur.title, "So What");
+        assert_eq!(cur.sample_rate, 96_000);
+
+        // Valid POST /api/handoff with JSON payload & X-HiRes-Pin auth
+        let push_val = push_lan_handoff(&ep, "6789", &handoff_req)
+            .expect("POST /api/handoff should succeed");
+        assert_eq!(push_val["ok"], serde_json::json!(true));
+        assert_eq!(state.last_pin_header.lock().unwrap().as_deref(), Some("6789"));
+        {
+            let recorded = state.received_handoffs.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0]["autoPlay"], serde_json::json!(true));
+            assert_eq!(recorded[0]["loopMode"], serde_json::json!("single"));
+            assert_eq!(
+                recorded[0]["sourceBaseUrl"],
+                serde_json::json!("http://192.168.1.10:28930")
+            );
+            assert_eq!(recorded[0]["sourcePin"], serde_json::json!("1122"));
+            assert_eq!(
+                recorded[0]["currentTrack"]["title"],
+                serde_json::json!("Blue in Green")
+            );
+        }
+
+        // Best-effort pause sends POST /api/playback/pause cleanly
+        pause_lan_player_best_effort(&ep, "6789");
+        assert_eq!(
+            state.pause_calls.lock().unwrap().as_slice(),
+            &["/api/playback/pause".to_string()]
+        );
+
+        // Verify DapService handoff facade methods over paired LAN endpoint
+        let tmp = TempDir::new().unwrap();
+        let db = Database::new_in_memory().unwrap();
+        let library = LibraryService::with_covers_dir(db.clone(), tmp.path().join("covers"));
+        let audio = Arc::new(AudioService::new(db.clone()));
+        let dap = DapService::with_cache_dir(db.clone(), library, audio, tmp.path().join("cache"));
+
+        let paired_snap = dap
+            .pair_lan_device(LanPairRequest {
+                ip: "127.0.0.1".to_string(),
+                port: Some(port),
+                pin: "6789".to_string(),
+                device_name: None,
+            })
+            .expect("pair LAN DAP for handoff test");
+        let paired_dev = paired_snap.device.expect("paired LAN device");
+
+        let (conn_ip, conn_port, conn_pin, conn_name) = dap
+            .active_lan_connection_info(Some(&paired_dev.device_id))
+            .expect("active_lan_connection_info should succeed");
+        assert_eq!(conn_ip, "127.0.0.1");
+        assert_eq!(conn_port, port);
+        assert_eq!(conn_pin, "6789");
+        assert_eq!(conn_name, "FiiO M21 Wireless");
+
+        let svc_np = dap
+            .get_player_now_playing(None)
+            .expect("get_player_now_playing should succeed");
+        assert_eq!(svc_np.device_name, "FiiO M21 Wireless");
+        assert_eq!(svc_np.queue.len(), 2);
+
+        let target_name = dap
+            .push_handoff_to_player(None, &handoff_req)
+            .expect("push_handoff_to_player should succeed");
+        assert_eq!(target_name, "FiiO M21 Wireless");
+
+        dap.pause_lan_player_best_effort(None);
+        assert_eq!(state.pause_calls.lock().unwrap().len(), 2);
+        handle.abort();
+
+        // Older player returning 404 yields clear unsupported message and non-fatal pause
+        let legacy_state = MockLanServerState::new("6789");
+        let (legacy_port, legacy_handle) = spawn_mock_lan_server(legacy_state).await;
+        let legacy_ep = LanEndpoint {
+            port: legacy_port,
+            ..ep
+        };
+
+        let legacy_np = fetch_lan_now_playing(&legacy_ep, "6789");
+        match legacy_np {
+            Err(AppError::Network(msg)) => {
+                assert!(
+                    msg.contains("当前播放器版本暂不支持播放接力"),
+                    "unexpected 404 now-playing message: {msg}"
+                );
+            }
+            other => panic!("expected unsupported network error, got: {other:?}"),
+        }
+
+        let legacy_push = push_lan_handoff(&legacy_ep, "6789", &handoff_req);
+        match legacy_push {
+            Err(AppError::Network(msg)) => {
+                assert!(
+                    msg.contains("当前播放器版本暂不支持播放接力"),
+                    "unexpected 404 push message: {msg}"
+                );
+            }
+            other => panic!("expected unsupported network error, got: {other:?}"),
+        }
+
+        // Non-fatal pause on 404 never panics
+        pause_lan_player_best_effort(&legacy_ep, "6789");
+        legacy_handle.abort();
+    }
+
+    #[test]
+    fn v10_resolve_handoff_tracks_prefers_local_sqlite_and_falls_back_to_http_stream() {
+        let tmp = TempDir::new().unwrap();
+        let album_dir = tmp.path().join("Miles Davis - Kind of Blue");
+        std::fs::create_dir_all(&album_dir).unwrap();
+
+        // Real local FLAC file on disk
+        let local_flac_path = album_dir.join("01 - So What.flac");
+        let mut flac_stub = Vec::from(&b"fLaC"[..]);
+        flac_stub.extend_from_slice(&[0x80, 0x00, 0x00, 34]);
+        flac_stub.extend_from_slice(&[0u8; 34]);
+        std::fs::write(&local_flac_path, &flac_stub).unwrap();
+
+        // A stale DB path whose file does NOT exist on disk (must NOT be treated as local match!)
+        let deleted_flac_path = album_dir.join("03 - Blue in Green.flac");
+
+        let db = Database::new_in_memory().unwrap();
+        let album = LocalAlbum {
+            id: "alb-local-kob".to_string(),
+            title: "Kind of Blue".to_string(),
+            artist: "Miles Davis".to_string(),
+            format_badge: "FLAC · 24-bit / 96 kHz".to_string(),
+            sample_rate: 96_000,
+            bit_depth: 24,
+            cover_path: None,
+            cover_updated_at: 0,
+            folder_path: album_dir.to_string_lossy().into_owned(),
+            track_count: 2,
+            total_duration_secs: 889.0,
+            is_favorite: false,
+            added_at: 100,
+        };
+        db.upsert_local_album(&album).unwrap();
+        db.replace_album_tracks(
+            &album.id,
+            &[
+                LocalTrack {
+                    id: "loc-trk-1".to_string(),
+                    album_id: album.id.clone(),
+                    disc_no: 1,
+                    track_no: 1,
+                    title: "So What".to_string(),
+                    artist: "Miles Davis".to_string(),
+                    file_path: local_flac_path.to_string_lossy().into_owned(),
+                    cue_path: None,
+                    start_secs: 0.0,
+                    end_secs: None,
+                    duration_secs: 562.0,
+                    format: "FLAC".to_string(),
+                    sample_rate: 96_000,
+                    bit_depth: 24,
+                    channels: 2,
+                    bitrate_kbps: 2800,
+                    is_favorite: false,
+                    cover_path: None,
+                },
+                LocalTrack {
+                    id: "loc-trk-deleted".to_string(),
+                    album_id: album.id.clone(),
+                    disc_no: 1,
+                    track_no: 3,
+                    title: "Blue in Green".to_string(),
+                    artist: "Miles Davis".to_string(),
+                    file_path: deleted_flac_path.to_string_lossy().into_owned(),
+                    cue_path: None,
+                    start_secs: 0.0,
+                    end_secs: None,
+                    duration_secs: 327.0,
+                    format: "FLAC".to_string(),
+                    sample_rate: 96_000,
+                    bit_depth: 24,
+                    channels: 2,
+                    bitrate_kbps: 2600,
+                    is_favorite: false,
+                    cover_path: None,
+                },
+            ],
+        )
+        .unwrap();
+
+        let desc_local = HandoffTrackDescriptor {
+            id: "dap-trk-1".to_string(),
+            title: "So What".to_string(),
+            artist: "Miles Davis".to_string(),
+            album: "Kind of Blue".to_string(),
+            track_no: 1,
+            disc_no: 1,
+            relative_path: "Music/Miles Davis - Kind of Blue/01 - So What.flac".to_string(),
+            format: "FLAC".to_string(),
+            sample_rate: 96_000,
+            bit_depth: 24,
+            channels: 2,
+            bitrate_kbps: 2800,
+            duration_secs: 562.0,
+            stream_url: String::new(),
+        };
+        let desc_missing = HandoffTrackDescriptor {
+            id: "dap-trk-2".to_string(),
+            title: "Freddie Freeloader".to_string(),
+            artist: "Miles Davis".to_string(),
+            album: "Kind of Blue".to_string(),
+            track_no: 2,
+            disc_no: 1,
+            relative_path: "Music/Miles Davis - Kind of Blue/02 - Freddie Freeloader.flac"
+                .to_string(),
+            format: "FLAC".to_string(),
+            sample_rate: 96_000,
+            bit_depth: 24,
+            channels: 2,
+            bitrate_kbps: 2750,
+            duration_secs: 586.0,
+            stream_url: String::new(),
+        };
+        let desc_deleted_local = HandoffTrackDescriptor {
+            id: "dap-trk-3".to_string(),
+            title: "Blue in Green".to_string(),
+            artist: "Miles Davis".to_string(),
+            album: "Kind of Blue".to_string(),
+            track_no: 3,
+            disc_no: 1,
+            relative_path: "Music/Miles Davis - Kind of Blue/03 - Blue in Green.flac".to_string(),
+            format: "FLAC".to_string(),
+            sample_rate: 96_000,
+            bit_depth: 24,
+            channels: 2,
+            bitrate_kbps: 2600,
+            duration_secs: 327.0,
+            stream_url: String::new(),
+        };
+
+        // Case 1: current track matches real local file on disk; missing & deleted-disk tracks fall back to HTTP stream
+        let req_local_current = LanHandoffRequest {
+            position_secs: 35.0,
+            auto_play: true,
+            loop_mode: "list".to_string(),
+            source_base_url: None,
+            source_pin: Some("4829".to_string()),
+            source_device_name: Some("FiiO M21".to_string()),
+            current_track: Some(desc_local.clone()),
+            queue: vec![
+                desc_local.clone(),
+                desc_missing.clone(),
+                desc_deleted_local.clone(),
+            ],
+        };
+
+        let (resolved, start_idx, matched_local) =
+            crate::dap::resolve_handoff_queue_tracks(&db, &req_local_current, Some("192.168.1.88"))
+                .expect("resolve_handoff_queue_tracks should succeed");
+        assert_eq!(resolved.len(), 3);
+        assert_eq!(start_idx, 0);
+        assert!(matched_local, "existing local FLAC must match locally");
+        assert_eq!(resolved[0].id, "loc-trk-1");
+        assert_eq!(
+            resolved[0].file_path,
+            local_flac_path.to_string_lossy().as_ref()
+        );
+
+        assert_eq!(resolved[1].id, "dap::handoff::dap-trk-2");
+        assert_eq!(resolved[1].album_id, "dap::handoff::album::Kind of Blue");
+        assert_eq!(
+            resolved[1].file_path,
+            "http://192.168.1.88:28920/api/stream?trackId=dap-trk-2&pin=4829"
+        );
+        assert_eq!(resolved[1].sample_rate, 96_000);
+        assert_eq!(resolved[1].bit_depth, 24);
+        assert_eq!(resolved[1].bitrate_kbps, 2750);
+
+        // Stale DB row without disk file must also fall back to wireless HTTP stream
+        assert_eq!(resolved[2].id, "dap::handoff::dap-trk-3");
+        assert_eq!(
+            resolved[2].file_path,
+            "http://192.168.1.88:28920/api/stream?trackId=dap-trk-3&pin=4829"
+        );
+
+        // Case 2: current track is missing locally -> matched_local == false, start_index == 1
+        let req_remote_current = LanHandoffRequest {
+            current_track: Some(desc_missing.clone()),
+            ..req_local_current.clone()
+        };
+        let (resolved2, start_idx2, matched_local2) =
+            crate::dap::resolve_handoff_queue_tracks(&db, &req_remote_current, Some("192.168.1.88"))
+                .expect("remote current track resolution should succeed");
+        assert_eq!(resolved2.len(), 3);
+        assert_eq!(start_idx2, 1);
+        assert!(!matched_local2);
+        assert_eq!(resolved2[1].id, "dap::handoff::dap-trk-2");
+
+        // Case 3: absolute stream_url appends &pin when absent and preserves existing pin
+        let req_abs_url = LanHandoffRequest {
+            position_secs: 0.0,
+            auto_play: true,
+            loop_mode: "list".to_string(),
+            source_base_url: None,
+            source_pin: Some("4829".to_string()),
+            source_device_name: None,
+            current_track: Some(HandoffTrackDescriptor {
+                id: "abs-1".to_string(),
+                title: "All Blues".to_string(),
+                artist: "Miles Davis".to_string(),
+                album: "Kind of Blue".to_string(),
+                track_no: 4,
+                disc_no: 1,
+                stream_url: "http://10.0.0.5:28920/api/stream?trackId=abs-1".to_string(),
+                ..Default::default()
+            }),
+            queue: Vec::new(),
+        };
+        let (resolved3, start_idx3, matched_local3) =
+            crate::dap::resolve_handoff_queue_tracks(&db, &req_abs_url, None)
+                .expect("absolute stream_url fallback should succeed");
+        assert_eq!(resolved3.len(), 1);
+        assert_eq!(start_idx3, 0);
+        assert!(!matched_local3);
+        assert_eq!(
+            resolved3[0].file_path,
+            "http://10.0.0.5:28920/api/stream?trackId=abs-1&pin=4829"
+        );
+
+        // Case 4: empty queue and no current_track returns InvalidInput
+        let empty_req = LanHandoffRequest::default();
+        let empty_err = crate::dap::resolve_handoff_queue_tracks(&db, &empty_req, None);
+        assert!(matches!(empty_err, Err(AppError::InvalidInput(_))));
     }
 }

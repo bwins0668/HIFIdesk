@@ -1,12 +1,15 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDownLeft,
+  ArrowUpRight,
   Check,
   ChevronDown,
   ChevronRight,
   Loader2,
   RefreshCw,
   Settings2,
+  Wifi,
   X,
 } from 'lucide-react';
 import type { AudioSignalPath } from '../types/ipc';
@@ -237,6 +240,10 @@ const UnifiedAudioOutputPopoverContent: React.FC<{ onClose: () => void }> = ({ o
   const setChannelGuardEnabled = useAppStore((s) => s.setChannelGuardEnabled);
   const setReleaseExclusiveOnPause = useAppStore((s) => s.setReleaseExclusiveOnPause);
   const adoptSystemDefaultAudioDevice = useAppStore((s) => s.adoptSystemDefaultAudioDevice);
+  const dapDevice = useAppStore((s) => s.dapSnapshot.device);
+  const handoffBusy = useAppStore((s) => s.handoffBusy);
+  const pushHandoffToPlayer = useAppStore((s) => s.pushHandoffToPlayer);
+  const pullHandoffFromPlayer = useAppStore((s) => s.pullHandoffFromPlayer);
 
   const settingsDsdOutputMode = useAppStore((s) => s.settings.dsdOutputMode);
   const dsdTargetSampleRate = useAppStore((s) => s.settings.dsdTargetSampleRate);
@@ -261,7 +268,8 @@ const UnifiedAudioOutputPopoverContent: React.FC<{ onClose: () => void }> = ({ o
   const isAudition = useAppStore((s) => Boolean(s.playback.isAudition));
   const hasCurrentTrack = useAppStore((s) => Boolean(s.playback.currentTrack));
   const hasAuditionTrack = useAppStore((s) => Boolean(s.playback.auditionTrack));
-  const activeTrackId = useAppStore((s) => s.playback.currentTrack?.id ?? '');
+  const currentTrackId = useAppStore((s) => s.playback.currentTrack?.id);
+  const activeTrackId = currentTrackId ?? '';
   const currentTrackFilePath = useAppStore((s) => s.playback.currentTrack?.filePath ?? '');
   const currentTrackFormat = useAppStore((s) => s.playback.currentTrack?.format ?? '');
   const currentTrackSampleRate = useAppStore((s) => s.playback.currentTrack?.sampleRate ?? 0);
@@ -328,6 +336,7 @@ const UnifiedAudioOutputPopoverContent: React.FC<{ onClose: () => void }> = ({ o
         s.opticalRipModalOpen ||
           s.cueSplitModalOpen ||
           s.purityModalOpen ||
+          s.repackageModalOpen ||
           s.batchPurityModalOpen ||
           s.duplicateEditionsModalOpen ||
           s.coverRematchModalOpen ||
@@ -822,6 +831,10 @@ const UnifiedAudioOutputPopoverContent: React.FC<{ onClose: () => void }> = ({ o
     [dacCapabilities?.deviceName, outputDeviceName],
   );
 
+  const showLanHandoff = Boolean(
+    dapDevice && dapDevice.connected && dapDevice.transport === 'lanWifi',
+  );
+
   return (
     <>
       <div className="fixed inset-0 z-30 bg-black/25" onClick={onClose} />
@@ -1019,6 +1032,54 @@ const UnifiedAudioOutputPopoverContent: React.FC<{ onClose: () => void }> = ({ o
               </button>
             )}
           </div>
+
+          {/* Section 1.5: Wireless LAN Playback Handoff (when Wi-Fi player connected) */}
+          {showLanHandoff && dapDevice && (
+            <div className="px-4 py-2.5 bg-[#121419] space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[#ECEEF2] shrink-0">
+                  <Wifi className="w-3.5 h-3.5 text-[#D4A853] shrink-0" />
+                  <span>播放接力</span>
+                </span>
+                <span
+                  title={dapDevice.name}
+                  className="text-[11px] text-[#9BA1AE] truncate min-w-0"
+                >
+                  {dapDevice.name}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  disabled={!currentTrackId || handoffBusy}
+                  onClick={() => void pushHandoffToPlayer(dapDevice.deviceId)}
+                  className="px-2 py-1.5 rounded-lg bg-[#161920] hover:bg-white/[0.08] border border-white/[0.07] text-[12px] font-medium text-[#ECEEF2] inline-flex items-center justify-center gap-1 transition-colors disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+                >
+                  {handoffBusy ? (
+                    <Loader2 className="w-3 h-3 animate-spin text-[#D4A853] shrink-0" />
+                  ) : (
+                    <ArrowUpRight className="w-3.5 h-3.5 text-[#D4A853] shrink-0" />
+                  )}
+                  <span className="truncate">推送至播放器续播</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={handoffBusy}
+                  onClick={() => void pullHandoffFromPlayer(dapDevice.deviceId)}
+                  className="px-2 py-1.5 rounded-lg bg-[#161920] hover:bg-white/[0.08] border border-white/[0.07] text-[12px] font-medium text-[#ECEEF2] inline-flex items-center justify-center gap-1 transition-colors disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+                >
+                  {handoffBusy ? (
+                    <Loader2 className="w-3 h-3 animate-spin text-[#D4A853] shrink-0" />
+                  ) : (
+                    <ArrowDownLeft className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  )}
+                  <span className="truncate">拉取播放器当前播放</span>
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Section 2: Core Transport Controls */}
           <div className="bg-[#121419] divide-y divide-white/[0.06]">

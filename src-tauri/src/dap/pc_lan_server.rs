@@ -1,8 +1,10 @@
 //! Desktop Home LAN Media Sharing Server (`0.0.0.0:28930` HTTP/1.1 + `0.0.0.0:28931` UDP).
 //!
 //! Allows paired portable players on the same local network to discover this desktop library,
-//! browse albums and tracks, fetch covers, and stream lossless audio files (including PCM WAV
-//! slices of virtual `.cue` tracks) directly via HTTP 200 / HTTP 206 byte-range requests.
+//! browse albums/tracks/playlists, fetch covers, synchronize favorites and playlists, perform
+//! cross-device playback handoff, and stream lossless audio files (including on-the-fly virtual
+//! `.dsf` streams from uncompressed SACD `.iso` images and lossless PCM WAV slices from `.cue`
+//! sheets backed by WAV / RF64 / AIFF / AIFC / FLAC) via HTTP 200 / HTTP 206 byte-range requests.
 //!
 //! Security guarantees:
 //! - Default OFF; only binds network sockets when explicitly enabled.
@@ -11,28 +13,35 @@
 //!   constant-time XOR fold with zero early-exit timing shortcuts.
 //! - Media and cover lookups resolve strictly by SQLite `albumId` / `trackId` — never from
 //!   client-supplied filesystem paths.
-//! - Audio streaming reads asynchronously in 64 KiB chunks without loading full files into RAM.
+//! - Audio streaming runs in bounded 64 KiB chunks (`<= 256 KiB` in-flight) with zero temp files.
 
-use std::fs::File as StdFile;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
-use std::net::{IpAddr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::fs::{self, File};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket as TokioUdpSocket};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{mpsc, Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::audio::cue_splitter::{
+    align_cue_frame_index, probe_lossless_pcm_spec, stream_lossless_pcm_le_range, LosslessPcmSpec,
+};
+use crate::audio::sacd_iso::{parse_sacd_track_uri, SacdVirtualDsfReader};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
-use crate::models::{LocalAlbum, LocalTrack, PcLanServerStatus};
+use crate::models::{
+    LanHandoffRequest, LanHandoffResult, LanNowPlayingSnapshot, LocalAlbum, LocalTrack,
+    PcLanServerStatus,
+};
 
 pub const PC_LAN_HTTP_PORT: u16 = 28930;
 pub const PC_LAN_UDP_PORT: u16 = 28931;
@@ -45,18 +54,31 @@ const PC_LAN_PIN_SECRET_KEY: &str = "pc_lan_server_pin_v1";
 const PC_LAN_DEVICE_ID_SECRET_KEY: &str = "pc_lan_device_id_v1";
 
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const STREAM_CHANNEL_CAPACITY: usize = 4;
 const MAX_REQUEST_LINE_BYTES: usize = 16 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_FAVORITES_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PLAYLISTS_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HANDOFF_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONCURRENT_HTTP_CONNECTIONS: usize = 32;
 const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_TASK_TIMEOUT: Duration = Duration::from_secs(2);
-const WAV_HEADER_BYTES: u64 = 44;
-const MAX_WAV_CHUNKS_TO_SCAN: usize = 256;
+const WAV_HEADER_44_BYTES: u64 = 44;
+const RF64_HEADER_80_BYTES: u64 = 80;
+const MAX_RIFF_WAV_DATA_BYTES: u64 = (u32::MAX - 36) as u64;
+const MAX_VIRTUAL_FILENAME_CHARS: usize = 120;
 
-/// Standard `KSDATAFORMAT_SUBTYPE_PCM` GUID (`00000001-0000-0010-8000-00aa00389b71`).
-const WAV_SUBTYPE_PCM: [u8; 16] = [
-    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
-];
+/// Host bridge connecting the LAN HTTP server to desktop playback state, incoming handoff
+/// execution, and frontend library refresh notifications.
+pub trait PcLanBridge: Send + Sync + 'static {
+    fn now_playing_snapshot(&self) -> LanNowPlayingSnapshot;
+    fn apply_incoming_handoff(
+        &self,
+        req: LanHandoffRequest,
+        peer_ip: &str,
+    ) -> AppResult<LanHandoffResult>;
+    fn notify_library_changed(&self);
+}
 
 struct ServerRuntimeState {
     enabled: bool,
@@ -74,6 +96,7 @@ struct ServerRuntimeState {
 struct ConnectionContext {
     db: Database,
     pin: Arc<RwLock<String>>,
+    bridge: Arc<RwLock<Option<Arc<dyn PcLanBridge>>>>,
     device_name: String,
     device_id: String,
     http_port: u16,
@@ -83,6 +106,7 @@ struct ConnectionContext {
 pub struct PcLanServer {
     db: Database,
     pin: Arc<RwLock<String>>,
+    bridge: Arc<RwLock<Option<Arc<dyn PcLanBridge>>>>,
     device_id: String,
     device_name: String,
     lifecycle_lock: AsyncMutex<()>,
@@ -120,6 +144,7 @@ impl PcLanServer {
         Self {
             db,
             pin: Arc::new(RwLock::new(pin)),
+            bridge: Arc::new(RwLock::new(None)),
             device_id,
             device_name,
             lifecycle_lock: AsyncMutex::new(()),
@@ -135,6 +160,16 @@ impl PcLanServer {
                 udp_task: None,
             })),
         }
+    }
+
+    /// Attach or replace the desktop playback/handoff bridge (takes effect immediately even when
+    /// the server is already running).
+    pub fn set_bridge(&self, bridge: Arc<dyn PcLanBridge>) {
+        let mut guard = self
+            .bridge
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(bridge);
     }
 
     /// Start listening on the default LAN ports (`28930` TCP / `28931` UDP). Idempotent if running.
@@ -253,6 +288,7 @@ impl PcLanServer {
         let ctx = ConnectionContext {
             db: self.db.clone(),
             pin: Arc::clone(&self.pin),
+            bridge: Arc::clone(&self.bridge),
             device_name: self.device_name.clone(),
             device_id: self.device_id.clone(),
             http_port: actual_http_port,
@@ -411,6 +447,32 @@ fn write_pin(lock: &RwLock<String>, new_pin: String) {
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *guard = new_pin;
+}
+
+fn read_bridge(lock: &RwLock<Option<Arc<dyn PcLanBridge>>>) -> Option<Arc<dyn PcLanBridge>> {
+    lock.read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+fn normalize_peer_ip(peer: SocketAddr) -> String {
+    match peer.ip() {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            if segs[0..5] == [0, 0, 0, 0, 0] && segs[5] == 0xFFFF {
+                Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xFF) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xFF) as u8,
+                )
+                .to_string()
+            } else {
+                v6.to_string()
+            }
+        }
+    }
 }
 
 async fn await_task_shutdown(handle_opt: Option<JoinHandle<()>>) {
@@ -621,6 +683,9 @@ struct ParsedRequestHead {
     query: String,
     pin_header: Option<String>,
     range_header: Option<String>,
+    content_length: Option<u64>,
+    is_chunked: bool,
+    expect_continue: bool,
 }
 
 async fn read_line_with_timeout(
@@ -631,6 +696,17 @@ async fn read_line_with_timeout(
         .await
         .map_err(|_| AppError::Network("局域网 HTTP 连接读取超时".to_string()))?
         .map_err(AppError::from)
+}
+
+async fn read_exact_with_timeout(
+    reader: &mut BufReader<TcpStream>,
+    buf: &mut [u8],
+) -> AppResult<()> {
+    tokio::time::timeout(IDLE_CONNECTION_TIMEOUT, reader.read_exact(buf))
+        .await
+        .map_err(|_| AppError::Network("局域网 HTTP 请求体读取超时".to_string()))?
+        .map_err(AppError::from)?;
+    Ok(())
 }
 
 async fn write_all_with_timeout(stream: &mut TcpStream, data: &[u8]) -> AppResult<()> {
@@ -679,6 +755,9 @@ async fn read_request_head(
     let mut total_hdr_bytes = n;
     let mut pin_header = None;
     let mut range_header = None;
+    let mut content_length = None;
+    let mut is_chunked = false;
+    let mut expect_continue = false;
 
     loop {
         let mut line = String::new();
@@ -701,6 +780,19 @@ async fn read_request_head(
                 pin_header = Some(val.to_string());
             } else if key.eq_ignore_ascii_case("range") && !val.is_empty() {
                 range_header = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("content-length") && !val.is_empty() {
+                let parsed = val
+                    .parse::<u64>()
+                    .map_err(|_| AppError::Parse("无效的 Content-Length 请求头".to_string()))?;
+                content_length = Some(parsed);
+            } else if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if key.eq_ignore_ascii_case("expect")
+                && val.eq_ignore_ascii_case("100-continue")
+            {
+                expect_continue = true;
             }
         }
     }
@@ -711,7 +803,75 @@ async fn read_request_head(
         query,
         pin_header,
         range_header,
+        content_length,
+        is_chunked,
+        expect_continue,
     }))
+}
+
+async fn read_bounded_body(
+    reader: &mut BufReader<TcpStream>,
+    head: &ParsedRequestHead,
+    max_bytes: usize,
+) -> AppResult<Vec<u8>> {
+    if !head.is_chunked {
+        let len_u64 = head.content_length.unwrap_or(0);
+        if len_u64 > max_bytes as u64 {
+            return Err(AppError::SecurityViolation(
+                "请求体超过允许大小上限".to_string(),
+            ));
+        }
+    }
+
+    if head.expect_continue {
+        write_all_with_timeout(reader.get_mut(), b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+        tokio::time::timeout(IDLE_CONNECTION_TIMEOUT, reader.get_mut().flush())
+            .await
+            .map_err(|_| AppError::Network("局域网 HTTP 刷新超时".to_string()))?
+            .map_err(AppError::from)?;
+    }
+
+    if head.is_chunked {
+        let mut out = Vec::new();
+        loop {
+            let mut size_line = String::new();
+            let got = read_line_with_timeout(reader, &mut size_line).await?;
+            if got == 0 {
+                break;
+            }
+            let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
+            let chunk_len = usize::from_str_radix(hex_part, 16)
+                .map_err(|_| AppError::Parse("无效的 chunked 长度".to_string()))?;
+            if chunk_len == 0 {
+                loop {
+                    let mut trailer = String::new();
+                    let n = read_line_with_timeout(reader, &mut trailer).await?;
+                    if n == 0 || trailer.trim().is_empty() {
+                        break;
+                    }
+                }
+                break;
+            }
+            if out.len().saturating_add(chunk_len) > max_bytes {
+                return Err(AppError::SecurityViolation(
+                    "请求体超过允许大小上限".to_string(),
+                ));
+            }
+            let prev_len = out.len();
+            out.resize(prev_len + chunk_len, 0);
+            read_exact_with_timeout(reader, &mut out[prev_len..]).await?;
+            let mut crlf = [0u8; 2];
+            read_exact_with_timeout(reader, &mut crlf).await?;
+        }
+        return Ok(out);
+    }
+
+    let len = head.content_length.unwrap_or(0) as usize;
+    let mut buf = vec![0u8; len];
+    if len > 0 {
+        read_exact_with_timeout(reader, &mut buf).await?;
+    }
+    Ok(buf)
 }
 
 fn extract_query_param(query: &str, key: &str) -> Option<String> {
@@ -731,7 +891,7 @@ fn extract_query_param(query: &str, key: &str) -> Option<String> {
 async fn write_cors_preflight(stream: &mut TcpStream) -> AppResult<()> {
     let resp = "HTTP/1.1 204 No Content\r\n\
          Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
+         Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\n\
          Access-Control-Allow-Headers: Content-Type, Range, X-HiRes-Pin\r\n\
          Access-Control-Expose-Headers: Accept-Ranges, Content-Range, Content-Length, X-HiRes-Cue-Start, X-HiRes-Cue-End\r\n\
          Access-Control-Max-Age: 600\r\n\
@@ -781,7 +941,7 @@ async fn write_error_json(
 
 async fn handle_http_connection(
     stream: TcpStream,
-    _peer_addr: SocketAddr,
+    peer_addr: SocketAddr,
     ctx: ConnectionContext,
 ) -> AppResult<()> {
     let mut reader = BufReader::with_capacity(8 * 1024, stream);
@@ -794,7 +954,7 @@ async fn handle_http_connection(
     }
 
     let head_only = head.method == "HEAD";
-    if head.method != "GET" && !head_only {
+    if !matches!(head.method.as_str(), "GET" | "HEAD" | "POST") {
         return write_error_json(
             reader.get_mut(),
             "405 Method Not Allowed",
@@ -823,17 +983,59 @@ async fn handle_http_connection(
         .await;
     }
 
-    match head.path.as_str() {
-        "/api/status" => handle_api_status(reader.get_mut(), &ctx, head_only).await,
-        "/api/library" => handle_api_library(reader.get_mut(), &ctx, head_only).await,
-        "/api/album" => handle_api_album(reader.get_mut(), &ctx, &head.query, head_only).await,
-        "/api/cover" => handle_api_cover(reader.get_mut(), &ctx, &head.query, head_only).await,
-        "/api/stream" => {
+    let peer_ip = normalize_peer_ip(peer_addr);
+
+    match (head.method.as_str(), head.path.as_str()) {
+        ("GET" | "HEAD", "/api/status") => handle_api_status(reader.get_mut(), &ctx, head_only).await,
+        ("GET" | "HEAD", "/api/library") => handle_api_library(reader.get_mut(), &ctx, head_only).await,
+        ("GET" | "HEAD", "/api/album") => {
+            handle_api_album(reader.get_mut(), &ctx, &head.query, head_only).await
+        }
+        ("GET" | "HEAD", "/api/cover") => {
+            handle_api_cover(reader.get_mut(), &ctx, &head.query, head_only).await
+        }
+        ("GET" | "HEAD", "/api/stream") => {
             handle_api_stream(
                 reader.get_mut(),
                 &ctx,
                 &head.query,
                 head.range_header.as_deref(),
+                head_only,
+            )
+            .await
+        }
+        ("GET" | "HEAD", "/api/playlists") => {
+            handle_api_playlists(reader.get_mut(), &ctx, head_only).await
+        }
+        ("GET" | "HEAD", "/api/now-playing") => {
+            handle_api_now_playing(reader.get_mut(), &ctx, head_only).await
+        }
+        ("POST", "/api/favorites/sync") => {
+            handle_api_favorites_sync(&mut reader, &head, &ctx).await
+        }
+        ("POST", "/api/playlists/sync") => {
+            handle_api_playlists_sync(&mut reader, &head, &ctx).await
+        }
+        ("POST", "/api/handoff") => {
+            handle_api_handoff(&mut reader, &head, &ctx, &peer_ip).await
+        }
+        (
+            _,
+            "/api/status"
+            | "/api/library"
+            | "/api/album"
+            | "/api/cover"
+            | "/api/stream"
+            | "/api/playlists"
+            | "/api/now-playing"
+            | "/api/favorites/sync"
+            | "/api/playlists/sync"
+            | "/api/handoff",
+        ) => {
+            write_error_json(
+                reader.get_mut(),
+                "405 Method Not Allowed",
+                "method_not_allowed",
                 head_only,
             )
             .await
@@ -863,18 +1065,26 @@ struct ApiAlbumSummary {
     id: String,
     title: String,
     artist: String,
+    format_spec: String,
     format_badge: String,
     sample_rate: u32,
     bit_depth: u16,
     track_count: u32,
     total_duration_secs: f64,
-    has_cover: bool,
+    relative_path: String,
+    folder_name: String,
     folder_path: String,
+    has_cover: bool,
+    is_favorite: bool,
+    total_bytes: u64,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ApiLibraryPayload {
+struct ApiLibraryPayload<'a> {
+    device_name: &'a str,
+    device_id: &'a str,
+    track_count: u32,
     albums: Vec<ApiAlbumSummary>,
 }
 
@@ -887,6 +1097,9 @@ struct ApiTrackSummary {
     track_no: u32,
     title: String,
     artist: String,
+    album: String,
+    file_name: String,
+    relative_path: String,
     duration_secs: f64,
     format: String,
     sample_rate: u32,
@@ -904,6 +1117,102 @@ struct ApiAlbumDetailPayload {
     tracks: Vec<ApiTrackSummary>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiPlaylistEntry {
+    id: String,
+    name: String,
+    track_count: u32,
+    m3u8: String,
+    tracks: Vec<ApiTrackSummary>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiPlaylistsResponse {
+    ok: bool,
+    playlists: Vec<ApiPlaylistEntry>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiFavoriteTrackRef {
+    #[serde(default, alias = "path", alias = "filePath", alias = "rel")]
+    relative_path: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    artist: Option<String>,
+    #[serde(default)]
+    album: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiFavoriteAlbumRef {
+    #[serde(default, alias = "relativeDir", alias = "path", alias = "folderPath")]
+    relative_path: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    artist: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiFavoritesSyncRequest {
+    #[serde(default)]
+    tracks: Vec<ApiFavoriteTrackRef>,
+    #[serde(default)]
+    albums: Vec<ApiFavoriteAlbumRef>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum ApiPlaylistTrackRef {
+    PathOnly(String),
+    Structured {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default, alias = "path", alias = "relativePath", alias = "filePath")]
+        rel: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        artist: Option<String>,
+        #[serde(default)]
+        album: Option<String>,
+        #[serde(default, alias = "track_no")]
+        track_no: Option<u32>,
+    },
+}
+
+const fn default_playlist_replace() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiPlaylistItemPayload {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    m3u8: Option<String>,
+    #[serde(default)]
+    tracks: Vec<ApiPlaylistTrackRef>,
+    #[serde(default = "default_playlist_replace")]
+    replace: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum ApiPlaylistSyncPayload {
+    Batch {
+        playlists: Vec<ApiPlaylistItemPayload>,
+    },
+    Single(ApiPlaylistItemPayload),
+}
+
 fn album_has_existing_cover(album: &LocalAlbum) -> bool {
     album
         .cover_path
@@ -913,34 +1222,312 @@ fn album_has_existing_cover(album: &LocalAlbum) -> bool {
         .is_some_and(|p| Path::new(p).is_file())
 }
 
-fn to_api_album_summary(album: LocalAlbum) -> ApiAlbumSummary {
+fn normalize_slashes(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!("//{rest}"))
+        .unwrap_or_else(|| trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed).to_string());
+    stripped.replace('\\', "/")
+}
+
+fn normalize_rel_lookup_key(raw: &str) -> String {
+    normalize_slashes(raw)
+        .trim_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn normalize_meta_match_token(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn strip_root_prefix_case_insensitive(path_norm: &str, root_norm: &str) -> Option<String> {
+    let clean_root = root_norm.trim_end_matches('/');
+    if clean_root.is_empty() {
+        return None;
+    }
+    let path_segs: Vec<&str> = path_norm.split('/').filter(|s| !s.is_empty()).collect();
+    let root_segs: Vec<&str> = clean_root.split('/').filter(|s| !s.is_empty()).collect();
+    if root_segs.is_empty() || path_segs.len() <= root_segs.len() {
+        return None;
+    }
+    let matched = root_segs
+        .iter()
+        .zip(path_segs.iter())
+        .all(|(r, p)| r.eq_ignore_ascii_case(p));
+    if matched {
+        Some(path_segs[root_segs.len()..].join("/"))
+    } else {
+        None
+    }
+}
+
+fn collect_library_roots(db: &Database) -> Vec<String> {
+    let mut roots = Vec::new();
+    if let Ok(settings) = db.get_settings() {
+        if !settings.default_download_dir.trim().is_empty() {
+            roots.push(normalize_slashes(&settings.default_download_dir));
+        }
+        for dir in settings.extra_library_dirs {
+            if !dir.trim().is_empty() {
+                roots.push(normalize_slashes(&dir));
+            }
+        }
+    }
+    roots
+}
+
+fn extract_folder_leaf_name(folder_path: &str, fallback_title: &str) -> String {
+    let norm = normalize_slashes(folder_path);
+    norm.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_title.trim())
+        .to_string()
+}
+
+fn compute_album_relative_path(album: &LocalAlbum, library_roots: &[String]) -> String {
+    let folder_norm = normalize_slashes(&album.folder_path);
+    for root in library_roots {
+        if let Some(rel) = strip_root_prefix_case_insensitive(&folder_norm, root) {
+            if !rel.is_empty() {
+                return rel;
+            }
+        }
+    }
+    let segs: Vec<&str> = folder_norm
+        .split('/')
+        .filter(|s| !s.is_empty() && !s.ends_with(':'))
+        .collect();
+    if segs.len() >= 2 {
+        format!("{}/{}", segs[segs.len() - 2], segs[segs.len() - 1])
+    } else if let Some(last) = segs.last() {
+        (*last).to_string()
+    } else {
+        album.title.clone()
+    }
+}
+
+fn build_album_format_spec(album: &LocalAlbum) -> String {
+    let badge = album.format_badge.trim();
+    if !badge.is_empty() {
+        return badge.to_string();
+    }
+    if album.sample_rate > 0 && album.bit_depth > 0 {
+        if album.bit_depth == 1 && album.sample_rate >= 2_822_400 {
+            let mult = (album.sample_rate as f64 / 44_100.0).round() as u32;
+            return format!(
+                "DSD{mult} · 1-bit / {:.4} MHz",
+                album.sample_rate as f64 / 1_000_000.0
+            );
+        }
+        let rate = if album.sample_rate % 1000 == 0 {
+            format!("{} kHz", album.sample_rate / 1000)
+        } else {
+            format!("{:.1} kHz", album.sample_rate as f64 / 1000.0)
+        };
+        format!("{}-bit / {rate}", album.bit_depth)
+    } else {
+        String::new()
+    }
+}
+
+fn sanitize_virtual_filename_title(raw: &str, track_no: u32) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_VIRTUAL_FILENAME_CHARS));
+    for ch in raw.chars() {
+        if ch == '\0' || ch.is_control() {
+            continue;
+        }
+        let mapped = match ch {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            other => other,
+        };
+        cleaned.push(mapped);
+    }
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim().trim_end_matches(['.', ' ']);
+    let mut truncated = String::new();
+    for ch in trimmed.chars().take(MAX_VIRTUAL_FILENAME_CHARS) {
+        truncated.push(ch);
+    }
+    let final_str = truncated.trim().trim_end_matches(['.', ' ']);
+    if final_str.is_empty() {
+        format!("Track {:02}", track_no.max(1))
+    } else {
+        final_str.to_string()
+    }
+}
+
+fn to_api_album_summary(
+    album: LocalAlbum,
+    library_roots: &[String],
+    total_bytes: u64,
+) -> ApiAlbumSummary {
     let has_cover = album_has_existing_cover(&album);
+    let format_spec = build_album_format_spec(&album);
+    let relative_path = compute_album_relative_path(&album, library_roots);
+    let folder_name = extract_folder_leaf_name(&album.folder_path, &album.title);
     ApiAlbumSummary {
         id: album.id,
         title: album.title,
         artist: album.artist,
+        format_spec,
         format_badge: album.format_badge,
         sample_rate: album.sample_rate,
         bit_depth: album.bit_depth,
         track_count: album.track_count,
         total_duration_secs: album.total_duration_secs,
-        has_cover,
+        relative_path,
+        folder_name,
         folder_path: album.folder_path,
+        has_cover,
+        is_favorite: album.is_favorite,
+        total_bytes,
     }
 }
 
 fn is_virtual_cue_track(track: &LocalTrack) -> bool {
-    track.cue_path.is_some() && (track.start_secs > 0.0 || track.end_secs.is_some())
+    track
+        .cue_path
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+        && parse_sacd_track_uri(track.cue_path.as_deref()).is_none()
 }
 
-fn compute_track_stream_size_bytes(track: &LocalTrack) -> u64 {
-    let path = Path::new(&track.file_path);
-    if is_virtual_cue_track(track) {
-        if let Some(slice) = inspect_pcm_wav_cue_slice(path, track.start_secs, track.end_secs) {
-            return WAV_HEADER_BYTES.saturating_add(slice.slice_len);
+fn physical_file_size(
+    file_path: &str,
+    probe_cache: Option<&HashMap<String, (u64, i64, String)>>,
+) -> u64 {
+    if let Some((sz, _, _)) = probe_cache.and_then(|m| m.get(file_path)) {
+        if *sz > 0 {
+            return *sz;
         }
     }
-    std::fs::metadata(path).ok().map(|m| m.len()).unwrap_or(0)
+    std::fs::metadata(Path::new(file_path))
+        .ok()
+        .map(|m| m.len())
+        .unwrap_or(0)
+}
+
+fn resolve_track_wire_fields(
+    tr: &LocalTrack,
+    album_folder_path: &str,
+    album_rel_path: &str,
+    probe_cache: Option<&HashMap<String, (u64, i64, String)>>,
+    spec_cache: &mut HashMap<String, Option<LosslessPcmSpec>>,
+) -> (String, String, String, u64) {
+    // 1. Virtual SACD ISO track (`sacd-iso://track/<N>`)
+    if let Some(track_no) = parse_sacd_track_uri(tr.cue_path.as_deref()) {
+        let safe_title = sanitize_virtual_filename_title(&tr.title, tr.track_no);
+        let file_name = format!("{:02} {safe_title}.dsf", tr.track_no);
+        let relative_path = if album_rel_path.is_empty() {
+            file_name.clone()
+        } else {
+            format!("{album_rel_path}/{file_name}")
+        };
+        let size_bytes = SacdVirtualDsfReader::open(Path::new(&tr.file_path), track_no)
+            .ok()
+            .map(|r| r.total_len())
+            .unwrap_or(0);
+        return ("DSF".to_string(), file_name, relative_path, size_bytes);
+    }
+
+    // 2. Virtual `.cue` track backed by lossless PCM / FLAC container
+    if is_virtual_cue_track(tr) {
+        let spec_opt = if let Some(cached) = spec_cache.get(&tr.file_path) {
+            *cached
+        } else {
+            let probed = probe_lossless_pcm_spec(Path::new(&tr.file_path)).ok();
+            spec_cache.insert(tr.file_path.clone(), probed);
+            probed
+        };
+        if let Some(slice) =
+            spec_opt.and_then(|s| lossless_cue_slice_from_spec(s, tr.start_secs, tr.end_secs))
+        {
+            let safe_title = sanitize_virtual_filename_title(&tr.title, tr.track_no);
+            let file_name = format!("{:02} {safe_title}.wav", tr.track_no);
+            let relative_path = if album_rel_path.is_empty() {
+                file_name.clone()
+            } else {
+                format!("{album_rel_path}/{file_name}")
+            };
+            return (
+                "WAV".to_string(),
+                file_name,
+                relative_path,
+                slice.total_len(),
+            );
+        }
+    }
+
+    // 3. Regular physical file (or exotic CUE container fallback)
+    let file_name = Path::new(&tr.file_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&tr.title)
+        .to_string();
+    let file_norm = normalize_slashes(&tr.file_path);
+    let album_folder_norm = normalize_slashes(album_folder_path);
+    let relative_path = if let Some(sub_rel) =
+        strip_root_prefix_case_insensitive(&file_norm, &album_folder_norm)
+    {
+        if album_rel_path.is_empty() {
+            sub_rel
+        } else {
+            format!("{album_rel_path}/{sub_rel}")
+        }
+    } else if album_rel_path.is_empty() {
+        file_name.clone()
+    } else {
+        format!("{album_rel_path}/{file_name}")
+    };
+    let size_bytes = physical_file_size(&tr.file_path, probe_cache);
+    (tr.format.clone(), file_name, relative_path, size_bytes)
+}
+
+fn to_api_track_summary(
+    tr: LocalTrack,
+    album_title: &str,
+    album_folder_path: &str,
+    album_rel_path: &str,
+    probe_cache: Option<&HashMap<String, (u64, i64, String)>>,
+    spec_cache: &mut HashMap<String, Option<LosslessPcmSpec>>,
+) -> ApiTrackSummary {
+    let (format, file_name, relative_path, size_bytes) = resolve_track_wire_fields(
+        &tr,
+        album_folder_path,
+        album_rel_path,
+        probe_cache,
+        spec_cache,
+    );
+    ApiTrackSummary {
+        id: tr.id,
+        album_id: tr.album_id,
+        disc_no: tr.disc_no.max(1),
+        track_no: tr.track_no,
+        title: tr.title,
+        artist: tr.artist,
+        album: album_title.to_string(),
+        file_name,
+        relative_path,
+        duration_secs: tr.duration_secs,
+        format,
+        sample_rate: tr.sample_rate,
+        bit_depth: tr.bit_depth,
+        channels: tr.channels,
+        bitrate_kbps: tr.bitrate_kbps,
+        is_favorite: tr.is_favorite,
+        size_bytes,
+    }
 }
 
 async fn handle_api_status(
@@ -971,14 +1558,61 @@ async fn handle_api_library(
     head_only: bool,
 ) -> AppResult<()> {
     let db = ctx.db.clone();
-    let albums = tokio::task::spawn_blocking(move || -> AppResult<Vec<ApiAlbumSummary>> {
-        let raw_albums = db.list_local_albums(None, None, false)?;
-        Ok(raw_albums.into_iter().map(to_api_album_summary).collect())
-    })
-    .await
-    .map_err(|e| AppError::Internal(format!("读取曲库列表失败: {e}")))??;
+    let (albums, total_tracks) =
+        tokio::task::spawn_blocking(move || -> AppResult<(Vec<ApiAlbumSummary>, u32)> {
+            let raw_albums = db.list_local_albums(None, None, false)?;
+            let all_tracks = db.list_all_local_tracks(None, None).unwrap_or_default();
+            let probe_cache = db.load_local_probe_cache_map().unwrap_or_default();
+            let library_roots = collect_library_roots(&db);
 
-    write_json_response(stream, "200 OK", &ApiLibraryPayload { albums }, head_only).await
+            let mut tracks_by_album: HashMap<String, Vec<LocalTrack>> = HashMap::new();
+            for tr in all_tracks {
+                tracks_by_album
+                    .entry(tr.album_id.clone())
+                    .or_default()
+                    .push(tr);
+            }
+
+            let mut spec_cache: HashMap<String, Option<LosslessPcmSpec>> = HashMap::new();
+            let mut api_albums = Vec::with_capacity(raw_albums.len());
+            for alb in raw_albums {
+                let alb_rel = compute_album_relative_path(&alb, &library_roots);
+                let total_bytes: u64 = tracks_by_album
+                    .get(&alb.id)
+                    .map(|list| {
+                        list.iter()
+                            .map(|tr| {
+                                let (_, _, _, sz) = resolve_track_wire_fields(
+                                    tr,
+                                    &alb.folder_path,
+                                    &alb_rel,
+                                    Some(&probe_cache),
+                                    &mut spec_cache,
+                                );
+                                sz
+                            })
+                            .fold(0u64, u64::saturating_add)
+                    })
+                    .unwrap_or(0);
+                api_albums.push(to_api_album_summary(alb, &library_roots, total_bytes));
+            }
+
+            let track_count = db
+                .count_library()
+                .map(|(_, t)| t)
+                .unwrap_or_else(|_| api_albums.iter().map(|a| a.track_count).sum());
+            Ok((api_albums, track_count))
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("读取曲库列表失败: {e}")))??;
+
+    let payload = ApiLibraryPayload {
+        device_name: &ctx.device_name,
+        device_id: &ctx.device_id,
+        track_count: total_tracks,
+        albums,
+    };
+    write_json_response(stream, "200 OK", &payload, head_only).await
 }
 
 async fn handle_api_album(
@@ -1002,31 +1636,31 @@ async fn handle_api_album(
             return Ok(None);
         };
         let tracks = db.get_album_tracks(&album.id)?;
-        let api_tracks = tracks
+        let probe_cache = db.load_local_probe_cache_map().unwrap_or_default();
+        let library_roots = collect_library_roots(&db);
+        let album_rel = compute_album_relative_path(&album, &library_roots);
+        let mut spec_cache: HashMap<String, Option<LosslessPcmSpec>> = HashMap::new();
+
+        let api_tracks: Vec<ApiTrackSummary> = tracks
             .into_iter()
             .map(|tr| {
-                let size_bytes = compute_track_stream_size_bytes(&tr);
-                ApiTrackSummary {
-                    id: tr.id,
-                    album_id: tr.album_id,
-                    disc_no: tr.disc_no.max(1),
-                    track_no: tr.track_no,
-                    title: tr.title,
-                    artist: tr.artist,
-                    duration_secs: tr.duration_secs,
-                    format: tr.format,
-                    sample_rate: tr.sample_rate,
-                    bit_depth: tr.bit_depth,
-                    channels: tr.channels,
-                    bitrate_kbps: tr.bitrate_kbps,
-                    is_favorite: tr.is_favorite,
-                    size_bytes,
-                }
+                to_api_track_summary(
+                    tr,
+                    &album.title,
+                    &album.folder_path,
+                    &album_rel,
+                    Some(&probe_cache),
+                    &mut spec_cache,
+                )
             })
             .collect();
+        let total_bytes: u64 = api_tracks
+            .iter()
+            .map(|t| t.size_bytes)
+            .fold(0u64, u64::saturating_add);
 
         Ok(Some(ApiAlbumDetailPayload {
-            album: to_api_album_summary(album),
+            album: to_api_album_summary(album, &library_roots, total_bytes),
             tracks: api_tracks,
         }))
     })
@@ -1036,6 +1670,918 @@ async fn handle_api_album(
     match detail_opt {
         Some(payload) => write_json_response(stream, "200 OK", &payload, head_only).await,
         None => write_error_json(stream, "404 Not Found", "album_not_found", head_only).await,
+    }
+}
+
+// ============================================================================
+// Bidirectional Favorites Sync (`POST /api/favorites/sync`)
+// ============================================================================
+
+fn sync_favorites_into_desktop_db(
+    db: &Database,
+    payload: ApiFavoritesSyncRequest,
+) -> AppResult<(u32, u32, serde_json::Value)> {
+    let all_albums = db.list_local_albums(None, None, false)?;
+    let all_tracks = db.list_all_local_tracks(None, None)?;
+    let probe_cache = db.load_local_probe_cache_map().unwrap_or_default();
+    let library_roots = collect_library_roots(db);
+    let mut spec_cache: HashMap<String, Option<LosslessPcmSpec>> = HashMap::new();
+
+    let mut album_by_id: HashMap<String, (String, String, String)> =
+        HashMap::with_capacity(all_albums.len());
+    let mut already_fav_albums: HashSet<String> = HashSet::new();
+    let mut album_rel_index: HashMap<String, String> = HashMap::with_capacity(all_albums.len() * 2);
+    let mut album_meta_index: HashMap<(String, String), String> = HashMap::new();
+
+    for alb in &all_albums {
+        if alb.is_favorite {
+            already_fav_albums.insert(alb.id.clone());
+        }
+        let rel = compute_album_relative_path(alb, &library_roots);
+        let leaf = extract_folder_leaf_name(&alb.folder_path, &alb.title);
+        album_by_id.insert(
+            alb.id.clone(),
+            (alb.title.clone(), alb.folder_path.clone(), rel.clone()),
+        );
+
+        let rel_key = normalize_rel_lookup_key(&rel);
+        if !rel_key.is_empty() {
+            album_rel_index
+                .entry(rel_key)
+                .or_insert_with(|| alb.id.clone());
+        }
+        let leaf_key = normalize_rel_lookup_key(&leaf);
+        if !leaf_key.is_empty() {
+            album_rel_index
+                .entry(leaf_key)
+                .or_insert_with(|| alb.id.clone());
+        }
+        let tn = normalize_meta_match_token(&alb.title);
+        let an = normalize_meta_match_token(&alb.artist);
+        if !tn.is_empty() {
+            album_meta_index
+                .entry((tn, an))
+                .or_insert_with(|| alb.id.clone());
+        }
+    }
+
+    let mut already_fav_tracks: HashSet<String> = HashSet::new();
+    let mut track_rel_index: HashMap<String, String> = HashMap::with_capacity(all_tracks.len() * 2);
+    let mut track_suffix2_index: HashMap<String, String> = HashMap::new();
+    let mut track_filename_index: HashMap<String, Vec<String>> = HashMap::new();
+    let mut track_full_meta_index: HashMap<(String, String, String), String> = HashMap::new();
+    let mut track_ta_index: HashMap<(String, String), String> = HashMap::new();
+
+    for tr in &all_tracks {
+        if tr.is_favorite {
+            already_fav_tracks.insert(tr.id.clone());
+        }
+        let (alb_title, alb_folder, alb_rel) = album_by_id
+            .get(&tr.album_id)
+            .cloned()
+            .unwrap_or_default();
+        let (_, wire_fname, wire_rel, _) = resolve_track_wire_fields(
+            tr,
+            &alb_folder,
+            &alb_rel,
+            Some(&probe_cache),
+            &mut spec_cache,
+        );
+
+        for candidate_path in [wire_rel.as_str(), tr.file_path.as_str()] {
+            let key = normalize_rel_lookup_key(candidate_path);
+            if key.is_empty() {
+                continue;
+            }
+            track_rel_index
+                .entry(key.clone())
+                .or_insert_with(|| tr.id.clone());
+            let segs: Vec<&str> = key.split('/').filter(|s| !s.is_empty()).collect();
+            if segs.len() >= 2 {
+                let s2 = format!("{}/{}", segs[segs.len() - 2], segs[segs.len() - 1]);
+                track_suffix2_index
+                    .entry(s2)
+                    .or_insert_with(|| tr.id.clone());
+            }
+            if let Some(last) = segs.last() {
+                let entry = track_filename_index.entry((*last).to_string()).or_default();
+                if !entry.contains(&tr.id) {
+                    entry.push(tr.id.clone());
+                }
+            }
+        }
+        let wf_key = normalize_rel_lookup_key(&wire_fname);
+        if !wf_key.is_empty() {
+            let entry = track_filename_index.entry(wf_key).or_default();
+            if !entry.contains(&tr.id) {
+                entry.push(tr.id.clone());
+            }
+        }
+
+        let tn = normalize_meta_match_token(&tr.title);
+        let an = normalize_meta_match_token(&tr.artist);
+        let aln = normalize_meta_match_token(&alb_title);
+        if !tn.is_empty() {
+            track_full_meta_index
+                .entry((tn.clone(), an.clone(), aln))
+                .or_insert_with(|| tr.id.clone());
+            track_ta_index
+                .entry((tn, an))
+                .or_insert_with(|| tr.id.clone());
+        }
+    }
+
+    let mut new_fav_track_ids: Vec<String> = Vec::new();
+    let mut seen_tids: HashSet<String> = HashSet::new();
+    for item in &payload.tracks {
+        let mut resolved: Option<String> = None;
+        if let Some(ref raw_rel) = item.relative_path {
+            let key = normalize_rel_lookup_key(raw_rel);
+            if !key.is_empty() {
+                resolved = track_rel_index.get(&key).cloned().or_else(|| {
+                    let segs: Vec<&str> = key.split('/').filter(|s| !s.is_empty()).collect();
+                    if segs.len() >= 2 {
+                        let s2 = format!("{}/{}", segs[segs.len() - 2], segs[segs.len() - 1]);
+                        if let Some(id) = track_suffix2_index.get(&s2) {
+                            return Some(id.clone());
+                        }
+                    }
+                    segs.last().and_then(|fname| {
+                        track_filename_index.get(*fname).and_then(|ids| {
+                            if ids.len() == 1 {
+                                ids.first().cloned()
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                });
+            }
+        }
+        if resolved.is_none() {
+            if let Some(tn) = item.title.as_deref().map(normalize_meta_match_token) {
+                if !tn.is_empty() {
+                    let an = item
+                        .artist
+                        .as_deref()
+                        .map(normalize_meta_match_token)
+                        .unwrap_or_default();
+                    let aln = item
+                        .album
+                        .as_deref()
+                        .map(normalize_meta_match_token)
+                        .unwrap_or_default();
+                    resolved = track_full_meta_index
+                        .get(&(tn.clone(), an.clone(), aln))
+                        .cloned()
+                        .or_else(|| track_ta_index.get(&(tn, an)).cloned());
+                }
+            }
+        }
+        if resolved.is_none() {
+            if let Some(ref raw_rel) = item.relative_path {
+                let key = normalize_rel_lookup_key(raw_rel);
+                if let Some(fname) = key.rsplit('/').next().filter(|s| !s.is_empty()) {
+                    resolved = track_filename_index
+                        .get(fname)
+                        .and_then(|ids| ids.first().cloned());
+                }
+            }
+        }
+        if let Some(tid) = resolved {
+            if !already_fav_tracks.contains(&tid) && seen_tids.insert(tid.clone()) {
+                new_fav_track_ids.push(tid);
+            }
+        }
+    }
+
+    let mut new_fav_album_ids: Vec<String> = Vec::new();
+    let mut seen_aids: HashSet<String> = HashSet::new();
+    for item in &payload.albums {
+        let mut resolved: Option<String> = None;
+        if let Some(ref raw_rel) = item.relative_path {
+            let key = normalize_rel_lookup_key(raw_rel);
+            if !key.is_empty() {
+                resolved = album_rel_index.get(&key).cloned().or_else(|| {
+                    key.rsplit('/')
+                        .next()
+                        .and_then(|leaf| album_rel_index.get(leaf).cloned())
+                });
+            }
+        }
+        if resolved.is_none() {
+            if let Some(tn) = item.title.as_deref().map(normalize_meta_match_token) {
+                if !tn.is_empty() {
+                    let an = item
+                        .artist
+                        .as_deref()
+                        .map(normalize_meta_match_token)
+                        .unwrap_or_default();
+                    resolved = album_meta_index.get(&(tn, an)).cloned();
+                }
+            }
+        }
+        if let Some(aid) = resolved {
+            if !already_fav_albums.contains(&aid) && seen_aids.insert(aid.clone()) {
+                new_fav_album_ids.push(aid);
+            }
+        }
+    }
+
+    let added_tracks = if new_fav_track_ids.is_empty() {
+        0
+    } else {
+        db.set_tracks_favorite_batch(&new_fav_track_ids, true)?
+    };
+    let added_albums = if new_fav_album_ids.is_empty() {
+        0
+    } else {
+        db.set_albums_favorite_batch(&new_fav_album_ids, true)?
+    };
+
+    let merged_tracks = db.list_favorite_tracks().unwrap_or_default();
+    let merged_albums = db.list_local_albums(None, None, true).unwrap_or_default();
+
+    let merged_tracks_json: Vec<serde_json::Value> = merged_tracks
+        .iter()
+        .map(|tr| {
+            let (alb_title, alb_folder, alb_rel) = album_by_id
+                .get(&tr.album_id)
+                .cloned()
+                .unwrap_or_default();
+            let (_, _, wire_rel, _) = resolve_track_wire_fields(
+                tr,
+                &alb_folder,
+                &alb_rel,
+                Some(&probe_cache),
+                &mut spec_cache,
+            );
+            serde_json::json!({
+                "id": tr.id,
+                "albumId": tr.album_id,
+                "relativePath": wire_rel,
+                "title": tr.title,
+                "artist": tr.artist,
+                "album": alb_title,
+            })
+        })
+        .collect();
+
+    let merged_albums_json: Vec<serde_json::Value> = merged_albums
+        .iter()
+        .map(|alb| {
+            let rel = compute_album_relative_path(alb, &library_roots);
+            let leaf = extract_folder_leaf_name(&alb.folder_path, &alb.title);
+            serde_json::json!({
+                "id": alb.id,
+                "relativePath": rel,
+                "folderName": leaf,
+                "title": alb.title,
+                "artist": alb.artist,
+            })
+        })
+        .collect();
+
+    let body = serde_json::json!({
+        "ok": true,
+        "addedTracks": added_tracks,
+        "addedAlbums": added_albums,
+        "tracks": merged_tracks_json,
+        "albums": merged_albums_json,
+    });
+    Ok((added_tracks, added_albums, body))
+}
+
+async fn handle_api_favorites_sync(
+    reader: &mut BufReader<TcpStream>,
+    head: &ParsedRequestHead,
+    ctx: &ConnectionContext,
+) -> AppResult<()> {
+    let body_bytes = match read_bounded_body(reader, head, MAX_FAVORITES_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(AppError::SecurityViolation(_)) => {
+            return write_error_json(
+                reader.get_mut(),
+                "413 Payload Too Large",
+                "payload_too_large",
+                false,
+            )
+            .await;
+        }
+        Err(err) => return Err(err),
+    };
+
+    let payload: ApiFavoritesSyncRequest = if body_bytes.is_empty() {
+        ApiFavoritesSyncRequest::default()
+    } else {
+        match serde_json::from_slice(&body_bytes) {
+            Ok(p) => p,
+            Err(_) => {
+                return write_error_json(
+                    reader.get_mut(),
+                    "400 Bad Request",
+                    "invalid_json",
+                    false,
+                )
+                .await;
+            }
+        }
+    };
+
+    let db = ctx.db.clone();
+    let (added_tracks, added_albums, response_body) =
+        tokio::task::spawn_blocking(move || sync_favorites_into_desktop_db(&db, payload))
+            .await
+            .map_err(|e| AppError::Internal(format!("同步桌面收藏失败: {e}")))??;
+
+    if added_tracks > 0 || added_albums > 0 {
+        if let Some(bridge) = read_bridge(&ctx.bridge) {
+            bridge.notify_library_changed();
+        }
+    }
+
+    write_json_response(reader.get_mut(), "200 OK", &response_body, false).await
+}
+
+// ============================================================================
+// Playlists Catalog & Sync (`GET /api/playlists`, `POST /api/playlists/sync`)
+// ============================================================================
+
+fn build_desktop_playlists_catalog(db: &Database) -> AppResult<Vec<ApiPlaylistEntry>> {
+    let playlists = db.list_playlists()?;
+    let albums = db.list_local_albums(None, None, false).unwrap_or_default();
+    let probe_cache = db.load_local_probe_cache_map().unwrap_or_default();
+    let library_roots = collect_library_roots(db);
+
+    let mut album_meta: HashMap<String, (String, String, String)> =
+        HashMap::with_capacity(albums.len());
+    for alb in albums {
+        let rel = compute_album_relative_path(&alb, &library_roots);
+        album_meta.insert(alb.id, (alb.title, alb.folder_path, rel));
+    }
+
+    let mut spec_cache: HashMap<String, Option<LosslessPcmSpec>> = HashMap::new();
+    let mut out = Vec::with_capacity(playlists.len());
+
+    for pl in playlists {
+        let tracks = db.get_playlist_tracks(&pl.id).unwrap_or_default();
+        let mut m3u8_lines = Vec::with_capacity(tracks.len() + 1);
+        m3u8_lines.push("#EXTM3U".to_string());
+        let mut api_tracks = Vec::with_capacity(tracks.len());
+
+        for tr in tracks {
+            let (alb_title, alb_folder, alb_rel) = album_meta
+                .get(&tr.album_id)
+                .cloned()
+                .unwrap_or_default();
+            let summary = to_api_track_summary(
+                tr,
+                &alb_title,
+                &alb_folder,
+                &alb_rel,
+                Some(&probe_cache),
+                &mut spec_cache,
+            );
+            if !summary.relative_path.is_empty() {
+                m3u8_lines.push(summary.relative_path.clone());
+            } else if !summary.file_name.is_empty() {
+                m3u8_lines.push(summary.file_name.clone());
+            }
+            api_tracks.push(summary);
+        }
+
+        out.push(ApiPlaylistEntry {
+            id: pl.id,
+            name: pl.name,
+            track_count: api_tracks.len() as u32,
+            m3u8: m3u8_lines.join("\n"),
+            tracks: api_tracks,
+        });
+    }
+
+    Ok(out)
+}
+
+fn parse_m3u8_track_lines(m3u8: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_line in m3u8.trim_start_matches('\u{FEFF}').lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            continue;
+        }
+        let cleaned = trimmed
+            .strip_prefix("file:///")
+            .or_else(|| trimmed.strip_prefix("file://"))
+            .unwrap_or(trimmed);
+        let decoded = urlencoding::decode(cleaned)
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| cleaned.to_string());
+        if !decoded.trim().is_empty() {
+            out.push(decoded);
+        }
+    }
+    out
+}
+
+fn replace_playlist_tracks_in_db(
+    db: &Database,
+    playlist_id: &str,
+    track_ids: &[String],
+) -> AppResult<u32> {
+    let mut ordered_unique: Vec<String> = Vec::with_capacity(track_ids.len());
+    let mut desired_set: HashSet<String> = HashSet::with_capacity(track_ids.len());
+    for tid in track_ids {
+        if desired_set.insert(tid.clone()) {
+            ordered_unique.push(tid.clone());
+        }
+    }
+
+    let existing = db.get_playlist_tracks(playlist_id)?;
+    let to_remove: Vec<String> = existing
+        .into_iter()
+        .map(|t| t.id)
+        .filter(|id| !desired_set.contains(id))
+        .collect();
+    if !to_remove.is_empty() {
+        let _ = db.remove_tracks_from_playlist_batch(playlist_id, &to_remove)?;
+    }
+    if !ordered_unique.is_empty() {
+        let _ = db.add_tracks_to_playlist_batch(playlist_id, &ordered_unique)?;
+        let _ = db.replace_playlist_track_order(playlist_id, &ordered_unique)?;
+    }
+    Ok(db
+        .get_playlist_tracks(playlist_id)
+        .map(|v| v.len() as u32)
+        .unwrap_or(0))
+}
+
+fn sync_playlists_into_desktop_db(
+    db: &Database,
+    items: Vec<ApiPlaylistItemPayload>,
+) -> AppResult<Vec<serde_json::Value>> {
+    let all_albums = db.list_local_albums(None, None, false)?;
+    let all_tracks = db.list_all_local_tracks(None, None)?;
+    let probe_cache = db.load_local_probe_cache_map().unwrap_or_default();
+    let library_roots = collect_library_roots(db);
+    let mut spec_cache: HashMap<String, Option<LosslessPcmSpec>> = HashMap::new();
+
+    let mut album_meta: HashMap<String, (String, String, String)> =
+        HashMap::with_capacity(all_albums.len());
+    for alb in all_albums {
+        let rel = compute_album_relative_path(&alb, &library_roots);
+        album_meta.insert(alb.id, (alb.title, alb.folder_path, rel));
+    }
+
+    let mut track_id_set: HashSet<String> = HashSet::with_capacity(all_tracks.len());
+    let mut exact_rel_index: HashMap<String, String> = HashMap::with_capacity(all_tracks.len() * 2);
+    let mut suffix3_index: HashMap<String, String> = HashMap::new();
+    let mut suffix2_index: HashMap<String, String> = HashMap::new();
+    let mut filename_index: HashMap<String, Vec<String>> = HashMap::new();
+    let mut full_meta_index: HashMap<(String, String, String), String> = HashMap::new();
+    let mut title_artist_index: HashMap<(String, String), String> = HashMap::new();
+    let mut album_trackno_index: HashMap<(String, u32), String> = HashMap::new();
+
+    for tr in &all_tracks {
+        track_id_set.insert(tr.id.clone());
+        let (alb_title, alb_folder, alb_rel) = album_meta
+            .get(&tr.album_id)
+            .cloned()
+            .unwrap_or_default();
+        let (_, wire_fname, wire_rel, _) = resolve_track_wire_fields(
+            tr,
+            &alb_folder,
+            &alb_rel,
+            Some(&probe_cache),
+            &mut spec_cache,
+        );
+
+        for candidate in [wire_rel.as_str(), tr.file_path.as_str()] {
+            let norm = normalize_rel_lookup_key(candidate);
+            if norm.is_empty() {
+                continue;
+            }
+            exact_rel_index
+                .entry(norm.clone())
+                .or_insert_with(|| tr.id.clone());
+            let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+            if segs.len() >= 3 {
+                let s3 = format!(
+                    "{}/{}/{}",
+                    segs[segs.len() - 3],
+                    segs[segs.len() - 2],
+                    segs[segs.len() - 1]
+                );
+                suffix3_index.entry(s3).or_insert_with(|| tr.id.clone());
+            }
+            if segs.len() >= 2 {
+                let s2 = format!("{}/{}", segs[segs.len() - 2], segs[segs.len() - 1]);
+                suffix2_index.entry(s2).or_insert_with(|| tr.id.clone());
+            }
+            if let Some(last) = segs.last() {
+                let entry = filename_index.entry((*last).to_string()).or_default();
+                if !entry.contains(&tr.id) {
+                    entry.push(tr.id.clone());
+                }
+            }
+        }
+        let wf_key = normalize_rel_lookup_key(&wire_fname);
+        if !wf_key.is_empty() {
+            let entry = filename_index.entry(wf_key).or_default();
+            if !entry.contains(&tr.id) {
+                entry.push(tr.id.clone());
+            }
+        }
+
+        let tn = normalize_meta_match_token(&tr.title);
+        let an = normalize_meta_match_token(&tr.artist);
+        let aln = normalize_meta_match_token(&alb_title);
+        if !tn.is_empty() {
+            full_meta_index
+                .entry((tn.clone(), an.clone(), aln.clone()))
+                .or_insert_with(|| tr.id.clone());
+            title_artist_index
+                .entry((tn, an))
+                .or_insert_with(|| tr.id.clone());
+        }
+        if !aln.is_empty() && tr.track_no > 0 {
+            album_trackno_index
+                .entry((aln, tr.track_no))
+                .or_insert_with(|| tr.id.clone());
+        }
+    }
+
+    let resolve_rel_path = |raw_rel: &str, allow_ambiguous_fname: bool| -> Option<String> {
+        let stripped = raw_rel.trim().trim_start_matches("./").trim_start_matches(".\\");
+        let norm_key = normalize_rel_lookup_key(stripped);
+        if norm_key.is_empty() {
+            return None;
+        }
+        if let Some(tid) = exact_rel_index.get(&norm_key) {
+            return Some(tid.clone());
+        }
+        let segs: Vec<&str> = norm_key.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.len() >= 3 {
+            let s3 = format!(
+                "{}/{}/{}",
+                segs[segs.len() - 3],
+                segs[segs.len() - 2],
+                segs[segs.len() - 1]
+            );
+            if let Some(tid) = suffix3_index.get(&s3) {
+                return Some(tid.clone());
+            }
+        }
+        if segs.len() >= 2 {
+            let s2 = format!("{}/{}", segs[segs.len() - 2], segs[segs.len() - 1]);
+            if let Some(tid) = suffix2_index.get(&s2) {
+                return Some(tid.clone());
+            }
+        }
+        if let Some(last) = segs.last() {
+            if let Some(ids) = filename_index.get(*last) {
+                if ids.len() == 1 || allow_ambiguous_fname {
+                    return ids.first().cloned();
+                }
+            }
+        }
+        None
+    };
+
+    let mut existing_playlists = db.list_playlists().unwrap_or_default();
+    let mut results = Vec::new();
+
+    for item in items {
+        let name = item.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let mut matched_ids: Vec<String> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut unmatched: Vec<String> = Vec::new();
+
+        // Match structured tracks first (carries richer metadata + relativePath).
+        for entry in &item.tracks {
+            match entry {
+                ApiPlaylistTrackRef::PathOnly(rel) => {
+                    if let Some(tid) = resolve_rel_path(rel, true) {
+                        if seen_ids.insert(tid.clone()) {
+                            matched_ids.push(tid);
+                        }
+                    } else {
+                        unmatched.push(rel.clone());
+                    }
+                }
+                ApiPlaylistTrackRef::Structured {
+                    id,
+                    rel,
+                    title,
+                    artist,
+                    album,
+                    track_no,
+                } => {
+                    let resolved = id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| track_id_set.contains(*s))
+                        .map(str::to_string)
+                        .or_else(|| rel.as_deref().and_then(|r| resolve_rel_path(r, false)))
+                        .or_else(|| {
+                            let tn = title.as_deref().map(normalize_meta_match_token)?;
+                            if tn.is_empty() {
+                                return None;
+                            }
+                            let an = artist
+                                .as_deref()
+                                .map(normalize_meta_match_token)
+                                .unwrap_or_default();
+                            let aln = album
+                                .as_deref()
+                                .map(normalize_meta_match_token)
+                                .unwrap_or_default();
+                            full_meta_index
+                                .get(&(tn.clone(), an.clone(), aln))
+                                .cloned()
+                                .or_else(|| title_artist_index.get(&(tn, an)).cloned())
+                        })
+                        .or_else(|| {
+                            let aln = album.as_deref().map(normalize_meta_match_token)?;
+                            let tno = (*track_no)?;
+                            album_trackno_index.get(&(aln, tno)).cloned()
+                        })
+                        .or_else(|| rel.as_deref().and_then(|r| resolve_rel_path(r, true)));
+
+                    if let Some(tid) = resolved {
+                        if seen_ids.insert(tid.clone()) {
+                            matched_ids.push(tid);
+                        }
+                    } else {
+                        let label = rel
+                            .clone()
+                            .or_else(|| title.clone())
+                            .unwrap_or_else(|| "<unknown>".to_string());
+                        unmatched.push(label);
+                    }
+                }
+            }
+        }
+
+        // Also parse M3U8 lines (deduplicating against already matched IDs).
+        if let Some(ref m3u8_text) = item.m3u8 {
+            for line in parse_m3u8_track_lines(m3u8_text) {
+                if let Some(tid) = resolve_rel_path(&line, true) {
+                    if seen_ids.insert(tid.clone()) {
+                        matched_ids.push(tid);
+                    }
+                } else if item.tracks.is_empty() {
+                    unmatched.push(line);
+                }
+            }
+        }
+
+        let target_pl = if let Some(existing) = existing_playlists
+            .iter()
+            .find(|p| p.name.trim().eq_ignore_ascii_case(name))
+        {
+            existing.clone()
+        } else {
+            let created = db.create_playlist(name)?;
+            existing_playlists.push(created.clone());
+            created
+        };
+
+        let track_count = if item.replace {
+            replace_playlist_tracks_in_db(db, &target_pl.id, &matched_ids)?
+        } else {
+            let _ = db.add_tracks_to_playlist_batch(&target_pl.id, &matched_ids)?;
+            db.get_playlist_tracks(&target_pl.id)
+                .map(|v| v.len() as u32)
+                .unwrap_or(0)
+        };
+
+        results.push(serde_json::json!({
+            "id": target_pl.id,
+            "name": target_pl.name,
+            "trackCount": track_count,
+            "matchedTracks": matched_ids.len(),
+            "unmatchedTracks": unmatched.len(),
+            "unmatched": unmatched,
+        }));
+    }
+
+    Ok(results)
+}
+
+async fn handle_api_playlists(
+    stream: &mut TcpStream,
+    ctx: &ConnectionContext,
+    head_only: bool,
+) -> AppResult<()> {
+    let db = ctx.db.clone();
+    let playlists = tokio::task::spawn_blocking(move || build_desktop_playlists_catalog(&db))
+        .await
+        .map_err(|e| AppError::Internal(format!("读取桌面歌单列表失败: {e}")))??;
+
+    let payload = ApiPlaylistsResponse {
+        ok: true,
+        playlists,
+    };
+    write_json_response(stream, "200 OK", &payload, head_only).await
+}
+
+async fn handle_api_playlists_sync(
+    reader: &mut BufReader<TcpStream>,
+    head: &ParsedRequestHead,
+    ctx: &ConnectionContext,
+) -> AppResult<()> {
+    let body_bytes = match read_bounded_body(reader, head, MAX_PLAYLISTS_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(AppError::SecurityViolation(_)) => {
+            return write_error_json(
+                reader.get_mut(),
+                "413 Payload Too Large",
+                "payload_too_large",
+                false,
+            )
+            .await;
+        }
+        Err(err) => return Err(err),
+    };
+
+    let query_name = extract_query_param(&head.query, "name")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let items: Vec<ApiPlaylistItemPayload> =
+        if let Ok(parsed) = serde_json::from_slice::<ApiPlaylistSyncPayload>(&body_bytes) {
+            match parsed {
+                ApiPlaylistSyncPayload::Batch { playlists } => playlists,
+                ApiPlaylistSyncPayload::Single(mut one) => {
+                    if one.name.trim().is_empty() {
+                        if let Some(qname) = query_name {
+                            one.name = qname;
+                        } else {
+                            return write_error_json(
+                                reader.get_mut(),
+                                "400 Bad Request",
+                                "missing_playlist_name",
+                                false,
+                            )
+                            .await;
+                        }
+                    }
+                    vec![one]
+                }
+            }
+        } else if let Some(name) = query_name {
+            let raw_text = String::from_utf8_lossy(&body_bytes).into_owned();
+            vec![ApiPlaylistItemPayload {
+                name,
+                m3u8: Some(raw_text),
+                tracks: Vec::new(),
+                replace: true,
+            }]
+        } else {
+            return write_error_json(
+                reader.get_mut(),
+                "400 Bad Request",
+                "invalid_playlists_payload",
+                false,
+            )
+            .await;
+        };
+
+    let db = ctx.db.clone();
+    let db_after = ctx.db.clone();
+    let (synced, all_playlists) = tokio::task::spawn_blocking(move || {
+        let synced = sync_playlists_into_desktop_db(&db, items)?;
+        let all = build_desktop_playlists_catalog(&db_after).unwrap_or_default();
+        Ok::<_, AppError>((synced, all))
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("同步桌面歌单失败: {e}")))??;
+
+    if !synced.is_empty() {
+        if let Some(bridge) = read_bridge(&ctx.bridge) {
+            bridge.notify_library_changed();
+        }
+    }
+
+    write_json_response(
+        reader.get_mut(),
+        "200 OK",
+        &serde_json::json!({
+            "ok": true,
+            "syncedPlaylists": synced,
+            "playlists": all_playlists,
+        }),
+        false,
+    )
+    .await
+}
+
+// ============================================================================
+// Now Playing & Playback Handoff (`GET /api/now-playing`, `POST /api/handoff`)
+// ============================================================================
+
+async fn handle_api_now_playing(
+    stream: &mut TcpStream,
+    ctx: &ConnectionContext,
+    head_only: bool,
+) -> AppResult<()> {
+    let Some(bridge) = read_bridge(&ctx.bridge) else {
+        return write_error_json(
+            stream,
+            "503 Service Unavailable",
+            "bridge_unavailable",
+            head_only,
+        )
+        .await;
+    };
+
+    let fallback_device_name = ctx.device_name.clone();
+    let mut snapshot = tokio::task::spawn_blocking(move || bridge.now_playing_snapshot())
+        .await
+        .map_err(|e| AppError::Internal(format!("读取当前播放快照失败: {e}")))?;
+
+    if snapshot.device_name.trim().is_empty() {
+        snapshot.device_name = fallback_device_name;
+    }
+
+    write_json_response(stream, "200 OK", &snapshot, head_only).await
+}
+
+async fn handle_api_handoff(
+    reader: &mut BufReader<TcpStream>,
+    head: &ParsedRequestHead,
+    ctx: &ConnectionContext,
+    peer_ip: &str,
+) -> AppResult<()> {
+    let Some(bridge) = read_bridge(&ctx.bridge) else {
+        return write_error_json(
+            reader.get_mut(),
+            "503 Service Unavailable",
+            "bridge_unavailable",
+            false,
+        )
+        .await;
+    };
+
+    let body_bytes = match read_bounded_body(reader, head, MAX_HANDOFF_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(AppError::SecurityViolation(_)) => {
+            return write_error_json(
+                reader.get_mut(),
+                "413 Payload Too Large",
+                "payload_too_large",
+                false,
+            )
+            .await;
+        }
+        Err(err) => return Err(err),
+    };
+
+    let req: LanHandoffRequest = match serde_json::from_slice(&body_bytes) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return write_error_json(
+                reader.get_mut(),
+                "400 Bad Request",
+                "invalid_handoff_payload",
+                false,
+            )
+            .await;
+        }
+    };
+
+    let peer_ip_owned = peer_ip.to_string();
+    let handoff_res =
+        tokio::task::spawn_blocking(move || bridge.apply_incoming_handoff(req, &peer_ip_owned))
+            .await
+            .map_err(|e| AppError::Internal(format!("执行跨端听歌接力任务失败: {e}")))?;
+
+    match handoff_res {
+        Ok(result) => write_json_response(reader.get_mut(), "200 OK", &result, false).await,
+        Err(err) => {
+            let status_line = match err {
+                AppError::AudioEngineUnavailable(_) => "503 Service Unavailable",
+                _ => "400 Bad Request",
+            };
+            write_json_response(
+                reader.get_mut(),
+                status_line,
+                &serde_json::json!({
+                    "ok": false,
+                    "error": err.code(),
+                    "message": err.to_string(),
+                }),
+                false,
+            )
+            .await
+        }
     }
 }
 
@@ -1295,22 +2841,32 @@ async fn handle_api_stream(
         return write_error_json(stream, "404 Not Found", "file_not_found", head_only).await;
     }
 
+    // Case A — Virtual SACD ISO track (`sacd-iso://track/<N>`) streamed as bit-exact `.dsf`
+    if let Some(track_no) = parse_sacd_track_uri(track.cue_path.as_deref()) {
+        return stream_sacd_iso_virtual_dsf(stream, &file_path, track_no, range_hdr, head_only)
+            .await;
+    }
+
+    // Case B — Virtual `.cue` track backed by WAV / RF64 / AIFF / AIFC / FLAC
     if is_virtual_cue_track(&track) {
         let probe_path = file_path.clone();
         let start_secs = track.start_secs;
         let end_secs = track.end_secs;
-        let wav_slice_opt = tokio::task::spawn_blocking(move || {
-            inspect_pcm_wav_cue_slice(&probe_path, start_secs, end_secs)
+        let slice_opt = tokio::task::spawn_blocking(move || {
+            probe_lossless_pcm_spec(&probe_path)
+                .ok()
+                .and_then(|spec| lossless_cue_slice_from_spec(spec, start_secs, end_secs))
         })
         .await
         .ok()
         .flatten();
 
-        if let Some(slice) = wav_slice_opt {
-            return stream_pcm_wav_cue_slice(stream, &file_path, slice, range_hdr, head_only).await;
+        if let Some(slice) = slice_opt {
+            return stream_lossless_cue_slice(stream, &file_path, slice, range_hdr, head_only)
+                .await;
         }
 
-        // Non-WAV CUE backing image (e.g. FLAC/APE): stream backing file with CUE boundary headers.
+        // Unsupported exotic CUE backing image (e.g. APE/WV): fall back to backing file with CUE boundary headers.
         let mut extra_headers = format!("X-HiRes-Cue-Start: {:.6}\r\n", track.start_secs.max(0.0));
         if let Some(end_s) = track
             .end_secs
@@ -1329,6 +2885,7 @@ async fn handle_api_stream(
         .await;
     }
 
+    // Case C — Regular physical audio file
     stream_physical_file(stream, &file_path, meta.len(), range_hdr, head_only, "").await
 }
 
@@ -1390,216 +2947,277 @@ async fn stream_physical_file(
 }
 
 // ============================================================================
-// Virtual `.cue` PCM WAV Header Parser & Zero-Copy Streaming Slice
+// Virtual SACD ISO -> DSF Streaming (`sacd-iso://track/<N>`)
 // ============================================================================
 
-#[derive(Debug, Clone, Copy)]
-struct PcmWavCueSlice {
-    sample_rate: u32,
-    channels: u16,
-    bits_per_sample: u16,
-    block_align: u16,
-    backing_offset: u64,
-    slice_len: u64,
-}
+async fn stream_sacd_iso_virtual_dsf(
+    stream: &mut TcpStream,
+    iso_path: &Path,
+    track_no: u32,
+    range_hdr: Option<&str>,
+    head_only: bool,
+) -> AppResult<()> {
+    let open_path = iso_path.to_path_buf();
+    let reader_res =
+        tokio::task::spawn_blocking(move || SacdVirtualDsfReader::open(&open_path, track_no))
+            .await
+            .map_err(|e| AppError::Internal(format!("打开 SACD 虚拟流失败: {e}")))?;
 
-fn read_at_exact_or_eof(file: &mut StdFile, offset: u64, buf: &mut [u8]) -> Option<usize> {
-    if buf.is_empty() {
-        return Some(0);
-    }
-    file.seek(SeekFrom::Start(offset)).ok()?;
-    let mut read_total = 0usize;
-    while read_total < buf.len() {
-        match file.read(&mut buf[read_total..]) {
-            Ok(0) => break,
-            Ok(n) => read_total += n,
-            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
+    let mut reader = match reader_res {
+        Ok(r) => r,
+        Err(AppError::NotFound(_)) => {
+            return write_error_json(stream, "404 Not Found", "sacd_track_not_found", head_only)
+                .await;
         }
-    }
-    Some(read_total)
-}
-
-/// Inspect a backing uncompressed PCM WAV / RF64 file header (reading only chunk headers, never
-/// the PCM payload) and compute the sample-aligned byte window `[backing_offset, backing_offset + slice_len)`.
-fn inspect_pcm_wav_cue_slice(
-    path: &Path,
-    start_secs: f64,
-    end_secs: Option<f64>,
-) -> Option<PcmWavCueSlice> {
-    let mut file = StdFile::open(path).ok()?;
-    let file_size = file.metadata().ok()?.len();
-    if file_size < 44 {
-        return None;
-    }
-
-    let mut riff_hdr = [0u8; 12];
-    if read_at_exact_or_eof(&mut file, 0, &mut riff_hdr)? < 12 {
-        return None;
-    }
-    let is_rf64 = &riff_hdr[0..4] == b"RF64";
-    if (!is_rf64 && &riff_hdr[0..4] != b"RIFF") || &riff_hdr[8..12] != b"WAVE" {
-        return None;
-    }
-
-    let mut offset: u64 = 12;
-    let mut rf64_data_size: Option<u64> = None;
-    let mut fmt_info: Option<(u32, u16, u16, u16)> = None;
-    let mut data_chunk: Option<(u64, u64)> = None;
-
-    for _ in 0..MAX_WAV_CHUNKS_TO_SCAN {
-        if offset.saturating_add(8) > file_size {
-            break;
+        Err(err) => {
+            return write_json_response(
+                stream,
+                "400 Bad Request",
+                &serde_json::json!({
+                    "error": err.code(),
+                    "message": err.to_string(),
+                }),
+                head_only,
+            )
+            .await;
         }
-        let mut ck = [0u8; 8];
-        if read_at_exact_or_eof(&mut file, offset, &mut ck)? < 8 {
-            break;
-        }
-        let chunk_id = &ck[0..4];
-        let raw_size = u32::from_le_bytes([ck[4], ck[5], ck[6], ck[7]]);
-        let payload_offset = offset.saturating_add(8);
+    };
 
-        if is_rf64 && chunk_id == b"ds64" && raw_size >= 24 {
-            let mut ds64 = [0u8; 24];
-            if read_at_exact_or_eof(&mut file, payload_offset, &mut ds64)? == 24 {
-                rf64_data_size = Some(u64::from_le_bytes([
-                    ds64[8], ds64[9], ds64[10], ds64[11], ds64[12], ds64[13], ds64[14], ds64[15],
-                ]));
+    let total_len = reader.total_len();
+    let (status_line, start, send_len, content_range_hdr) =
+        match parse_http_byte_range(range_hdr, total_len) {
+            ByteRangeOutcome::Unsatisfiable => {
+                return write_416_range_not_satisfiable(stream, total_len).await;
             }
-        } else if chunk_id == b"fmt " && raw_size >= 16 {
-            let read_len = (raw_size as usize).min(40);
-            let mut fmt_buf = [0u8; 40];
-            let got = read_at_exact_or_eof(&mut file, payload_offset, &mut fmt_buf[..read_len])?;
-            if got >= 16 {
-                let format_tag = u16::from_le_bytes([fmt_buf[0], fmt_buf[1]]);
-                let channels = u16::from_le_bytes([fmt_buf[2], fmt_buf[3]]);
-                let sample_rate =
-                    u32::from_le_bytes([fmt_buf[4], fmt_buf[5], fmt_buf[6], fmt_buf[7]]);
-                let block_align = u16::from_le_bytes([fmt_buf[12], fmt_buf[13]]);
-                let bits_per_sample = u16::from_le_bytes([fmt_buf[14], fmt_buf[15]]);
+            ByteRangeOutcome::Full => ("200 OK", 0u64, total_len, String::new()),
+            ByteRangeOutcome::Partial { start, end } => (
+                "206 Partial Content",
+                start,
+                end.saturating_sub(start).saturating_add(1),
+                format!("Content-Range: bytes {start}-{end}/{total_len}\r\n"),
+            ),
+        };
 
-                let is_uncompressed_pcm = match format_tag {
-                    1 => true,
-                    0xFFFE if got >= 40 => fmt_buf[24..40] == WAV_SUBTYPE_PCM,
-                    _ => false,
-                };
+    let header = format!(
+        "HTTP/1.1 {status_line}\r\n\
+         Content-Type: audio/x-dsf\r\n\
+         Content-Length: {send_len}\r\n\
+         Accept-Ranges: bytes\r\n\
+         {content_range_hdr}\
+         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Expose-Headers: Accept-Ranges, Content-Range, Content-Length\r\n\
+         Connection: close\r\n\r\n"
+    );
+    write_all_with_timeout(stream, header.as_bytes()).await?;
 
-                if is_uncompressed_pcm
-                    && channels > 0
-                    && sample_rate > 0
-                    && matches!(bits_per_sample, 8 | 16 | 24 | 32)
-                {
-                    let effective_block_align = if block_align > 0 {
-                        block_align
-                    } else {
-                        channels.saturating_mul(bits_per_sample / 8)
-                    };
-                    if effective_block_align > 0 {
-                        fmt_info = Some((
-                            sample_rate,
-                            channels,
-                            bits_per_sample,
-                            effective_block_align,
-                        ));
+    if !head_only && send_len > 0 {
+        let (tx, mut rx) = mpsc::channel::<AppResult<Vec<u8>>>(STREAM_CHANNEL_CAPACITY);
+        let producer = tokio::task::spawn_blocking(move || {
+            if start > 0 {
+                if let Err(err) = reader.seek(SeekFrom::Start(start)) {
+                    let _ = tx.blocking_send(Err(AppError::from(err)));
+                    return;
+                }
+            }
+            let mut remaining = send_len;
+            let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+            while remaining > 0 {
+                let want = (remaining as usize).min(buf.len());
+                match reader.read(&mut buf[..want]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        remaining = remaining.saturating_sub(n as u64);
+                        if tx.blocking_send(Ok(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        let _ = tx.blocking_send(Err(AppError::from(err)));
+                        break;
                     }
                 }
             }
-        } else if chunk_id == b"data" {
-            let declared = if is_rf64 && raw_size == u32::MAX {
-                rf64_data_size.unwrap_or_else(|| file_size.saturating_sub(payload_offset))
-            } else {
-                raw_size as u64
-            };
-            let clamped = declared.min(file_size.saturating_sub(payload_offset));
-            data_chunk = Some((payload_offset, clamped));
-        }
+        });
 
-        if fmt_info.is_some() && data_chunk.is_some() {
-            break;
+        let mut stream_err: Option<AppError> = None;
+        while let Some(chunk_res) = rx.recv().await {
+            match chunk_res {
+                Ok(chunk) => {
+                    if let Err(err) = write_all_with_timeout(stream, &chunk).await {
+                        stream_err = Some(err);
+                        break;
+                    }
+                }
+                Err(err) => {
+                    stream_err = Some(err);
+                    break;
+                }
+            }
         }
-
-        let body_size = if is_rf64 && chunk_id == b"data" && raw_size == u32::MAX {
-            rf64_data_size.unwrap_or_else(|| file_size.saturating_sub(payload_offset))
-        } else {
-            raw_size as u64
-        };
-        let padded = body_size.saturating_add(body_size & 1);
-        let next_offset = payload_offset.saturating_add(padded);
-        if next_offset <= offset || next_offset >= file_size {
-            break;
+        drop(rx);
+        let _ = producer.await;
+        if let Some(err) = stream_err {
+            return Err(err);
         }
-        offset = next_offset;
     }
 
-    let (sample_rate, channels, bits_per_sample, block_align) = fmt_info?;
-    let (data_offset, data_size) = data_chunk?;
+    finish_response(stream).await
+}
+
+// ============================================================================
+// Virtual `.cue` Lossless Slice Streaming (WAV / RF64 / AIFF / AIFC / FLAC)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+struct LosslessCueSlice {
+    sample_rate: u32,
+    channels: u16,
+    container_bits_per_sample: u16,
+    is_float: bool,
+    block_align: u16,
+    start_frame: u64,
+    end_frame: u64,
+    slice_frames: u64,
+    pcm_bytes: u64,
+}
+
+impl LosslessCueSlice {
+    fn use_rf64(&self) -> bool {
+        self.pcm_bytes > MAX_RIFF_WAV_DATA_BYTES
+    }
+
+    fn header_len(&self) -> u64 {
+        if self.use_rf64() {
+            RF64_HEADER_80_BYTES
+        } else {
+            WAV_HEADER_44_BYTES
+        }
+    }
+
+    fn total_len(&self) -> u64 {
+        self.header_len().saturating_add(self.pcm_bytes)
+    }
+}
+
+fn lossless_cue_slice_from_spec(
+    spec: LosslessPcmSpec,
+    start_secs: f64,
+    end_secs: Option<f64>,
+) -> Option<LosslessCueSlice> {
+    if spec.sample_rate == 0 || spec.channels == 0 || spec.bits_per_sample == 0 {
+        return None;
+    }
+    let bytes_per_sample = ((spec.bits_per_sample as u64).saturating_add(7) / 8).clamp(1, 8);
+    let container_bits_per_sample = u16::try_from(bytes_per_sample.saturating_mul(8)).ok()?;
+    let block_align = spec.channels.checked_mul(bytes_per_sample as u16)?;
+    if block_align == 0 {
+        return None;
+    }
     let frame_bytes = block_align as u64;
-    let total_frames = data_size / frame_bytes;
 
     let clean_start = if start_secs.is_finite() && start_secs > 0.0 {
         start_secs
     } else {
         0.0
     };
-    let start_frame = ((clean_start * (sample_rate as f64)).round() as u64).min(total_frames);
-    let end_frame = match end_secs {
-        Some(end_s) if end_s.is_finite() && end_s > clean_start => {
-            ((end_s * (sample_rate as f64)).round() as u64)
-                .max(start_frame)
-                .min(total_frames)
-        }
-        _ => total_frames,
+    let (raw_start, _) = align_cue_frame_index(clean_start, spec.sample_rate);
+    let start_frame = if spec.total_frames > 0 {
+        raw_start.min(spec.total_frames)
+    } else {
+        raw_start
     };
 
-    let slice_start_byte = start_frame.saturating_mul(frame_bytes);
-    let slice_end_byte = end_frame.saturating_mul(frame_bytes);
-    let slice_len = slice_end_byte.saturating_sub(slice_start_byte);
+    let end_frame = match end_secs {
+        Some(end_s) if end_s.is_finite() && end_s > clean_start => {
+            let (raw_end, _) = align_cue_frame_index(end_s, spec.sample_rate);
+            let clamped = if spec.total_frames > 0 {
+                raw_end.min(spec.total_frames)
+            } else {
+                raw_end
+            };
+            clamped.max(start_frame)
+        }
+        _ => {
+            if spec.total_frames == 0 {
+                return None;
+            }
+            spec.total_frames.max(start_frame)
+        }
+    };
 
-    // Ensure the synthesized 44-byte RIFF header length field fits inside u32.
-    if slice_len > (u32::MAX - 36) as u64 {
-        return None;
-    }
+    let slice_frames = end_frame.saturating_sub(start_frame);
+    let pcm_bytes = slice_frames.checked_mul(frame_bytes)?;
 
-    Some(PcmWavCueSlice {
-        sample_rate,
-        channels,
-        bits_per_sample,
+    Some(LosslessCueSlice {
+        sample_rate: spec.sample_rate,
+        channels: spec.channels,
+        container_bits_per_sample,
+        is_float: spec.is_float,
         block_align,
-        backing_offset: data_offset.saturating_add(slice_start_byte),
-        slice_len,
+        start_frame,
+        end_frame,
+        slice_frames,
+        pcm_bytes,
     })
 }
 
-fn build_pcm_wav_header_44(slice: PcmWavCueSlice) -> [u8; 44] {
-    let data_bytes = slice.slice_len as u32;
-    let riff_size = 36u32.saturating_add(data_bytes);
+fn build_virtual_wav_header(slice: &LosslessCueSlice) -> Vec<u8> {
+    let audio_format: u16 = if slice.is_float { 3 } else { 1 };
     let byte_rate = slice.sample_rate.saturating_mul(slice.block_align as u32);
 
-    let mut hdr = [0u8; 44];
-    hdr[0..4].copy_from_slice(b"RIFF");
-    hdr[4..8].copy_from_slice(&riff_size.to_le_bytes());
-    hdr[8..12].copy_from_slice(b"WAVE");
-    hdr[12..16].copy_from_slice(b"fmt ");
-    hdr[16..20].copy_from_slice(&16u32.to_le_bytes());
-    hdr[20..22].copy_from_slice(&1u16.to_le_bytes()); // WAVE_FORMAT_PCM
-    hdr[22..24].copy_from_slice(&slice.channels.to_le_bytes());
-    hdr[24..28].copy_from_slice(&slice.sample_rate.to_le_bytes());
-    hdr[28..32].copy_from_slice(&byte_rate.to_le_bytes());
-    hdr[32..34].copy_from_slice(&slice.block_align.to_le_bytes());
-    hdr[34..36].copy_from_slice(&slice.bits_per_sample.to_le_bytes());
-    hdr[36..40].copy_from_slice(b"data");
-    hdr[40..44].copy_from_slice(&data_bytes.to_le_bytes());
-    hdr
+    if slice.use_rf64() {
+        let riff_size_64 = (RF64_HEADER_80_BYTES - 8).saturating_add(slice.pcm_bytes);
+        let mut hdr = Vec::with_capacity(RF64_HEADER_80_BYTES as usize);
+        hdr.extend_from_slice(b"RF64");
+        hdr.extend_from_slice(&u32::MAX.to_le_bytes());
+        hdr.extend_from_slice(b"WAVE");
+        hdr.extend_from_slice(b"ds64");
+        hdr.extend_from_slice(&28u32.to_le_bytes());
+        hdr.extend_from_slice(&riff_size_64.to_le_bytes());
+        hdr.extend_from_slice(&slice.pcm_bytes.to_le_bytes());
+        hdr.extend_from_slice(&slice.slice_frames.to_le_bytes());
+        hdr.extend_from_slice(&0u32.to_le_bytes());
+        hdr.extend_from_slice(b"fmt ");
+        hdr.extend_from_slice(&16u32.to_le_bytes());
+        hdr.extend_from_slice(&audio_format.to_le_bytes());
+        hdr.extend_from_slice(&slice.channels.to_le_bytes());
+        hdr.extend_from_slice(&slice.sample_rate.to_le_bytes());
+        hdr.extend_from_slice(&byte_rate.to_le_bytes());
+        hdr.extend_from_slice(&slice.block_align.to_le_bytes());
+        hdr.extend_from_slice(&slice.container_bits_per_sample.to_le_bytes());
+        hdr.extend_from_slice(b"data");
+        hdr.extend_from_slice(&u32::MAX.to_le_bytes());
+        hdr
+    } else {
+        let data_bytes = slice.pcm_bytes as u32;
+        let riff_size = 36u32.saturating_add(data_bytes);
+        let mut hdr = Vec::with_capacity(WAV_HEADER_44_BYTES as usize);
+        hdr.extend_from_slice(b"RIFF");
+        hdr.extend_from_slice(&riff_size.to_le_bytes());
+        hdr.extend_from_slice(b"WAVE");
+        hdr.extend_from_slice(b"fmt ");
+        hdr.extend_from_slice(&16u32.to_le_bytes());
+        hdr.extend_from_slice(&audio_format.to_le_bytes());
+        hdr.extend_from_slice(&slice.channels.to_le_bytes());
+        hdr.extend_from_slice(&slice.sample_rate.to_le_bytes());
+        hdr.extend_from_slice(&byte_rate.to_le_bytes());
+        hdr.extend_from_slice(&slice.block_align.to_le_bytes());
+        hdr.extend_from_slice(&slice.container_bits_per_sample.to_le_bytes());
+        hdr.extend_from_slice(b"data");
+        hdr.extend_from_slice(&data_bytes.to_le_bytes());
+        hdr
+    }
 }
 
-async fn stream_pcm_wav_cue_slice(
+async fn stream_lossless_cue_slice(
     stream: &mut TcpStream,
     file_path: &Path,
-    slice: PcmWavCueSlice,
+    slice: LosslessCueSlice,
     range_hdr: Option<&str>,
     head_only: bool,
 ) -> AppResult<()> {
-    let virtual_total_len = WAV_HEADER_BYTES.saturating_add(slice.slice_len);
+    let virtual_total_len = slice.total_len();
     let (status_line, start, send_len, content_range_hdr) =
         match parse_http_byte_range(range_hdr, virtual_total_len) {
             ByteRangeOutcome::Unsatisfiable => {
@@ -1627,33 +3245,96 @@ async fn stream_pcm_wav_cue_slice(
     write_all_with_timeout(stream, header.as_bytes()).await?;
 
     if !head_only && send_len > 0 {
-        let wav_hdr = build_pcm_wav_header_44(slice);
+        let wav_hdr = build_virtual_wav_header(&slice);
+        let hdr_len = wav_hdr.len() as u64;
         let mut cursor = start;
         let mut remaining = send_len;
 
-        if cursor < WAV_HEADER_BYTES && remaining > 0 {
+        if cursor < hdr_len && remaining > 0 {
             let hdr_start = cursor as usize;
-            let hdr_take = ((WAV_HEADER_BYTES as usize) - hdr_start).min(remaining as usize);
+            let hdr_take = ((hdr_len as usize) - hdr_start).min(remaining as usize);
             write_all_with_timeout(stream, &wav_hdr[hdr_start..hdr_start + hdr_take]).await?;
             cursor = cursor.saturating_add(hdr_take as u64);
             remaining = remaining.saturating_sub(hdr_take as u64);
         }
 
         if remaining > 0 {
-            let data_rel_offset = cursor.saturating_sub(WAV_HEADER_BYTES);
-            let seek_pos = slice.backing_offset.saturating_add(data_rel_offset);
-            let mut file = File::open(file_path).await?;
-            file.seek(SeekFrom::Start(seek_pos)).await?;
+            let pcm_range_start = cursor.saturating_sub(hdr_len);
+            let frame_bytes = slice.block_align as u64;
+            let skip_frames = pcm_range_start / frame_bytes;
+            let mut lead_skip = (pcm_range_start % frame_bytes) as usize;
+            let decode_start = slice
+                .start_frame
+                .saturating_add(skip_frames)
+                .min(slice.end_frame);
+            let end_offset_bytes = pcm_range_start.saturating_add(remaining);
+            let end_rel_frames = end_offset_bytes.div_ceil(frame_bytes);
+            let decode_end = slice
+                .start_frame
+                .saturating_add(end_rel_frames)
+                .min(slice.end_frame);
 
-            let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-            while remaining > 0 {
-                let want = (remaining as usize).min(buf.len());
-                let n = file.read(&mut buf[..want]).await?;
-                if n == 0 {
-                    break;
+            let (tx, mut rx) = mpsc::channel::<AppResult<Vec<u8>>>(STREAM_CHANNEL_CAPACITY);
+            let src_path = file_path.to_path_buf();
+            let mut bytes_left = remaining;
+
+            let producer = tokio::task::spawn_blocking(move || {
+                let res = stream_lossless_pcm_le_range(
+                    &src_path,
+                    decode_start,
+                    Some(decode_end),
+                    |chunk| {
+                        if bytes_left == 0 {
+                            return Ok(false);
+                        }
+                        let available = if lead_skip > 0 {
+                            if lead_skip >= chunk.len() {
+                                lead_skip -= chunk.len();
+                                return Ok(true);
+                            }
+                            let rest = &chunk[lead_skip..];
+                            lead_skip = 0;
+                            rest
+                        } else {
+                            chunk
+                        };
+                        let take = (bytes_left as usize).min(available.len());
+                        if take == 0 {
+                            return Ok(false);
+                        }
+                        for piece in available[..take].chunks(STREAM_CHUNK_BYTES) {
+                            if tx.blocking_send(Ok(piece.to_vec())).is_err() {
+                                return Ok(false);
+                            }
+                        }
+                        bytes_left = bytes_left.saturating_sub(take as u64);
+                        Ok(bytes_left > 0)
+                    },
+                );
+                if let Err(err) = res {
+                    let _ = tx.blocking_send(Err(err));
                 }
-                write_all_with_timeout(stream, &buf[..n]).await?;
-                remaining = remaining.saturating_sub(n as u64);
+            });
+
+            let mut stream_err: Option<AppError> = None;
+            while let Some(chunk_res) = rx.recv().await {
+                match chunk_res {
+                    Ok(chunk) => {
+                        if let Err(err) = write_all_with_timeout(stream, &chunk).await {
+                            stream_err = Some(err);
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        stream_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            drop(rx);
+            let _ = producer.await;
+            if let Some(err) = stream_err {
+                return Err(err);
             }
         }
     }
@@ -2555,6 +4236,1053 @@ mod tests {
         );
         let nonwav_body = nonwav_resp.bytes().await.expect("nonwav bytes");
         assert_eq!(nonwav_body.as_ref(), &flac_bytes[0..=31]);
+
+        server.stop().await;
+    }
+
+    struct MockPcLanBridge {
+        snapshot: StdMutex<LanNowPlayingSnapshot>,
+        handoff_result: StdMutex<Option<AppResult<LanHandoffResult>>>,
+        received_handoffs: StdMutex<Vec<(LanHandoffRequest, String)>>,
+        library_changed_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MockPcLanBridge {
+        fn new(snapshot: LanNowPlayingSnapshot) -> Self {
+            Self {
+                snapshot: StdMutex::new(snapshot),
+                handoff_result: StdMutex::new(None),
+                received_handoffs: StdMutex::new(Vec::new()),
+                library_changed_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn set_handoff_response(&self, res: AppResult<LanHandoffResult>) {
+            *self
+                .handoff_result
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(res);
+        }
+
+        fn library_changed_count(&self) -> usize {
+            self.library_changed_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl PcLanBridge for MockPcLanBridge {
+        fn now_playing_snapshot(&self) -> LanNowPlayingSnapshot {
+            self.snapshot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        }
+
+        fn apply_incoming_handoff(
+            &self,
+            req: LanHandoffRequest,
+            peer_ip: &str,
+        ) -> AppResult<LanHandoffResult> {
+            self.received_handoffs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((req.clone(), peer_ip.to_string()));
+            if let Some(override_res) = self
+                .handoff_result
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+            {
+                return override_res;
+            }
+            let title = req
+                .current_track
+                .as_ref()
+                .map(|t| t.title.clone())
+                .unwrap_or_default();
+            let queue_count = if req.queue.is_empty() && req.current_track.is_some() {
+                1
+            } else {
+                req.queue.len()
+            };
+            Ok(LanHandoffResult {
+                ok: true,
+                direction: "incoming".to_string(),
+                track_title: title,
+                position_secs: req.position_secs,
+                matched_local: true,
+                queue_count,
+                device_name: "MockDesktop".to_string(),
+            })
+        }
+
+        fn notify_library_changed(&self) {
+            self.library_changed_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn build_synthetic_sacd_iso_for_lan_test(path: &Path, num_sectors: u32) {
+        const SECTOR: usize = 2048;
+        let start_lsn: u32 = 600;
+        let area1_lsn: u32 = 544;
+        let total_sectors = (start_lsn + num_sectors) as usize;
+        let mut image = vec![0u8; total_sectors * SECTOR];
+
+        let write_sec = |img: &mut [u8], lsn: u32, data: &[u8; SECTOR]| {
+            let off = (lsn as usize) * SECTOR;
+            img[off..off + SECTOR].copy_from_slice(data);
+        };
+
+        let mut mtoc = [0u8; SECTOR];
+        mtoc[0..8].copy_from_slice(b"SACDMTOC");
+        mtoc[8] = 1;
+        mtoc[9] = 20;
+        mtoc[64..68].copy_from_slice(&area1_lsn.to_be_bytes());
+        mtoc[82..84].copy_from_slice(&8u16.to_be_bytes());
+        mtoc[118..120].copy_from_slice(&2024u16.to_be_bytes());
+        mtoc[126] = 1;
+        write_sec(&mut image, 510, &mtoc);
+
+        let mut mtext = [0u8; SECTOR];
+        mtext[0..8].copy_from_slice(b"SACDText");
+        mtext[16..18].copy_from_slice(&48u16.to_be_bytes());
+        mtext[48..60].copy_from_slice(b"Kind of Blue");
+        mtext[18..20].copy_from_slice(&64u16.to_be_bytes());
+        mtext[64..75].copy_from_slice(b"Miles Davis");
+        write_sec(&mut image, 511, &mtext);
+
+        let mut twoch = [0u8; SECTOR];
+        twoch[0..8].copy_from_slice(b"TWOCHTOC");
+        twoch[10..12].copy_from_slice(&6u16.to_be_bytes());
+        twoch[16..20].copy_from_slice(&2_822_400u32.to_be_bytes());
+        twoch[20] = 3; // Uncompressed DSD 3-in-16
+        twoch[21] = 0;
+        twoch[32] = 2;
+        twoch[69] = 1;
+        twoch[128..130].copy_from_slice(&3u16.to_be_bytes());
+        write_sec(&mut image, area1_lsn, &twoch);
+
+        let mut trl1 = [0u8; SECTOR];
+        trl1[0..8].copy_from_slice(b"SACDTRL1");
+        trl1[8..12].copy_from_slice(&start_lsn.to_be_bytes());
+        let len_off = 8 + 255 * 4;
+        trl1[len_off..len_off + 4].copy_from_slice(&num_sectors.to_be_bytes());
+        write_sec(&mut image, area1_lsn + 1, &trl1);
+
+        let mut trl2 = [0u8; SECTOR];
+        trl2[0..8].copy_from_slice(b"SACDTRL2");
+        trl2[len_off] = 0;
+        trl2[len_off + 1] = 3;
+        trl2[len_off + 2] = 0;
+        write_sec(&mut image, area1_lsn + 2, &trl2);
+
+        let mut ttxt = [0u8; SECTOR];
+        ttxt[0..8].copy_from_slice(b"SACDTTxt");
+        ttxt[8..10].copy_from_slice(&12u16.to_be_bytes());
+        ttxt[12..16].copy_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        ttxt[16..18].copy_from_slice(&[0x01, 0x00]);
+        ttxt[18..25].copy_from_slice(b"So What");
+        write_sec(&mut image, area1_lsn + 3, &ttxt);
+
+        for s in 0..num_sectors {
+            let mut sec = [0u8; SECTOR];
+            for i in 0..(SECTOR / 2) {
+                sec[i * 2] = (((s as usize) * 37 + i) & 0xFF) as u8;
+                sec[i * 2 + 1] = (((s as usize) * 73 + i + 0x80) & 0xFF) as u8;
+            }
+            write_sec(&mut image, start_lsn + s, &sec);
+        }
+
+        std::fs::write(path, &image).expect("write synthetic SACD ISO");
+    }
+
+    fn test_flac_crc8(data: &[u8]) -> u8 {
+        let mut crc = 0u8;
+        for &b in data {
+            crc ^= b;
+            for _ in 0..8 {
+                if (crc & 0x80) != 0 {
+                    crc = (crc << 1) ^ 0x07;
+                } else {
+                    crc <<= 1;
+                }
+            }
+        }
+        crc
+    }
+
+    fn test_flac_crc16(data: &[u8]) -> u16 {
+        let mut crc = 0u16;
+        for &b in data {
+            crc ^= (b as u16) << 8;
+            for _ in 0..8 {
+                if (crc & 0x8000) != 0 {
+                    crc = (crc << 1) ^ 0x8005;
+                } else {
+                    crc <<= 1;
+                }
+            }
+        }
+        crc
+    }
+
+    fn build_synthetic_44100_stereo_16bit_flac(frames_of_512: u8) -> (Vec<u8>, Vec<u8>) {
+        let block_size = 512usize;
+        let total_samples = (frames_of_512 as u64) * (block_size as u64);
+
+        let mut flac = Vec::new();
+        flac.extend_from_slice(b"fLaC");
+        flac.push(0x80); // last metadata block + type 0 (STREAMINFO)
+        flac.extend_from_slice(&[0x00, 0x00, 34]);
+        flac.extend_from_slice(&(block_size as u16).to_be_bytes());
+        flac.extend_from_slice(&(block_size as u16).to_be_bytes());
+        flac.extend_from_slice(&[0u8; 6]);
+        let packed: u64 = ((44_100u64 & 0xF_FFFF) << 44)
+            | ((1u64 & 0x7) << 41) // 2 channels -> channels - 1 = 1
+            | ((15u64 & 0x1F) << 36) // 16-bit -> bps - 1 = 15
+            | (total_samples & 0xF_FFFF_FFFF);
+        flac.extend_from_slice(&packed.to_be_bytes());
+        flac.extend_from_slice(&[0u8; 16]); // MD5
+
+        let mut expected_pcm = Vec::with_capacity((total_samples as usize) * 4);
+
+        for frame_no in 0..frames_of_512 {
+            let mut frame = Vec::with_capacity(2060);
+            frame.extend_from_slice(&[0xFF, 0xF8]); // sync + fixed blocksize
+            frame.push((9 << 4) | 9); // bs_code=9 (512), sr_code=9 (44100 Hz)
+            frame.push((1 << 4) | (4 << 1)); // ch_assign=1 (2ch indep), ss_code=4 (16-bit)
+            frame.push(frame_no); // UTF-8 coded frame number (< 128)
+            let crc8 = test_flac_crc8(&frame);
+            frame.push(crc8);
+
+            let mut left_samples = Vec::with_capacity(block_size);
+            let mut right_samples = Vec::with_capacity(block_size);
+            for i in 0..block_size {
+                let g = (frame_no as usize) * block_size + i;
+                let l: i16 = if frame_no == 0 {
+                    1234
+                } else {
+                    (((g as i32) * 19) % 24_000 - 12_000) as i16
+                };
+                let r: i16 = if frame_no + 1 == frames_of_512 {
+                    -4321
+                } else {
+                    (((g as i32) * 31) % 24_000 - 12_000) as i16
+                };
+                left_samples.push(l);
+                right_samples.push(r);
+                expected_pcm.extend_from_slice(&l.to_le_bytes());
+                expected_pcm.extend_from_slice(&r.to_le_bytes());
+            }
+
+            // Subframe 0 (Left): Constant on frame 0, Verbatim otherwise
+            if frame_no == 0 {
+                frame.push(0x00); // pad=0, type=0 (CONSTANT), wasted=0
+                frame.extend_from_slice(&left_samples[0].to_be_bytes());
+            } else {
+                frame.push(0x02); // pad=0, type=1 (VERBATIM), wasted=0
+                for &s in &left_samples {
+                    frame.extend_from_slice(&s.to_be_bytes());
+                }
+            }
+
+            // Subframe 1 (Right): Constant on last frame, Verbatim otherwise
+            if frame_no + 1 == frames_of_512 {
+                frame.push(0x00);
+                frame.extend_from_slice(&right_samples[0].to_be_bytes());
+            } else {
+                frame.push(0x02);
+                for &s in &right_samples {
+                    frame.extend_from_slice(&s.to_be_bytes());
+                }
+            }
+
+            let crc16 = test_flac_crc16(&frame);
+            frame.extend_from_slice(&crc16.to_be_bytes());
+            flac.extend_from_slice(&frame);
+        }
+
+        (flac, expected_pcm)
+    }
+
+    #[tokio::test]
+    async fn api_favorites_sync_merges_bidirectionally_and_notifies_bridge() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Database::new_in_memory().expect("in-memory db");
+        let _seeded = seed_test_library(&db, tmp.path());
+
+        let bridge = Arc::new(MockPcLanBridge::new(LanNowPlayingSnapshot::default()));
+        let server = PcLanServer::new(db.clone());
+        server.set_bridge(Arc::clone(&bridge) as Arc<dyn PcLanBridge>);
+        let status = server.start_on_ports(0, 0).await.expect("start server");
+        let base = format!("http://127.0.0.1:{}", status.http_port);
+        let client = test_http_client();
+
+        // Missing PIN -> 401
+        let unauth = client
+            .post(format!("{base}/api/favorites/sync"))
+            .json(&serde_json::json!({ "tracks": [], "albums": [] }))
+            .send()
+            .await
+            .expect("unauth fav sync");
+        assert_eq!(unauth.status().as_u16(), 401);
+
+        // Merge: `01_track.flac` (already fav on desktop) + `Second Slice` (newly fav by meta) + `Cue Disc Master` (newly fav album)
+        let payload = serde_json::json!({
+            "tracks": [
+                {
+                    "relativePath": "01_track.flac",
+                    "title": "Opening Movement",
+                    "artist": "Quartet North",
+                    "album": "Midnight Session"
+                },
+                {
+                    "relativePath": "unknown_remote_name.wav",
+                    "title": "Second Slice",
+                    "artist": "Studio Ensemble",
+                    "album": "Cue Disc Master"
+                }
+            ],
+            "albums": [
+                {
+                    "relativePath": "Album_Two",
+                    "title": "Cue Disc Master",
+                    "artist": "Studio Ensemble"
+                }
+            ]
+        });
+
+        let resp = client
+            .post(format!("{base}/api/favorites/sync"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .json(&payload)
+            .send()
+            .await
+            .expect("favorites sync req");
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: Value = resp.json().await.expect("favorites sync json");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["addedTracks"], 1);
+        assert_eq!(body["addedAlbums"], 1);
+        assert_eq!(bridge.library_changed_count(), 1);
+
+        let merged_tracks = body["tracks"].as_array().expect("merged tracks array");
+        assert_eq!(merged_tracks.len(), 2);
+        assert!(merged_tracks
+            .iter()
+            .any(|t| t["title"] == "Opening Movement" && t["album"] == "Midnight Session"));
+        assert!(merged_tracks
+            .iter()
+            .any(|t| t["title"] == "Second Slice" && t["album"] == "Cue Disc Master"));
+
+        let merged_albums = body["albums"].as_array().expect("merged albums array");
+        assert_eq!(merged_albums.len(), 2);
+        assert!(merged_albums.iter().any(|a| a["title"] == "Midnight Session"));
+        assert!(merged_albums.iter().any(|a| a["title"] == "Cue Disc Master"));
+
+        // Verify persisted in Desktop SQLite
+        assert!(db
+            .get_local_track("trk-cue-wav")
+            .expect("read trk-cue-wav")
+            .expect("trk-cue-wav exists")
+            .is_favorite);
+        assert!(db
+            .get_local_album("alb-2")
+            .expect("read alb-2")
+            .expect("alb-2 exists")
+            .is_favorite);
+
+        // Idempotent second sync adds 0 new favorites and does not re-notify bridge
+        let resp2 = client
+            .post(format!("{base}/api/favorites/sync"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .json(&payload)
+            .send()
+            .await
+            .expect("second favorites sync");
+        assert_eq!(resp2.status().as_u16(), 200);
+        let body2: Value = resp2.json().await.expect("second sync json");
+        assert_eq!(body2["addedTracks"], 0);
+        assert_eq!(body2["addedAlbums"], 0);
+        assert_eq!(bridge.library_changed_count(), 1);
+
+        // Verify `/api/library` exposes full Android-compatible album metadata
+        let lib_json: Value = client
+            .get(format!("{base}/api/library"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get library")
+            .json()
+            .await
+            .expect("library json");
+        assert_eq!(lib_json["deviceName"], status.device_name);
+        assert_eq!(lib_json["deviceId"], status.device_id);
+        assert_eq!(lib_json["trackCount"], 3);
+        let lib_albums = lib_json["albums"].as_array().expect("lib albums");
+        assert_eq!(lib_albums[0]["formatSpec"], "FLAC 24bit/96kHz");
+        assert_eq!(lib_albums[0]["folderName"], "Album_One");
+        assert_eq!(lib_albums[0]["isFavorite"], true);
+        assert!(lib_albums[0]["totalBytes"].as_u64().unwrap_or(0) > 0);
+        assert!(!lib_albums[0]["relativePath"].as_str().unwrap_or("").is_empty());
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn api_playlists_list_and_sync_json_and_m3u8() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Database::new_in_memory().expect("in-memory db");
+        let _seeded = seed_test_library(&db, tmp.path());
+
+        let existing_pl = db.create_playlist("Desktop Picks").expect("create playlist");
+        db.add_to_playlist(&existing_pl.id, "trk-phys")
+            .expect("add track to playlist");
+
+        let bridge = Arc::new(MockPcLanBridge::new(LanNowPlayingSnapshot::default()));
+        let server = PcLanServer::new(db.clone());
+        server.set_bridge(Arc::clone(&bridge) as Arc<dyn PcLanBridge>);
+        let status = server.start_on_ports(0, 0).await.expect("start server");
+        let base = format!("http://127.0.0.1:{}", status.http_port);
+        let client = test_http_client();
+
+        // 1. GET /api/playlists returns existing SQLite playlist + M3U8 + track details
+        let list_resp = client
+            .get(format!("{base}/api/playlists"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get playlists");
+        assert_eq!(list_resp.status().as_u16(), 200);
+        let list_json: Value = list_resp.json().await.expect("playlists json");
+        assert_eq!(list_json["ok"], true);
+        let playlists = list_json["playlists"].as_array().expect("playlists array");
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0]["name"], "Desktop Picks");
+        assert_eq!(playlists[0]["trackCount"], 1);
+        assert!(playlists[0]["m3u8"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("#EXTM3U"));
+        let pl_tracks = playlists[0]["tracks"].as_array().expect("pl tracks");
+        assert_eq!(pl_tracks[0]["id"], "trk-phys");
+        assert_eq!(pl_tracks[0]["album"], "Midnight Session");
+        assert_eq!(pl_tracks[0]["trackNo"], 1);
+        assert_eq!(pl_tracks[0]["discNo"], 1);
+
+        // 2. POST /api/playlists/sync with single JSON object
+        let single_resp = client
+            .post(format!("{base}/api/playlists/sync"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .json(&serde_json::json!({
+                "name": "Night Jazz",
+                "replace": true,
+                "tracks": [
+                    { "relativePath": "Album_One/01_track.flac", "title": "Opening Movement", "artist": "Quartet North" },
+                    { "title": "Second Slice", "artist": "Studio Ensemble", "album": "Cue Disc Master" }
+                ]
+            }))
+            .send()
+            .await
+            .expect("sync single playlist");
+        assert_eq!(single_resp.status().as_u16(), 200);
+        let single_json: Value = single_resp.json().await.expect("single sync json");
+        assert_eq!(single_json["ok"], true);
+        let synced = single_json["syncedPlaylists"]
+            .as_array()
+            .expect("syncedPlaylists");
+        assert_eq!(synced.len(), 1);
+        assert_eq!(synced[0]["name"], "Night Jazz");
+        assert_eq!(synced[0]["trackCount"], 2);
+        assert_eq!(synced[0]["matchedTracks"], 2);
+        assert_eq!(bridge.library_changed_count(), 1);
+
+        // 3. POST /api/playlists/sync with batch JSON replacing `Night Jazz` with 1 track
+        let batch_resp = client
+            .post(format!("{base}/api/playlists/sync"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .json(&serde_json::json!({
+                "playlists": [
+                    {
+                        "name": "Night Jazz",
+                        "replace": true,
+                        "tracks": [
+                            { "title": "Second Slice", "artist": "Studio Ensemble" }
+                        ]
+                    },
+                    {
+                        "name": "Batch Added",
+                        "replace": false,
+                        "tracks": ["01_track.flac"]
+                    }
+                ]
+            }))
+            .send()
+            .await
+            .expect("sync batch playlists");
+        assert_eq!(batch_resp.status().as_u16(), 200);
+        let batch_json: Value = batch_resp.json().await.expect("batch sync json");
+        let batch_synced = batch_json["syncedPlaylists"]
+            .as_array()
+            .expect("batch syncedPlaylists");
+        assert_eq!(batch_synced.len(), 2);
+        assert_eq!(batch_synced[0]["name"], "Night Jazz");
+        assert_eq!(batch_synced[0]["trackCount"], 1);
+        assert_eq!(batch_synced[1]["name"], "Batch Added");
+        assert_eq!(batch_synced[1]["trackCount"], 1);
+        assert_eq!(bridge.library_changed_count(), 2);
+
+        // 4. POST /api/playlists/sync with raw M3U8 text body and `?name=...`
+        let raw_m3u8 = "#EXTM3U\n#EXTINF:245,Quartet North - Opening Movement\nAlbum_One/01_track.flac\n";
+        let m3u_resp = client
+            .post(format!("{base}/api/playlists/sync?name=Raw%20M3U8%20List"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .header("Content-Type", "audio/x-mpegurl")
+            .body(raw_m3u8)
+            .send()
+            .await
+            .expect("sync raw m3u8");
+        assert_eq!(m3u_resp.status().as_u16(), 200);
+        let m3u_json: Value = m3u_resp.json().await.expect("m3u8 sync json");
+        assert_eq!(m3u_json["ok"], true);
+        let m3u_synced = m3u_json["syncedPlaylists"]
+            .as_array()
+            .expect("m3u8 syncedPlaylists");
+        assert_eq!(m3u_synced.len(), 1);
+        assert_eq!(m3u_synced[0]["name"], "Raw M3U8 List");
+        assert_eq!(m3u_synced[0]["trackCount"], 1);
+        assert_eq!(bridge.library_changed_count(), 3);
+
+        // Verify all 4 playlists are now persisted in Desktop SQLite
+        let final_playlists = db.list_playlists().expect("list final playlists");
+        assert_eq!(final_playlists.len(), 4);
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn api_stream_sacd_iso_virtual_dsf_200_206_and_head() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Database::new_in_memory().expect("in-memory db");
+        let now = Utc::now().timestamp();
+
+        let sacd_dir = tmp.path().join("Kind_Of_Blue_SACD");
+        std::fs::create_dir_all(&sacd_dir).expect("create sacd dir");
+        let iso_path = sacd_dir.join("kind_of_blue.iso");
+        build_synthetic_sacd_iso_for_lan_test(&iso_path, 5);
+
+        let mut reader = SacdVirtualDsfReader::open(&iso_path, 1).expect("open reference DSF");
+        let mut expected_dsf = Vec::new();
+        reader
+            .read_to_end(&mut expected_dsf)
+            .expect("read reference DSF bytes");
+        assert_eq!(&expected_dsf[0..4], b"DSD ");
+        assert_eq!(expected_dsf.len(), 92 + 16_384);
+
+        db.upsert_local_album(&LocalAlbum {
+            id: "alb-sacd".to_string(),
+            title: "Kind of Blue".to_string(),
+            artist: "Miles Davis".to_string(),
+            format_badge: "SACD ISO DSD64".to_string(),
+            sample_rate: 2_822_400,
+            bit_depth: 1,
+            cover_path: None,
+            cover_updated_at: 0,
+            folder_path: sacd_dir.to_string_lossy().into_owned(),
+            track_count: 1,
+            total_duration_secs: 3.0,
+            is_favorite: false,
+            added_at: now,
+        })
+        .expect("upsert sacd album");
+
+        db.replace_album_tracks(
+            "alb-sacd",
+            &[LocalTrack {
+                id: "trk-sacd-1".to_string(),
+                album_id: "alb-sacd".to_string(),
+                disc_no: 1,
+                track_no: 1,
+                title: "So What / Live".to_string(),
+                artist: "Miles Davis".to_string(),
+                file_path: iso_path.to_string_lossy().into_owned(),
+                cue_path: Some("sacd-iso://track/1".to_string()),
+                start_secs: 0.0,
+                end_secs: None,
+                duration_secs: 3.0,
+                format: "DSD64".to_string(),
+                sample_rate: 2_822_400,
+                bit_depth: 1,
+                channels: 2,
+                bitrate_kbps: 5644,
+                is_favorite: false,
+                cover_path: None,
+            }],
+        )
+        .expect("insert sacd track");
+
+        let server = PcLanServer::new(db);
+        let status = server.start_on_ports(0, 0).await.expect("start server");
+        let base = format!("http://127.0.0.1:{}", status.http_port);
+        let client = test_http_client();
+        let total_len = expected_dsf.len();
+
+        // 1. `/api/album` reports format="DSF", sanitized `.dsf` fileName, and exact virtual DSF sizeBytes
+        let alb_json: Value = client
+            .get(format!("{base}/api/album?id=alb-sacd"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get sacd album")
+            .json()
+            .await
+            .expect("sacd album json");
+        assert_eq!(alb_json["album"]["totalBytes"], total_len as u64);
+        let tr0 = &alb_json["tracks"][0];
+        assert_eq!(tr0["format"], "DSF");
+        assert_eq!(tr0["fileName"], "01 So What _ Live.dsf");
+        assert_eq!(tr0["sizeBytes"], total_len as u64);
+
+        // 2. HEAD /api/stream
+        let head_resp = client
+            .head(format!("{base}/api/stream?trackId=trk-sacd-1"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("sacd head");
+        assert_eq!(head_resp.status().as_u16(), 200);
+        assert_eq!(
+            head_resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("audio/x-dsf")
+        );
+        assert_eq!(
+            head_resp
+                .headers()
+                .get("accept-ranges")
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+        assert_eq!(
+            head_resp
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
+            Some(total_len.to_string().as_str())
+        );
+        assert!(head_resp.bytes().await.expect("head body").is_empty());
+
+        // 3. Full 200 OK stream matches virtual DSF byte-for-byte
+        let full_resp = client
+            .get(format!("{base}/api/stream?trackId=trk-sacd-1"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("sacd 200");
+        assert_eq!(full_resp.status().as_u16(), 200);
+        assert_eq!(
+            full_resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("audio/x-dsf")
+        );
+        let full_body = full_resp.bytes().await.expect("sacd full body");
+        assert_eq!(&full_body[0..4], b"DSD ");
+        assert_eq!(full_body.as_ref(), expected_dsf.as_slice());
+
+        // 4. 206 Partial Content straddling 92-byte DSF header + superblock boundary
+        let range_resp = client
+            .get(format!("{base}/api/stream?trackId=trk-sacd-1"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .header("Range", "bytes=60-200")
+            .send()
+            .await
+            .expect("sacd 206");
+        assert_eq!(range_resp.status().as_u16(), 206);
+        assert_eq!(
+            range_resp
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("bytes 60-200/{total_len}").as_str())
+        );
+        assert_eq!(
+            range_resp
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
+            Some("141")
+        );
+        let range_body = range_resp.bytes().await.expect("sacd 206 body");
+        assert_eq!(range_body.as_ref(), &expected_dsf[60..=200]);
+
+        // 5. Out-of-bounds range -> 416
+        let oob_resp = client
+            .get(format!("{base}/api/stream?trackId=trk-sacd-1"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .header("Range", format!("bytes={total_len}-"))
+            .send()
+            .await
+            .expect("sacd 416");
+        assert_eq!(oob_resp.status().as_u16(), 416);
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn api_stream_flac_cue_virtual_wav_200_206_and_album_size() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Database::new_in_memory().expect("in-memory db");
+        let now = Utc::now().timestamp();
+
+        let flac_dir = tmp.path().join("Flac_Cue_Master");
+        std::fs::create_dir_all(&flac_dir).expect("create flac dir");
+        let flac_path = flac_dir.join("master.flac");
+        let cue_path = flac_dir.join("master.cue");
+
+        // 3 frames x 512 samples = 1536 frames @ 44.1 kHz stereo 16-bit
+        let (flac_bytes, all_pcm_le) = build_synthetic_44100_stereo_16bit_flac(3);
+        std::fs::write(&flac_path, &flac_bytes).expect("write synthetic flac");
+        std::fs::write(&cue_path, "FILE \"master.flac\" WAVE\n").expect("write cue");
+
+        // Slice [00:00:01, 00:00:02) -> sector-aligned frames [588, 1176) = 588 frames = 2352 PCM bytes
+        let expected_slice_pcm = &all_pcm_le[(588 * 4)..(1176 * 4)];
+        assert_eq!(expected_slice_pcm.len(), 2352);
+        let expected_total = 44 + expected_slice_pcm.len();
+
+        db.upsert_local_album(&LocalAlbum {
+            id: "alb-flac-cue".to_string(),
+            title: "FLAC Cue Reference".to_string(),
+            artist: "Test Trio".to_string(),
+            format_badge: "FLAC 16bit/44.1kHz".to_string(),
+            sample_rate: 44_100,
+            bit_depth: 16,
+            cover_path: None,
+            cover_updated_at: 0,
+            folder_path: flac_dir.to_string_lossy().into_owned(),
+            track_count: 1,
+            total_duration_secs: 1.0 / 75.0,
+            is_favorite: false,
+            added_at: now,
+        })
+        .expect("upsert flac cue album");
+
+        db.replace_album_tracks(
+            "alb-flac-cue",
+            &[LocalTrack {
+                id: "trk-flac-slice".to_string(),
+                album_id: "alb-flac-cue".to_string(),
+                disc_no: 1,
+                track_no: 2,
+                title: "Mid Frame Slice".to_string(),
+                artist: "Test Trio".to_string(),
+                file_path: flac_path.to_string_lossy().into_owned(),
+                cue_path: Some(cue_path.to_string_lossy().into_owned()),
+                start_secs: 1.0 / 75.0,
+                end_secs: Some(2.0 / 75.0),
+                duration_secs: 1.0 / 75.0,
+                format: "FLAC".to_string(),
+                sample_rate: 44_100,
+                bit_depth: 16,
+                channels: 2,
+                bitrate_kbps: 900,
+                is_favorite: false,
+                cover_path: None,
+            }],
+        )
+        .expect("insert flac cue track");
+
+        let server = PcLanServer::new(db);
+        let status = server.start_on_ports(0, 0).await.expect("start server");
+        let base = format!("http://127.0.0.1:{}", status.http_port);
+        let client = test_http_client();
+
+        // 1. `/api/album` reports format="WAV", `.wav` fileName, and exact 44 + PCM sizeBytes
+        let alb_json: Value = client
+            .get(format!("{base}/api/album?id=alb-flac-cue"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get flac cue album")
+            .json()
+            .await
+            .expect("flac cue album json");
+        assert_eq!(alb_json["album"]["totalBytes"], expected_total as u64);
+        let tr0 = &alb_json["tracks"][0];
+        assert_eq!(tr0["format"], "WAV");
+        assert_eq!(tr0["fileName"], "02 Mid Frame Slice.wav");
+        assert_eq!(tr0["sizeBytes"], expected_total as u64);
+
+        // 2. Full 200 OK returns valid 44-byte RIFF/WAVE header + bit-exact decoded FLAC PCM slice
+        let full_resp = client
+            .get(format!("{base}/api/stream?trackId=trk-flac-slice"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("flac cue 200");
+        assert_eq!(full_resp.status().as_u16(), 200);
+        assert_eq!(
+            full_resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("audio/wav")
+        );
+        assert_eq!(
+            full_resp
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
+            Some(expected_total.to_string().as_str())
+        );
+        let full_wav = full_resp.bytes().await.expect("flac cue wav bytes");
+        assert_eq!(full_wav.len(), expected_total);
+        assert_eq!(&full_wav[0..4], b"RIFF");
+        assert_eq!(&full_wav[8..12], b"WAVE");
+        assert_eq!(
+            u16::from_le_bytes(full_wav[20..22].try_into().expect("audio format")),
+            1
+        );
+        assert_eq!(
+            u16::from_le_bytes(full_wav[22..24].try_into().expect("channels")),
+            2
+        );
+        assert_eq!(
+            u32::from_le_bytes(full_wav[24..28].try_into().expect("sample rate")),
+            44_100
+        );
+        assert_eq!(
+            u16::from_le_bytes(full_wav[34..36].try_into().expect("bits per sample")),
+            16
+        );
+        assert_eq!(
+            u32::from_le_bytes(full_wav[40..44].try_into().expect("data size")),
+            expected_slice_pcm.len() as u32
+        );
+        assert_eq!(&full_wav[44..], expected_slice_pcm);
+
+        // 3. 206 Partial Content straddling WAV header + PCM boundary
+        let straddle_resp = client
+            .get(format!("{base}/api/stream?trackId=trk-flac-slice"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .header("Range", "bytes=24-123")
+            .send()
+            .await
+            .expect("flac cue straddle 206");
+        assert_eq!(straddle_resp.status().as_u16(), 206);
+        assert_eq!(
+            straddle_resp
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("bytes 24-123/{expected_total}").as_str())
+        );
+        assert_eq!(
+            straddle_resp.bytes().await.expect("straddle body").as_ref(),
+            &full_wav[24..=123]
+        );
+
+        // 4. 206 Partial Content at unaligned sub-frame PCM offset (`bytes=45-100`)
+        let unaligned_resp = client
+            .get(format!("{base}/api/stream?trackId=trk-flac-slice"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .header("Range", "bytes=45-100")
+            .send()
+            .await
+            .expect("flac cue unaligned 206");
+        assert_eq!(unaligned_resp.status().as_u16(), 206);
+        assert_eq!(
+            unaligned_resp
+                .bytes()
+                .await
+                .expect("unaligned body")
+                .as_ref(),
+            &full_wav[45..=100]
+        );
+
+        // 5. HEAD returns exact virtual WAV Content-Length with empty body
+        let head_resp = client
+            .head(format!("{base}/api/stream?trackId=trk-flac-slice"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("flac cue head");
+        assert_eq!(head_resp.status().as_u16(), 200);
+        assert_eq!(
+            head_resp
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
+            Some(expected_total.to_string().as_str())
+        );
+        assert!(head_resp.bytes().await.expect("head body").is_empty());
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn api_now_playing_and_handoff_roundtrip_via_bridge() {
+        let db = Database::new_in_memory().expect("in-memory db");
+        let server = PcLanServer::new(db);
+        let status = server.start_on_ports(0, 0).await.expect("start server");
+        let base = format!("http://127.0.0.1:{}", status.http_port);
+        let client = test_http_client();
+
+        // 1. Without a bridge attached -> 503 Service Unavailable
+        let np_503 = client
+            .get(format!("{base}/api/now-playing"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("now-playing 503");
+        assert_eq!(np_503.status().as_u16(), 503);
+
+        let ho_503 = client
+            .post(format!("{base}/api/handoff"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .json(&LanHandoffRequest::default())
+            .send()
+            .await
+            .expect("handoff 503");
+        assert_eq!(ho_503.status().as_u16(), 503);
+
+        // 2. Attach bridge live while server is already running
+        let current_desc = crate::models::HandoffTrackDescriptor {
+            id: "trk-1".to_string(),
+            title: "So What".to_string(),
+            artist: "Miles Davis".to_string(),
+            album: "Kind of Blue".to_string(),
+            track_no: 1,
+            disc_no: 1,
+            relative_path: "Miles Davis/Kind of Blue/01 So What.flac".to_string(),
+            format: "FLAC".to_string(),
+            sample_rate: 192_000,
+            bit_depth: 24,
+            channels: 2,
+            bitrate_kbps: 4800,
+            duration_secs: 562.0,
+            stream_url: "/api/stream?trackId=trk-1".to_string(),
+        };
+        let initial_snap = LanNowPlayingSnapshot {
+            ok: true,
+            is_playing: true,
+            position_secs: 42.5,
+            loop_mode: "list".to_string(),
+            device_name: "Studio PC".to_string(),
+            current_track: Some(current_desc.clone()),
+            queue: vec![current_desc.clone()],
+        };
+        let bridge = Arc::new(MockPcLanBridge::new(initial_snap));
+        server.set_bridge(Arc::clone(&bridge) as Arc<dyn PcLanBridge>);
+
+        // 3. GET /api/now-playing returns live snapshot from bridge
+        let np_resp = client
+            .get(format!("{base}/api/now-playing"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get now-playing");
+        assert_eq!(np_resp.status().as_u16(), 200);
+        let np_snap: LanNowPlayingSnapshot = np_resp.json().await.expect("parse now-playing");
+        assert!(np_snap.ok);
+        assert!(np_snap.is_playing);
+        assert!((np_snap.position_secs - 42.5).abs() < 1e-6);
+        assert_eq!(np_snap.loop_mode, "list");
+        assert_eq!(np_snap.device_name, "Studio PC");
+        assert_eq!(
+            np_snap.current_track.as_ref().map(|t| t.title.as_str()),
+            Some("So What")
+        );
+        assert_eq!(np_snap.queue.len(), 1);
+
+        // 4. POST /api/handoff invokes bridge with request + peer_ip and returns LanHandoffResult
+        let handoff_track = crate::models::HandoffTrackDescriptor {
+            id: "dap-trk-9".to_string(),
+            title: "Blue in Green".to_string(),
+            artist: "Miles Davis".to_string(),
+            album: "Kind of Blue".to_string(),
+            track_no: 3,
+            disc_no: 1,
+            relative_path: "Kind of Blue/03 Blue in Green.flac".to_string(),
+            format: "FLAC".to_string(),
+            sample_rate: 96_000,
+            bit_depth: 24,
+            channels: 2,
+            bitrate_kbps: 3100,
+            duration_secs: 337.0,
+            stream_url: "/api/stream?trackId=dap-trk-9".to_string(),
+        };
+        let handoff_req = LanHandoffRequest {
+            position_secs: 88.25,
+            auto_play: true,
+            loop_mode: "one".to_string(),
+            source_base_url: Some("http://192.168.1.50:28920".to_string()),
+            source_pin: Some("1234".to_string()),
+            source_device_name: Some("Portable DAP".to_string()),
+            current_track: Some(handoff_track.clone()),
+            queue: vec![handoff_track],
+        };
+        let ho_resp = client
+            .post(format!("{base}/api/handoff"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .json(&handoff_req)
+            .send()
+            .await
+            .expect("post handoff");
+        assert_eq!(ho_resp.status().as_u16(), 200);
+        let ho_result: LanHandoffResult = ho_resp.json().await.expect("parse handoff result");
+        assert!(ho_result.ok);
+        assert_eq!(ho_result.direction, "incoming");
+        assert_eq!(ho_result.track_title, "Blue in Green");
+        assert!((ho_result.position_secs - 88.25).abs() < 1e-6);
+        assert!(ho_result.matched_local);
+        assert_eq!(ho_result.queue_count, 1);
+
+        {
+            let recorded = bridge
+                .received_handoffs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].1, "127.0.0.1");
+            assert_eq!(recorded[0].0.loop_mode, "one");
+        }
+
+        // 5. Invalid JSON -> 400; bridge InvalidInput -> 400; AudioEngineUnavailable -> 503
+        let bad_json = client
+            .post(format!("{base}/api/handoff"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .body("{not valid json")
+            .send()
+            .await
+            .expect("bad json handoff");
+        assert_eq!(bad_json.status().as_u16(), 400);
+
+        bridge.set_handoff_response(Err(AppError::InvalidInput("缺少可播放曲目".to_string())));
+        let err_400 = client
+            .post(format!("{base}/api/handoff"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .json(&LanHandoffRequest::default())
+            .send()
+            .await
+            .expect("handoff 400");
+        assert_eq!(err_400.status().as_u16(), 400);
+
+        bridge.set_handoff_response(Err(AppError::AudioEngineUnavailable(
+            "mpv 引擎未就绪".to_string(),
+        )));
+        let err_503 = client
+            .post(format!("{base}/api/handoff"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .json(&LanHandoffRequest::default())
+            .send()
+            .await
+            .expect("handoff 503 engine");
+        assert_eq!(err_503.status().as_u16(), 503);
 
         server.stop().await;
     }

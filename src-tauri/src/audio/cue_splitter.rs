@@ -33,6 +33,7 @@ use crate::error::{AppError, AppResult};
 
 const COPY_BUFFER_BYTES: usize = 256 * 1024;
 const FLAC_READ_BUFFER_BYTES: usize = 64 * 1024;
+const PCM_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_CHUNKS_TO_SCAN: usize = 256;
 const MAX_FILENAME_CHARS: usize = 120;
 
@@ -116,6 +117,16 @@ pub struct CueSplitResult {
     pub bytes_written: u64,
     pub imported_album_count: u32,
     pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LosslessPcmSpec {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bits_per_sample: u16,
+    pub is_float: bool,
+    pub total_frames: u64,
+    pub streaminfo_md5: Option<[u8; 16]>,
 }
 
 /// Cooperative cancellation handle shared between UI cancel actions and background split tasks.
@@ -332,6 +343,7 @@ struct FlacSourceInfo {
     total_samples: u64,
     has_known_total_samples: bool,
     audio_offset: u64,
+    streaminfo_md5: Option<[u8; 16]>,
 }
 
 #[derive(Debug, Clone)]
@@ -736,7 +748,7 @@ fn probe_flac_source(
     }
 
     let mut pos = flac_offset + 4;
-    let mut stream_info: Option<(u32, u16, u16, u64)> = None;
+    let mut stream_info: Option<(u32, u16, u16, u64, Option<[u8; 16]>)> = None;
     let mut reached_last = false;
 
     for _ in 0..MAX_CHUNKS_TO_SCAN {
@@ -769,11 +781,24 @@ fn probe_flac_source(
                 let channels = (((packed >> 41) & 0x7) as u16) + 1;
                 let bits_per_sample = (((packed >> 36) & 0x1F) as u16) + 1;
                 let total_samples = packed & 0xF_FFFF_FFFF;
+                let mut md5 = [0u8; 16];
+                md5.copy_from_slice(&si[18..34]);
+                let streaminfo_md5 = if md5.iter().any(|&b| b != 0) {
+                    Some(md5)
+                } else {
+                    None
+                };
                 if sample_rate > 0
                     && (1..=8).contains(&channels)
                     && (4..=32).contains(&bits_per_sample)
                 {
-                    stream_info = Some((sample_rate, channels, bits_per_sample, total_samples));
+                    stream_info = Some((
+                        sample_rate,
+                        channels,
+                        bits_per_sample,
+                        total_samples,
+                        streaminfo_md5,
+                    ));
                 }
             }
         }
@@ -785,7 +810,7 @@ fn probe_flac_source(
         }
     }
 
-    let (sample_rate, channels, bits_per_sample, raw_total_samples) =
+    let (sample_rate, channels, bits_per_sample, raw_total_samples, streaminfo_md5) =
         stream_info.ok_or_else(|| AppError::Parse("FLAC 缺少有效的 STREAMINFO 元数据块".to_string()))?;
     if !reached_last {
         return Err(AppError::Parse("FLAC 元数据区块链未完整闭合".to_string()));
@@ -812,6 +837,7 @@ fn probe_flac_source(
             total_samples: raw_total_samples,
             has_known_total_samples,
             audio_offset: pos,
+            streaminfo_md5,
         }),
     })
 }
@@ -2942,6 +2968,345 @@ fn copy_folder_cover_if_present(cue_dir: &Path, output_dir: &Path) {
             }
             return;
         }
+    }
+}
+
+// ============================================================================
+// Public Read-Only Lossless PCM Range Decoder (WAV / RF64 / AIFF / AIFC / FLAC)
+// ============================================================================
+
+fn lossless_spec_from_source(info: &SourceAudioInfo) -> AppResult<LosslessPcmSpec> {
+    match &info.container {
+        SourceContainer::Wav(wav) => Ok(LosslessPcmSpec {
+            sample_rate: wav.sample_rate,
+            channels: wav.channels,
+            bits_per_sample: wav.bits_per_sample,
+            is_float: wav.is_float,
+            total_frames: wav.total_frames,
+            streaminfo_md5: None,
+        }),
+        SourceContainer::Aiff(aiff) => Ok(LosslessPcmSpec {
+            sample_rate: aiff.sample_rate,
+            channels: aiff.channels,
+            bits_per_sample: aiff.bits_per_sample,
+            is_float: aiff.encoding.is_float(),
+            total_frames: aiff.total_frames,
+            streaminfo_md5: None,
+        }),
+        SourceContainer::Flac(flac) => Ok(LosslessPcmSpec {
+            sample_rate: flac.sample_rate,
+            channels: flac.channels,
+            bits_per_sample: flac.bits_per_sample,
+            is_float: false,
+            total_frames: if flac.has_known_total_samples {
+                flac.total_samples
+            } else {
+                info.total_frames
+            },
+            streaminfo_md5: flac.streaminfo_md5,
+        }),
+        SourceContainer::Unsupported(fmt) => Err(AppError::InvalidInput(format!(
+            "暂不支持直接无损 PCM 解码 {fmt} 格式（当前支持 WAV / RF64 / AIFF / AIFC / FLAC）"
+        ))),
+    }
+}
+
+fn pack_flac_samples_to_canonical_le(
+    channel_bufs: &[Vec<i64>],
+    channels: usize,
+    start_idx: usize,
+    end_idx: usize,
+    bytes_per_sample: usize,
+    out: &mut Vec<u8>,
+) {
+    let frame_count = end_idx.saturating_sub(start_idx);
+    out.clear();
+    out.reserve(frame_count * channels * bytes_per_sample);
+
+    match bytes_per_sample {
+        1 => {
+            for i in start_idx..end_idx {
+                for ch_buf in channel_bufs.iter().take(channels) {
+                    out.push((ch_buf[i] as i8) as u8);
+                }
+            }
+        }
+        2 => {
+            for i in start_idx..end_idx {
+                for ch_buf in channel_bufs.iter().take(channels) {
+                    out.extend_from_slice(&(ch_buf[i] as i16).to_le_bytes());
+                }
+            }
+        }
+        3 => {
+            for i in start_idx..end_idx {
+                for ch_buf in channel_bufs.iter().take(channels) {
+                    let bytes = (ch_buf[i] as i32).to_le_bytes();
+                    out.extend_from_slice(&bytes[0..3]);
+                }
+            }
+        }
+        4 => {
+            for i in start_idx..end_idx {
+                for ch_buf in channel_bufs.iter().take(channels) {
+                    out.extend_from_slice(&(ch_buf[i] as i32).to_le_bytes());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Probe read-only lossless PCM stream specification for WAV / RF64, AIFF / AIFC, or FLAC.
+pub fn probe_lossless_pcm_spec(path: &Path) -> AppResult<LosslessPcmSpec> {
+    let info = probe_source_audio_info(path)?;
+    lossless_spec_from_source(&info)
+}
+
+/// Stream little-endian PCM bytes (`channels * ((bits_per_sample + 7) / 8)` bytes/frame)
+/// for frames `[start_frame, end_frame.unwrap_or(total_frames))`.
+/// Emits chunks (e.g. up to 64 KiB) to `on_pcm_le_bytes`; stops early if callback returns `Ok(false)`.
+/// Returns `(spec, frames_emitted)`.
+pub fn stream_lossless_pcm_le_range<F>(
+    path: &Path,
+    start_frame: u64,
+    end_frame: Option<u64>,
+    mut on_pcm_le_bytes: F,
+) -> AppResult<(LosslessPcmSpec, u64)>
+where
+    F: FnMut(&[u8]) -> AppResult<bool>,
+{
+    let info = probe_source_audio_info(path)?;
+    let spec = lossless_spec_from_source(&info)?;
+
+    match &info.container {
+        SourceContainer::Wav(wav) => {
+            let frame_bytes = wav.block_align as u64;
+            if frame_bytes == 0 {
+                return Err(AppError::Parse("WAV 帧字节对齐无效".to_string()));
+            }
+            let clamped_start = start_frame.min(wav.total_frames);
+            let effective_end = end_frame.unwrap_or(wav.total_frames).min(wav.total_frames);
+            if clamped_start >= effective_end {
+                return Ok((spec, 0));
+            }
+            let requested_frames = effective_end.saturating_sub(clamped_start);
+            let start_byte_rel = clamped_start
+                .checked_mul(frame_bytes)
+                .ok_or_else(|| AppError::Parse("WAV 起始偏移溢出".to_string()))?;
+            let max_avail_bytes = wav.data_size.saturating_sub(start_byte_rel);
+            let mut remaining_bytes = requested_frames
+                .saturating_mul(frame_bytes)
+                .min(max_avail_bytes);
+            remaining_bytes -= remaining_bytes % frame_bytes;
+            if remaining_bytes == 0 {
+                return Ok((spec, 0));
+            }
+
+            let mut src = File::open(path).map_err(|e| {
+                AppError::Io(format!("无法读取源音频文件 '{}': {e}", path.display()))
+            })?;
+            let src_offset = wav
+                .data_offset
+                .checked_add(start_byte_rel)
+                .ok_or_else(|| AppError::Parse("WAV 音频偏移溢出".to_string()))?;
+            src.seek(SeekFrom::Start(src_offset))?;
+
+            let aligned_buf_len = ((PCM_STREAM_CHUNK_BYTES as u64 / frame_bytes)
+                .max(1)
+                .saturating_mul(frame_bytes)) as usize;
+            let mut buf = vec![0u8; aligned_buf_len];
+            let mut frames_emitted: u64 = 0;
+
+            while remaining_bytes > 0 {
+                let to_read = remaining_bytes.min(buf.len() as u64) as usize;
+                let mut got = 0usize;
+                while got < to_read {
+                    match src.read(&mut buf[got..to_read]) {
+                        Ok(0) => break,
+                        Ok(n) => got += n,
+                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(AppError::from(e)),
+                    }
+                }
+                if got == 0 {
+                    break;
+                }
+                let aligned_got = (got / (frame_bytes as usize)) * (frame_bytes as usize);
+                if aligned_got == 0 {
+                    break;
+                }
+                let chunk_frames = (aligned_got as u64) / frame_bytes;
+                let keep_going = on_pcm_le_bytes(&buf[..aligned_got])?;
+                frames_emitted = frames_emitted.saturating_add(chunk_frames);
+                remaining_bytes = remaining_bytes.saturating_sub(aligned_got as u64);
+                if !keep_going {
+                    break;
+                }
+            }
+
+            Ok((spec, frames_emitted))
+        }
+        SourceContainer::Aiff(aiff) => {
+            let frame_bytes =
+                (aiff.channels as u64).saturating_mul(aiff.encoding.bytes_per_sample() as u64);
+            if frame_bytes == 0 {
+                return Err(AppError::Parse("AIFF 帧字节对齐无效".to_string()));
+            }
+            let clamped_start = start_frame.min(aiff.total_frames);
+            let effective_end = end_frame.unwrap_or(aiff.total_frames).min(aiff.total_frames);
+            if clamped_start >= effective_end {
+                return Ok((spec, 0));
+            }
+            let requested_frames = effective_end.saturating_sub(clamped_start);
+            let start_byte_rel = clamped_start
+                .checked_mul(frame_bytes)
+                .ok_or_else(|| AppError::Parse("AIFF 起始偏移溢出".to_string()))?;
+            let mut remaining_bytes = requested_frames
+                .checked_mul(frame_bytes)
+                .ok_or_else(|| AppError::Parse("AIFF 数据长度溢出".to_string()))?;
+            if remaining_bytes == 0 {
+                return Ok((spec, 0));
+            }
+
+            let mut src = File::open(path).map_err(|e| {
+                AppError::Io(format!("无法读取源音频文件 '{}': {e}", path.display()))
+            })?;
+            let src_offset = aiff
+                .data_offset
+                .checked_add(start_byte_rel)
+                .ok_or_else(|| AppError::Parse("AIFF 音频偏移溢出".to_string()))?;
+            src.seek(SeekFrom::Start(src_offset))?;
+
+            let aligned_buf_len = ((PCM_STREAM_CHUNK_BYTES as u64 / frame_bytes)
+                .max(1)
+                .saturating_mul(frame_bytes)) as usize;
+            let mut buf = vec![0u8; aligned_buf_len];
+            let mut frames_emitted: u64 = 0;
+
+            while remaining_bytes > 0 {
+                let to_read = remaining_bytes.min(buf.len() as u64) as usize;
+                let mut got = 0usize;
+                while got < to_read {
+                    match src.read(&mut buf[got..to_read]) {
+                        Ok(0) => break,
+                        Ok(n) => got += n,
+                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(AppError::from(e)),
+                    }
+                }
+                if got == 0 {
+                    break;
+                }
+                let aligned_got = (got / (frame_bytes as usize)) * (frame_bytes as usize);
+                if aligned_got == 0 {
+                    break;
+                }
+                convert_aiff_chunk_to_wav_le(&mut buf[..aligned_got], aiff.encoding);
+                let chunk_frames = (aligned_got as u64) / frame_bytes;
+                let keep_going = on_pcm_le_bytes(&buf[..aligned_got])?;
+                frames_emitted = frames_emitted.saturating_add(chunk_frames);
+                remaining_bytes = remaining_bytes.saturating_sub(aligned_got as u64);
+                if !keep_going {
+                    break;
+                }
+            }
+
+            Ok((spec, frames_emitted))
+        }
+        SourceContainer::Flac(flac) => {
+            let effective_end: u64 = match end_frame {
+                Some(ef) if flac.has_known_total_samples => ef.min(flac.total_samples),
+                Some(ef) => ef,
+                None if flac.has_known_total_samples => flac.total_samples,
+                None => u64::MAX,
+            };
+            if start_frame >= effective_end {
+                return Ok((spec, 0));
+            }
+
+            let bytes_per_sample = ((flac.bits_per_sample + 7) / 8).clamp(1, 4) as usize;
+            let channels = flac.channels as usize;
+            let frame_bytes = channels.saturating_mul(bytes_per_sample);
+            if frame_bytes == 0 {
+                return Err(AppError::Parse("FLAC 帧字节对齐无效".to_string()));
+            }
+            let max_frames_per_chunk = (PCM_STREAM_CHUNK_BYTES / frame_bytes).max(1);
+
+            let mut src = File::open(path).map_err(|e| {
+                AppError::Io(format!("无法读取源音频文件 '{}': {e}", path.display()))
+            })?;
+            src.seek(SeekFrom::Start(flac.audio_offset))?;
+
+            let mut reader = FlacBitReader::new(src);
+            let mut channel_bufs: Vec<Vec<i64>> =
+                (0..channels).map(|_| Vec::with_capacity(4096)).collect();
+            let mut pack_buf: Vec<u8> = Vec::with_capacity(max_frames_per_chunk * frame_bytes);
+
+            let mut current_frame: u64 = 0;
+            let mut frames_emitted: u64 = 0;
+
+            while current_frame < effective_end {
+                let Some(block_size) =
+                    decode_next_flac_frame(&mut reader, flac, &mut channel_bufs)?
+                else {
+                    break;
+                };
+                let frame_start = current_frame;
+                let frame_end = frame_start.saturating_add(block_size as u64);
+                current_frame = frame_end;
+
+                if frame_end <= start_frame {
+                    if flac.has_known_total_samples && current_frame >= flac.total_samples {
+                        break;
+                    }
+                    continue;
+                }
+
+                let slice_start = frame_start.max(start_frame);
+                let slice_end = frame_end.min(effective_end);
+                if slice_end > slice_start {
+                    let mut local_cursor = (slice_start - frame_start) as usize;
+                    let local_limit = (slice_end - frame_start) as usize;
+                    let mut stopped = false;
+
+                    while local_cursor < local_limit {
+                        let chunk_hi = (local_cursor + max_frames_per_chunk).min(local_limit);
+                        pack_flac_samples_to_canonical_le(
+                            &channel_bufs,
+                            channels,
+                            local_cursor,
+                            chunk_hi,
+                            bytes_per_sample,
+                            &mut pack_buf,
+                        );
+                        let chunk_frames = (chunk_hi - local_cursor) as u64;
+                        let keep_going = on_pcm_le_bytes(&pack_buf)?;
+                        frames_emitted = frames_emitted.saturating_add(chunk_frames);
+                        local_cursor = chunk_hi;
+                        if !keep_going {
+                            stopped = true;
+                            break;
+                        }
+                    }
+
+                    if stopped {
+                        break;
+                    }
+                }
+
+                if current_frame >= effective_end
+                    || (flac.has_known_total_samples && current_frame >= flac.total_samples)
+                {
+                    break;
+                }
+            }
+
+            Ok((spec, frames_emitted))
+        }
+        SourceContainer::Unsupported(fmt) => Err(AppError::InvalidInput(format!(
+            "暂不支持直接无损 PCM 解码 {fmt} 格式（当前支持 WAV / RF64 / AIFF / AIFC / FLAC）"
+        ))),
     }
 }
 

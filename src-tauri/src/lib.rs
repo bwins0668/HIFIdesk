@@ -57,18 +57,20 @@ use crate::dap::DapService;
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AlbumBookletAssets, AlbumCoverUpdateResult, AlbumDetail, AppSettings, AppUpdateCheckResult,
-    AudioDeviceInfo, AuditionTrack, AutoFetchCoversSummary, BaiduAuthStatus, BaiduConfig,
-    BaiduOAuthStartResult, BaiduSharePreview, CatalogPage, CatalogSection, CloudStreamPlayRequest,
-    DacCapabilities, DapCacheStats, DapDeleteRequest, DapDeleteResult, DapDeviceInfo,
-    DapFolderEntry, DapImportToLocalResult, DapJunkCleanupResult, DapLibrarySnapshot,
-    DapModifyResult, DapSyncRequest, DapSyncResult, DapTrack, DapUpdateAlbumRequest,
-    DapUpdateTrackRequest, DownloadTask, EnqueueTaskRequest, LanDiscoveredDap,
-    LanFavoritesSyncResult, LanPairRequest, LibraryDeleteResult, LibraryFolderBrowseResult,
-    LibraryPlayHistorySnapshot, LibraryScanSummary, LocalAlbum, LocalTrack, NewReleaseNotice,
-    OnlineCoverCandidate, OpticalDiscSnapshot, OpticalRipRequest, OpticalRipResult,
-    OpticalUpdateMetaRequest, PcLanServerStatus, PlaybackState, Playlist, RipLogItem,
-    SiteAuthStatus, UpdateLocalAlbumMetaRequest,
+    AlbumBookletAssets, AlbumCoverUpdateResult, AlbumDetail, AlbumDrReport, AppSettings,
+    AppUpdateCheckResult, AudioDeviceInfo, AuditionTrack, AutoFetchCoversSummary, BaiduAuthStatus,
+    BaiduConfig, BaiduOAuthStartResult, BaiduSharePreview, CatalogPage, CatalogSection,
+    CloudStreamPlayRequest, DacCapabilities, DapCacheStats, DapDeleteRequest, DapDeleteResult,
+    DapDeviceInfo, DapFolderEntry, DapImportToLocalResult, DapJunkCleanupResult,
+    DapLibrarySnapshot, DapModifyResult, DapSyncRequest, DapSyncResult, DapTrack,
+    DapUpdateAlbumRequest, DapUpdateTrackRequest, DownloadTask, EnqueueTaskRequest,
+    HandoffTrackDescriptor, LanDiscoveredDap, LanFavoritesSyncResult, LanHandoffRequest,
+    LanHandoffResult, LanNowPlayingSnapshot, LanPairRequest, LibraryDeleteResult,
+    LibraryFolderBrowseResult, LibraryPlayHistorySnapshot, LibraryScanSummary, LocalAlbum,
+    LocalTrack, NewReleaseNotice, OnlineCoverCandidate, OpticalDiscSnapshot, OpticalRipRequest,
+    OpticalRipResult, OpticalUpdateMetaRequest, PcLanServerStatus, PlaybackState, Playlist,
+    RepackageExecuteRequest, RepackageExecuteResult, RepackagePreview, RipLogItem, SiteAuthStatus,
+    UpdateLocalAlbumMetaRequest,
 };
 use crate::optical::OpticalService;
 use crate::pipeline::batch_manage::PipelineBatchResult;
@@ -111,6 +113,7 @@ pub struct AppState {
     pub ab_compare: Arc<AbCompareManager>,
     pub sacd_export_ctl: SacdExportControl,
     pub cue_split_ctl: CueSplitControl,
+    pub repackage_control: crate::audio::repackager::RepackageControl,
     pub watcher_ctl: crate::audio::watcher::WatcherPauseController,
     pub batch_purity_ctl: crate::audio::batch_purity::BatchPurityControl,
     pub dap_batch_cancel: crate::dap::batch_ops::DapBatchCancelToken,
@@ -1404,6 +1407,74 @@ async fn library_batch_export_playlists_m3u8(
     })
     .await
     .map_err(|e| AppError::Internal(format!("Batch export playlists M3U8 task failed: {e}")))?
+}
+
+#[tauri::command]
+async fn library_measure_album_dr(
+    state: State<'_, AppState>,
+    album_id: String,
+) -> AppResult<AlbumDrReport> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || crate::audio::purity::measure_album_dr(&db, &album_id))
+        .await
+        .map_err(|e| AppError::Internal(format!("Measure album DR task failed: {e}")))?
+}
+
+#[tauri::command]
+async fn library_save_album_dr_report(
+    state: State<'_, AppState>,
+    album_id: String,
+    output_path: Option<String>,
+) -> AppResult<String> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::audio::purity::save_album_dr_report(&db, &album_id, output_path.as_deref())
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Save album DR report task failed: {e}")))?
+}
+
+#[tauri::command]
+async fn library_preview_repackage(
+    state: State<'_, AppState>,
+    album_id: String,
+) -> AppResult<RepackagePreview> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::audio::repackager::preview_album_repackage(&db, &album_id)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Preview album repackage task failed: {e}")))?
+}
+
+#[tauri::command]
+async fn library_execute_repackage(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: RepackageExecuteRequest,
+) -> AppResult<RepackageExecuteResult> {
+    let _pause = state.watcher_ctl.pause();
+    let db = state.db.clone();
+    let control = state.repackage_control.clone();
+    control.reset();
+    let app_emit = app.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _pause = _pause;
+        crate::audio::repackager::execute_album_repackage(&db, request, &control, |ev| {
+            let _ = app_emit.emit("library:repackage-progress", &ev);
+        })
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Execute album repackage task failed: {e}")))??;
+
+    let _ = app.emit("library:auto-refreshed", ());
+    Ok(result)
+}
+
+#[tauri::command]
+fn library_cancel_repackage(state: State<'_, AppState>) -> AppResult<bool> {
+    state.repackage_control.cancel();
+    Ok(true)
 }
 
 // ============================================================================
@@ -2762,6 +2833,343 @@ async fn pc_lan_regenerate_pin(state: State<'_, AppState>) -> AppResult<PcLanSer
 }
 
 // ============================================================================
+// Seamless LAN Playback Handoff Bridge & Commands
+// ============================================================================
+
+fn local_track_to_handoff_descriptor(db: &Database, track: &LocalTrack) -> HandoffTrackDescriptor {
+    let album_opt = db.get_local_album(&track.album_id).ok().flatten();
+    let album_title = album_opt
+        .as_ref()
+        .map(|a| a.title.clone())
+        .unwrap_or_default();
+
+    let is_remote_http = track.file_path.starts_with("http://")
+        || track.file_path.starts_with("https://");
+
+    let relative_path = if is_remote_http {
+        String::new()
+    } else {
+        let file_path = Path::new(&track.file_path);
+        let folder_name = album_opt
+            .as_ref()
+            .and_then(|a| Path::new(&a.folder_path).file_name())
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                file_path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let file_name = if let Some(ref cp) = track.cue_path {
+            if crate::audio::sacd_iso::parse_sacd_track_uri(Some(cp)).is_some() {
+                format!("{:02} - {}.dsf", track.track_no, track.title.trim())
+            } else {
+                format!("{:02} - {}.wav", track.track_no, track.title.trim())
+            }
+        } else {
+            file_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        match (folder_name, file_name.is_empty()) {
+            (Some(dir), false) => format!("{dir}/{file_name}"),
+            (None, false) => file_name,
+            _ => String::new(),
+        }
+    };
+
+    let is_local_sqlite_track = !is_remote_http
+        && !track.id.trim().is_empty()
+        && !track.id.starts_with("dap::")
+        && !track.id.starts_with("optical::")
+        && !track.id.starts_with("ext::");
+
+    let stream_url = if is_remote_http {
+        track.file_path.clone()
+    } else if is_local_sqlite_track {
+        format!("/api/stream?trackId={}", urlencoding::encode(&track.id))
+    } else {
+        String::new()
+    };
+
+    HandoffTrackDescriptor {
+        id: track.id.clone(),
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: album_title,
+        track_no: track.track_no,
+        disc_no: track.disc_no.max(1),
+        relative_path,
+        format: track.format.clone(),
+        sample_rate: track.sample_rate,
+        bit_depth: track.bit_depth,
+        channels: track.channels.max(1),
+        bitrate_kbps: track.bitrate_kbps,
+        duration_secs: track.duration_secs,
+        stream_url,
+    }
+}
+
+fn apply_handoff_to_desktop(
+    db: &Database,
+    audio: &AudioService,
+    app_handle: &AppHandle,
+    req: LanHandoffRequest,
+    fallback_peer_ip: Option<&str>,
+    direction: &str,
+) -> AppResult<LanHandoffResult> {
+    let target_pos = if req.position_secs.is_finite() && req.position_secs > 0.0 {
+        req.position_secs
+    } else {
+        0.0
+    };
+    let auto_play = req.auto_play;
+    let requested_loop = req.loop_mode.trim().to_ascii_lowercase();
+    let device_name = req
+        .source_device_name
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "便携播放器".to_string());
+
+    let (resolved_tracks, start_index, matched_local) =
+        crate::dap::resolve_handoff_queue_tracks(db, &req, fallback_peer_ip)?;
+    let queue_count = resolved_tracks.len();
+    let track_title = resolved_tracks
+        .get(start_index)
+        .map(|t| t.title.clone())
+        .unwrap_or_default();
+
+    if matches!(requested_loop.as_str(), "list" | "one" | "shuffle") {
+        let _ = audio.set_loop_mode(&requested_loop);
+    }
+
+    audio.play_direct_tracks(resolved_tracks, start_index)?;
+    if target_pos > 0.0 {
+        let _ = audio.seek(target_pos);
+    }
+    if !auto_play {
+        let _ = audio.pause_if_playing();
+    }
+
+    let final_state = audio.get_state();
+    let _ = app_handle.emit("player:state", &final_state);
+
+    Ok(LanHandoffResult {
+        ok: true,
+        direction: direction.to_string(),
+        track_title,
+        position_secs: target_pos,
+        matched_local,
+        queue_count,
+        device_name,
+    })
+}
+
+struct DesktopPcLanBridge {
+    db: Database,
+    audio: Arc<AudioService>,
+    app_handle: AppHandle,
+    device_name: String,
+}
+
+impl crate::dap::pc_lan_server::PcLanBridge for DesktopPcLanBridge {
+    fn now_playing_snapshot(&self) -> LanNowPlayingSnapshot {
+        let pb = self.audio.get_state();
+        let (live_pos, live_playing) = self.audio.current_live_position_and_playing();
+        let current_track = pb
+            .current_track
+            .as_ref()
+            .map(|t| local_track_to_handoff_descriptor(&self.db, t));
+        let queue = pb
+            .queue
+            .iter()
+            .map(|t| local_track_to_handoff_descriptor(&self.db, t))
+            .collect();
+        LanNowPlayingSnapshot {
+            ok: true,
+            is_playing: live_playing,
+            position_secs: live_pos,
+            loop_mode: pb.loop_mode,
+            device_name: self.device_name.clone(),
+            current_track,
+            queue,
+        }
+    }
+
+    fn apply_incoming_handoff(
+        &self,
+        req: LanHandoffRequest,
+        peer_ip: &str,
+    ) -> AppResult<LanHandoffResult> {
+        apply_handoff_to_desktop(
+            &self.db,
+            self.audio.as_ref(),
+            &self.app_handle,
+            req,
+            Some(peer_ip),
+            "receiveFromPlayer",
+        )
+    }
+
+    fn notify_library_changed(&self) {
+        let _ = self.app_handle.emit("library:auto-refreshed", ());
+    }
+}
+
+#[tauri::command]
+async fn handoff_get_player_now_playing(
+    state: State<'_, AppState>,
+    device_id: Option<String>,
+) -> AppResult<LanNowPlayingSnapshot> {
+    let dap = state.dap.clone();
+    tokio::task::spawn_blocking(move || dap.get_player_now_playing(device_id.as_deref()))
+        .await
+        .map_err(|e| AppError::Internal(format!("Get player now playing task failed: {e}")))?
+}
+
+#[tauri::command]
+async fn handoff_push_to_player(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    device_id: Option<String>,
+) -> AppResult<LanHandoffResult> {
+    let pb = state.audio.get_state();
+    let (live_pos, _) = state.audio.current_live_position_and_playing();
+    let current_track = pb.current_track.clone().ok_or_else(|| {
+        AppError::InvalidInput("当前桌面端没有正在播放的曲目，无法推送至播放器".to_string())
+    })?;
+
+    let has_local_tracks = (!current_track.file_path.starts_with("http://")
+        && !current_track.file_path.starts_with("https://"))
+        || pb.queue.iter().any(|t| {
+            !t.file_path.starts_with("http://") && !t.file_path.starts_with("https://")
+        });
+
+    let mut lan_status = state.pc_lan_server.status().await;
+    if has_local_tracks && !lan_status.running {
+        if let Ok(started) = state.pc_lan_server.start().await {
+            lan_status = started;
+        }
+    }
+
+    let (source_base_url, source_pin) = if lan_status.running {
+        let base = lan_status
+            .local_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|ip| !ip.is_empty())
+            .map(|ip| format!("http://{ip}:{}", lan_status.http_port));
+        (base, Some(lan_status.pin.clone()))
+    } else {
+        (None, None)
+    };
+
+    let current_desc = local_track_to_handoff_descriptor(&state.db, &current_track);
+    let queue_descs: Vec<HandoffTrackDescriptor> = if pb.queue.is_empty() {
+        vec![current_desc.clone()]
+    } else {
+        pb.queue
+            .iter()
+            .map(|t| local_track_to_handoff_descriptor(&state.db, t))
+            .collect()
+    };
+    let queue_count = queue_descs.len();
+
+    let req = LanHandoffRequest {
+        position_secs: live_pos,
+        auto_play: true,
+        loop_mode: pb.loop_mode.clone(),
+        source_base_url,
+        source_pin,
+        source_device_name: Some(lan_status.device_name.clone()),
+        current_track: Some(current_desc),
+        queue: queue_descs,
+    };
+
+    let dap = state.dap.clone();
+    let device_name = tokio::task::spawn_blocking(move || {
+        dap.push_handoff_to_player(device_id.as_deref(), &req)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Push handoff to player task failed: {e}")))??;
+
+    // Automatically pause Desktop playback so speakers and headphones never overlap.
+    let paused_state = state
+        .audio
+        .pause_if_playing()
+        .unwrap_or_else(|_| state.audio.get_state());
+    let _ = app.emit("player:state", &paused_state);
+
+    Ok(LanHandoffResult {
+        ok: true,
+        direction: "pushToPlayer".to_string(),
+        track_title: current_track.title,
+        position_secs: live_pos,
+        matched_local: false,
+        queue_count,
+        device_name,
+    })
+}
+
+#[tauri::command]
+async fn handoff_pull_from_player(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    device_id: Option<String>,
+) -> AppResult<LanHandoffResult> {
+    let dap = state.dap.clone();
+    let db = state.db.clone();
+    let audio = Arc::clone(&state.audio);
+    let app_emit = app.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let (ip, port, pin, device_name) =
+            dap.active_lan_connection_info(device_id.as_deref())?;
+        let snapshot = dap.get_player_now_playing(device_id.as_deref())?;
+        if snapshot.current_track.is_none() && snapshot.queue.is_empty() {
+            return Err(AppError::InvalidInput(
+                "播放器当前没有正在播放的曲目".to_string(),
+            ));
+        }
+
+        let effective_device_name = if !snapshot.device_name.trim().is_empty() {
+            snapshot.device_name.clone()
+        } else {
+            device_name
+        };
+
+        let req = LanHandoffRequest {
+            position_secs: snapshot.position_secs,
+            auto_play: true,
+            loop_mode: snapshot.loop_mode,
+            source_base_url: Some(format!("http://{ip}:{port}")),
+            source_pin: Some(pin),
+            source_device_name: Some(effective_device_name),
+            current_track: snapshot.current_track,
+            queue: snapshot.queue,
+        };
+
+        let result = apply_handoff_to_desktop(
+            &db,
+            audio.as_ref(),
+            &app_emit,
+            req,
+            Some(&ip),
+            "pullFromPlayer",
+        )?;
+
+        dap.pause_lan_player_best_effort(device_id.as_deref());
+        Ok(result)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Pull handoff from player task failed: {e}")))?
+}
+
+// ============================================================================
 // Settings, Backup & System Commands
 // ============================================================================
 
@@ -3344,14 +3752,6 @@ pub fn run() {
             let dap = DapService::new(db.clone(), library.clone(), Arc::clone(&audio));
             let pc_lan_server =
                 Arc::new(crate::dap::pc_lan_server::PcLanServer::new(db.clone()));
-            if startup_settings.pc_lan_share_enabled {
-                let srv_for_startup = Arc::clone(&pc_lan_server);
-                tauri::async_runtime::spawn(async move {
-                    if let Err(err) = srv_for_startup.start().await {
-                        tracing::warn!("PC LAN media server auto-start skipped: {err}");
-                    }
-                });
-            }
             let artwork_svc = ArtworkService::new(db.clone())
                 .map_err(|e| Box::new(std::io::Error::other(e.to_string())))?;
             let artwork = Arc::new(artwork_svc.clone());
@@ -3364,6 +3764,7 @@ pub fn run() {
             let ab_compare = Arc::new(AbCompareManager::new());
             let sacd_export_ctl = SacdExportControl::new();
             let cue_split_ctl = CueSplitControl::new();
+            let repackage_control = crate::audio::repackager::RepackageControl::new();
             let watcher_ctl = WatcherPauseController::new();
             let batch_purity_ctl = BatchPurityControl::new();
             let dap_batch_cancel = DapBatchCancelToken::new();
@@ -3372,6 +3773,26 @@ pub fn run() {
             let mini_window_restore = Arc::new(Mutex::new(None));
 
             let handle = app.handle().clone();
+            let desktop_device_name = std::env::var("COMPUTERNAME")
+                .ok()
+                .or_else(|| std::env::var("HOSTNAME").ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "HiResDesk PC".to_string());
+            pc_lan_server.set_bridge(Arc::new(DesktopPcLanBridge {
+                db: db.clone(),
+                audio: Arc::clone(&audio),
+                app_handle: handle.clone(),
+                device_name: desktop_device_name,
+            }));
+            if startup_settings.pc_lan_share_enabled {
+                let srv_for_startup = Arc::clone(&pc_lan_server);
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = srv_for_startup.start().await {
+                        tracing::warn!("PC LAN media server auto-start skipped: {err}");
+                    }
+                });
+            }
             audio.attach_app_handle(handle.clone());
             library.attach_app_handle(handle.clone());
             pipeline.set_app_handle(handle.clone());
@@ -3584,6 +4005,7 @@ pub fn run() {
                 ab_compare,
                 sacd_export_ctl,
                 cue_split_ctl,
+                repackage_control,
                 watcher_ctl,
                 batch_purity_ctl,
                 dap_batch_cancel,
@@ -3696,6 +4118,11 @@ pub fn run() {
             library_deduplicate_playlist,
             library_batch_delete_playlists,
             library_batch_export_playlists_m3u8,
+            library_measure_album_dr,
+            library_save_album_dr_report,
+            library_preview_repackage,
+            library_execute_repackage,
+            library_cancel_repackage,
             // Audio Player (`libmpv`)
             player_get_state,
             player_play_album,
@@ -3815,6 +4242,10 @@ pub fn run() {
             pc_lan_get_status,
             pc_lan_set_enabled,
             pc_lan_regenerate_pin,
+            // Seamless LAN Playback Handoff
+            handoff_get_player_now_playing,
+            handoff_push_to_player,
+            handoff_pull_from_player,
         ])
         .build(tauri::generate_context!())
         .map(|app| {

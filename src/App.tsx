@@ -21,6 +21,7 @@ import { NowPlayingDrawer } from './components/NowPlayingDrawer';
 import { OpticalRipModal } from './components/optical/OpticalRipModal';
 import { PasswordPromptModal } from './components/PasswordPromptModal';
 import { PlayerBar } from './components/PlayerBar';
+import { RepackageModal } from './components/RepackageModal';
 import { Sidebar } from './components/Sidebar';
 import { CatalogPage } from './pages/CatalogPage';
 import { DapPage } from './pages/DapPage';
@@ -164,6 +165,9 @@ export const App: React.FC = () => {
       }),
       tauriApi.onOpticalRipProgress((ev) => {
         useAppStore.getState().handleOpticalRipProgress(ev);
+      }),
+      tauriApi.onRepackageProgress((ev) => {
+        useAppStore.getState().handleRepackageProgress(ev);
       }),
     ];
 
@@ -360,6 +364,13 @@ export const App: React.FC = () => {
           s.closePurityModal();
           return;
         }
+        if (s.repackageModalOpen) {
+          e.preventDefault();
+          if (!s.repackageProgress?.running) {
+            s.closeRepackageModal();
+          }
+          return;
+        }
         if (s.batchPurityModalOpen) {
           e.preventDefault();
           if (!s.batchPurityProgress?.running) {
@@ -430,6 +441,7 @@ export const App: React.FC = () => {
           s.opticalRipModalOpen ||
           s.cueSplitModalOpen ||
           s.purityModalOpen ||
+          s.repackageModalOpen ||
           s.batchPurityModalOpen ||
           s.duplicateEditionsModalOpen ||
           s.coverRematchModalOpen ||
@@ -556,6 +568,7 @@ export const App: React.FC = () => {
       <PasswordPromptModal />
       <CommandPaletteModal />
       <MasterPurityModal />
+      <RepackageModal />
       <CueSplitModal />
       {activeWorkspace !== 'optical' && <OpticalRipModal />}
       {baiduWizardModalOpen && (

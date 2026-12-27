@@ -56,7 +56,7 @@ const ATTENTION_STAGES = new Set(['NeedPassword', 'NeedBaiduLogin', 'Failed']);
 
 function formatCompactVersion(rawVersion?: string | null): string {
   const cleaned = (rawVersion ?? '').trim().replace(/^[vV]/, '');
-  if (!cleaned) return 'v9.0';
+  if (!cleaned) return 'v10.0';
   const parts = cleaned.split('.');
   if (parts.length >= 3 && parts[2] === '0') {
     return `v${parts[0]}.${parts[1]}`;

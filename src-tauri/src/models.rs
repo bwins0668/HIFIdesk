@@ -1273,3 +1273,216 @@ pub struct AppUpdateProgressEvent {
     pub latest_version: Option<String>,
     pub message: String,
 }
+
+// ============================================================================
+// v10.0 Handoff, Album DR & Lossless Repackager Shared DTOs
+// ============================================================================
+
+fn default_disc_one() -> u32 {
+    1
+}
+
+fn default_stereo_channels() -> u16 {
+    2
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffTrackDescriptor {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub track_no: u32,
+    #[serde(default = "default_disc_one")]
+    pub disc_no: u32,
+    #[serde(default)]
+    pub relative_path: String,
+    #[serde(default)]
+    pub format: String,
+    #[serde(default)]
+    pub sample_rate: u32,
+    #[serde(default)]
+    pub bit_depth: u16,
+    #[serde(default = "default_stereo_channels")]
+    pub channels: u16,
+    #[serde(default)]
+    pub bitrate_kbps: u32,
+    #[serde(default)]
+    pub duration_secs: f64,
+    #[serde(default)]
+    pub stream_url: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanNowPlayingSnapshot {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub is_playing: bool,
+    #[serde(default)]
+    pub position_secs: f64,
+    #[serde(default)]
+    pub loop_mode: String,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub current_track: Option<HandoffTrackDescriptor>,
+    #[serde(default)]
+    pub queue: Vec<HandoffTrackDescriptor>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanHandoffRequest {
+    #[serde(default)]
+    pub position_secs: f64,
+    #[serde(default = "default_true_bool")]
+    pub auto_play: bool,
+    #[serde(default)]
+    pub loop_mode: String,
+    #[serde(default)]
+    pub source_base_url: Option<String>,
+    #[serde(default)]
+    pub source_pin: Option<String>,
+    #[serde(default)]
+    pub source_device_name: Option<String>,
+    #[serde(default)]
+    pub current_track: Option<HandoffTrackDescriptor>,
+    #[serde(default)]
+    pub queue: Vec<HandoffTrackDescriptor>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanHandoffResult {
+    pub ok: bool,
+    pub direction: String,
+    pub track_title: String,
+    pub position_secs: f64,
+    pub matched_local: bool,
+    pub queue_count: usize,
+    pub device_name: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumDrTrackEntry {
+    pub track_id: String,
+    pub disc_no: u32,
+    pub track_no: u32,
+    pub title: String,
+    pub duration_secs: f64,
+    pub format: String,
+    pub sample_rate: u32,
+    pub container_bit_depth: u16,
+    pub effective_bit_depth: u16,
+    pub dynamic_range_dr: Option<u8>,
+    pub peak_dbfs: Option<f64>,
+    pub rms_dbfs: Option<f64>,
+    pub clipped_samples: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumDrReport {
+    pub album_id: String,
+    pub album_title: String,
+    pub artist: String,
+    pub folder_path: String,
+    pub format_summary: String,
+    pub track_count: u32,
+    pub measured_tracks: u32,
+    pub official_dr: Option<u8>,
+    pub analyzed_at: String,
+    pub tracks: Vec<AlbumDrTrackEntry>,
+    pub report_text: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepackageTrackCandidate {
+    pub track_id: String,
+    pub disc_no: u32,
+    pub track_no: u32,
+    pub title: String,
+    pub source_path: String,
+    pub source_format: String,
+    pub target_format: String,
+    pub mode: String,
+    pub sample_rate: u32,
+    pub bit_depth: u16,
+    pub size_bytes: u64,
+    pub eligible: bool,
+    pub skip_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepackagePreview {
+    pub album_id: String,
+    pub album_title: String,
+    pub folder_path: String,
+    pub available_modes: Vec<String>,
+    pub default_mode: Option<String>,
+    pub tracks: Vec<RepackageTrackCandidate>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepackageExecuteRequest {
+    pub album_id: String,
+    pub mode: String,
+    #[serde(default)]
+    pub track_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub replace_source: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepackageProgressEvent {
+    pub running: bool,
+    pub album_id: String,
+    pub mode: String,
+    pub current_track: String,
+    pub stage: String,
+    pub tracks_done: u32,
+    pub tracks_total: u32,
+    pub progress: f64,
+    pub cancelled: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepackageTrackOutcome {
+    pub track_id: String,
+    pub title: String,
+    pub source_path: String,
+    pub output_path: String,
+    pub hash_algorithm: String,
+    pub source_hash: String,
+    pub verified_output_hash: String,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub source_replaced: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepackageExecuteResult {
+    pub album_id: String,
+    pub mode: String,
+    pub converted_count: u32,
+    pub skipped_count: u32,
+    pub cancelled: bool,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub outcomes: Vec<RepackageTrackOutcome>,
+}

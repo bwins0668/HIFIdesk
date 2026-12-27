@@ -8,6 +8,7 @@ import {
   type AlbumBookletAssets,
   type AlbumCoverUpdateResult,
   type AlbumDetail,
+  type AlbumDrReport,
   type AlbumPlayStat,
   type AppSettings,
   type AppUpdateCheckResult,
@@ -77,6 +78,8 @@ import {
   type GracefulStopMode,
   type LanDiscoveredDap,
   type LanFavoritesSyncResult,
+  type LanHandoffResult,
+  type LanNowPlayingSnapshot,
   type LanPairRequest,
   type LibraryDeleteResult,
   type LibraryFolderBrowseResult,
@@ -104,6 +107,10 @@ import {
   type PlaybackState,
   type Playlist,
   type PlaylistBatchResult,
+  type RepackageExecuteRequest,
+  type RepackageExecuteResult,
+  type RepackagePreview,
+  type RepackageProgressEvent,
   type RipLogItem,
   type SacdExportProgressEvent,
   type SacdExportResult,
@@ -1315,6 +1322,29 @@ export const tauriApi = {
     });
   },
 
+  libraryMeasureAlbumDr(albumId: string): Promise<AlbumDrReport> {
+    return invoke<AlbumDrReport>('library_measure_album_dr', { albumId });
+  },
+
+  librarySaveAlbumDrReport(albumId: string, outputPath?: string | null): Promise<string> {
+    return invoke<string>('library_save_album_dr_report', {
+      albumId,
+      outputPath: outputPath ?? null,
+    });
+  },
+
+  libraryPreviewRepackage(albumId: string): Promise<RepackagePreview> {
+    return invoke<RepackagePreview>('library_preview_repackage', { albumId });
+  },
+
+  libraryExecuteRepackage(request: RepackageExecuteRequest): Promise<RepackageExecuteResult> {
+    return invoke<RepackageExecuteResult>('library_execute_repackage', { request });
+  },
+
+  libraryCancelRepackage(): Promise<boolean> {
+    return invoke<boolean>('library_cancel_repackage');
+  },
+
   // --- Audio Player (`libmpv`) ---
   playerGetState(): Promise<PlaybackState> {
     return invoke<PlaybackState>('player_get_state');
@@ -1963,6 +1993,25 @@ export const tauriApi = {
     return invoke<PcLanServerStatus>('pc_lan_regenerate_pin');
   },
 
+  // --- Seamless LAN Handoff ---
+  handoffGetPlayerNowPlaying(deviceId?: string | null): Promise<LanNowPlayingSnapshot> {
+    return invoke<LanNowPlayingSnapshot>('handoff_get_player_now_playing', {
+      deviceId: deviceId ?? null,
+    });
+  },
+
+  handoffPushToPlayer(deviceId?: string | null): Promise<LanHandoffResult> {
+    return invoke<LanHandoffResult>('handoff_push_to_player', {
+      deviceId: deviceId ?? null,
+    });
+  },
+
+  handoffPullFromPlayer(deviceId?: string | null): Promise<LanHandoffResult> {
+    return invoke<LanHandoffResult>('handoff_pull_from_player', {
+      deviceId: deviceId ?? null,
+    });
+  },
+
   // --- Settings, Backup & System ---
   settingsGet(): Promise<AppSettings> {
     return invoke<AppSettings>('settings_get');
@@ -2221,5 +2270,12 @@ export const tauriApi = {
     return listen<OpticalRipProgressEvent>(TAURI_EVENTS.OPTICAL_RIP_PROGRESS, (event) =>
       cb(event.payload),
     );
+  },
+
+  onRepackageProgress(
+    cb: (event: RepackageProgressEvent) => void,
+  ): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return Promise.resolve(() => {});
+    return listen<RepackageProgressEvent>('library:repackage-progress', (e) => cb(e.payload));
   },
 };

@@ -41,8 +41,9 @@ use crate::models::{
     DapImportToLocalResult, DapJunkCleanupResult, DapJunkProgressEvent, DapLibrarySnapshot,
     DapModifyResult, DapStatusEvent, DapStorageInfo, DapStorageKind, DapSyncProgressEvent,
     DapSyncRequest, DapSyncResult, DapTrack, DapTransport, DapUpdateAlbumRequest,
-    DapUpdateTrackRequest, DownloadTask, LanDiscoveredDap, LanFavoritesSyncResult, LanPairRequest,
-    LibraryScanSummary, LocalTrack, OnlineCoverCandidate, PlaybackState,
+    DapUpdateTrackRequest, DownloadTask, HandoffTrackDescriptor, LanDiscoveredDap,
+    LanFavoritesSyncResult, LanHandoffRequest, LanNowPlayingSnapshot, LanPairRequest,
+    LibraryScanSummary, LocalAlbum, LocalTrack, OnlineCoverCandidate, PlaybackState,
 };
 
 pub const DAP_STATUS_CHANGED_EVENT: &str = "dap:status-changed";
@@ -1215,6 +1216,138 @@ impl DapService {
             total_remote_count,
             note,
         })
+    }
+
+    /// Resolve active connected `LanWifi` DAP connection credentials `(ip, port, pin, device_name)`.
+    pub fn active_lan_connection_info(
+        &self,
+        device_id: Option<&str>,
+    ) -> AppResult<(String, u16, String, String)> {
+        let (endpoint, device_name) = self.resolve_active_lan_endpoint(device_id)?;
+        Ok((endpoint.last_ip, endpoint.port, endpoint.pin, device_name))
+    }
+
+    /// Fetch live now-playing state from the active connected LAN player, populating `device_name`
+    /// from the paired endpoint when omitted by the player.
+    pub fn get_player_now_playing(
+        &self,
+        device_id: Option<&str>,
+    ) -> AppResult<LanNowPlayingSnapshot> {
+        let (endpoint, device_name) = self.resolve_active_lan_endpoint(device_id)?;
+        let mut snap = lan_backend::fetch_lan_now_playing(&endpoint, &endpoint.pin)?;
+        if snap.device_name.trim().is_empty() {
+            snap.device_name = device_name;
+        }
+        Ok(snap)
+    }
+
+    /// Push desktop playback state and queue to the active connected LAN player, returning the
+    /// target player's display name.
+    pub fn push_handoff_to_player(
+        &self,
+        device_id: Option<&str>,
+        req: &LanHandoffRequest,
+    ) -> AppResult<String> {
+        let (endpoint, device_name) = self.resolve_active_lan_endpoint(device_id)?;
+        let _ = lan_backend::push_lan_handoff(&endpoint, &endpoint.pin, req)?;
+        Ok(device_name)
+    }
+
+    /// Best-effort non-fatal pause on the active connected LAN player after pulling playback.
+    pub fn pause_lan_player_best_effort(&self, device_id: Option<&str>) {
+        if let Ok((endpoint, _)) = self.resolve_active_lan_endpoint(device_id) {
+            lan_backend::pause_lan_player_best_effort(&endpoint, &endpoint.pin);
+        }
+    }
+
+    fn resolve_active_lan_endpoint(
+        &self,
+        device_id: Option<&str>,
+    ) -> AppResult<(lan_backend::SavedLanEndpoint, String)> {
+        let explicit = device_id.map(str::trim).filter(|s| !s.is_empty());
+
+        let from_snap: Option<DapDeviceInfo> = self.inner.snapshot.lock().ok().and_then(|snap| {
+            if let Some(req_id) = explicit {
+                let canon = lan_backend::canonical_lan_device_id(req_id);
+                snap.device
+                    .as_ref()
+                    .filter(|d| d.device_id == req_id || d.device_id == canon)
+                    .cloned()
+                    .or_else(|| {
+                        snap.available_devices
+                            .iter()
+                            .find(|d| d.device_id == req_id || d.device_id == canon)
+                            .cloned()
+                    })
+            } else {
+                snap.device
+                    .as_ref()
+                    .filter(|d| d.transport == DapTransport::LanWifi)
+                    .cloned()
+                    .or_else(|| {
+                        snap.available_devices
+                            .iter()
+                            .find(|d| d.transport == DapTransport::LanWifi)
+                            .cloned()
+                    })
+            }
+        });
+
+        let device = match from_snap {
+            Some(dev) => dev,
+            None => {
+                let _guard = self.lock_io()?;
+                let (devices, pin_required_ids) =
+                    self.enumerate_all_devices_with_lan_status_locked();
+                if let Some(req_id) = explicit {
+                    let canon = lan_backend::canonical_lan_device_id(req_id);
+                    if let Some(found) = devices
+                        .into_iter()
+                        .find(|d| d.device_id == req_id || d.device_id == canon)
+                    {
+                        found
+                    } else if let Some(pin_err) =
+                        self.check_lan_pin_required_miss(Some(req_id), &pin_required_ids)
+                    {
+                        return Err(pin_err);
+                    } else {
+                        return Err(AppError::NotFound(format!(
+                            "未检测到已连接的无线播放器: {req_id}"
+                        )));
+                    }
+                } else if let Some(found) = devices
+                    .into_iter()
+                    .find(|d| d.transport == DapTransport::LanWifi)
+                {
+                    found
+                } else if let Some(pin_err) =
+                    self.check_lan_pin_required_miss(None, &pin_required_ids)
+                {
+                    return Err(pin_err);
+                } else {
+                    return Err(AppError::NotFound(
+                        "当前未连接无线播放器，请先在播放器页面通过 Wi-Fi 配对连接".to_string(),
+                    ));
+                }
+            }
+        };
+
+        if device.transport != DapTransport::LanWifi {
+            return Err(AppError::InvalidInput(
+                "播放接力仅支持无线局域网连接的便携播放器".to_string(),
+            ));
+        }
+
+        let endpoint = self.resolve_lan_endpoint(&device.device_id)?;
+        let device_name = if !device.name.trim().is_empty() {
+            device.name
+        } else if !endpoint.device_name.trim().is_empty() {
+            endpoint.device_name.clone()
+        } else {
+            format!("无线播放器 ({})", endpoint.last_ip)
+        };
+
+        Ok((endpoint, device_name))
     }
 
     /// Sync a local SQLite playlist to the connected DAP (USB / MTP / LAN Wi-Fi):
@@ -7191,4 +7324,770 @@ fn dap_track_to_local_track(
         is_favorite: false,
         cover_path,
     }
+}
+
+// ============================================================================
+// Cross-Device Playback Handoff Queue Resolution
+// ============================================================================
+
+struct LocalHandoffEntry {
+    track: LocalTrack,
+    norm_full_path: String,
+    san_full_path: String,
+    title_norm: String,
+    artist_norm: String,
+    album_norm: String,
+}
+
+struct LocalHandoffIndex {
+    entries: Vec<LocalHandoffEntry>,
+    by_id: HashMap<String, usize>,
+    by_portable_rel: HashMap<String, Vec<usize>>,
+    by_suffix2: HashMap<String, Vec<usize>>,
+    by_filename: HashMap<String, Vec<usize>>,
+    by_title_artist_album_no: HashMap<(String, String, String, u32), Vec<usize>>,
+    by_title_artist_album: HashMap<(String, String, String), Vec<usize>>,
+    by_title_artist: HashMap<(String, String), Vec<usize>>,
+    by_title_album: HashMap<(String, String), Vec<usize>>,
+}
+
+fn push_unique_index(map: &mut HashMap<String, Vec<usize>>, key: String, idx: usize) {
+    if key.is_empty() {
+        return;
+    }
+    let list = map.entry(key).or_default();
+    if list.last().copied() != Some(idx) {
+        list.push(idx);
+    }
+}
+
+fn normalize_handoff_rel_path(raw: &str) -> String {
+    raw.trim()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn extract_suffix2_lower(norm_path: &str) -> Option<String> {
+    let segs: Vec<&str> = norm_path.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() >= 2 {
+        Some(format!("{}/{}", segs[segs.len() - 2], segs[segs.len() - 1]))
+    } else {
+        None
+    }
+}
+
+fn entry_exists_on_disk(entry: &LocalHandoffEntry) -> bool {
+    let fp = entry.track.file_path.trim();
+    !fp.is_empty() && Path::new(fp).is_file()
+}
+
+fn entry_compatible_for_path_match(
+    entry: &LocalHandoffEntry,
+    want_title: &str,
+    want_track_no: u32,
+) -> bool {
+    if entry.track.cue_path.is_none() {
+        return true;
+    }
+    (!want_title.is_empty() && entry.title_norm == want_title)
+        || (want_track_no > 0 && entry.track.track_no == want_track_no)
+}
+
+impl LocalHandoffIndex {
+    fn build(db: &Database) -> AppResult<Self> {
+        let local_albums: Vec<LocalAlbum> = db.list_local_albums(None, None, false)?;
+        let local_tracks: Vec<LocalTrack> = db.list_all_local_tracks(None, None)?;
+
+        let album_by_id: HashMap<&str, &LocalAlbum> = local_albums
+            .iter()
+            .map(|a| (a.id.as_str(), a))
+            .collect();
+
+        let cap = local_tracks.len();
+        let mut entries = Vec::with_capacity(cap);
+        let mut by_id = HashMap::with_capacity(cap);
+        let mut by_portable_rel: HashMap<String, Vec<usize>> = HashMap::with_capacity(cap * 2);
+        let mut by_suffix2: HashMap<String, Vec<usize>> = HashMap::with_capacity(cap * 2);
+        let mut by_filename: HashMap<String, Vec<usize>> = HashMap::with_capacity(cap * 2);
+        let mut by_title_artist_album_no: HashMap<(String, String, String, u32), Vec<usize>> =
+            HashMap::with_capacity(cap);
+        let mut by_title_artist_album: HashMap<(String, String, String), Vec<usize>> =
+            HashMap::with_capacity(cap);
+        let mut by_title_artist: HashMap<(String, String), Vec<usize>> =
+            HashMap::with_capacity(cap);
+        let mut by_title_album: HashMap<(String, String), Vec<usize>> =
+            HashMap::with_capacity(cap);
+
+        for tr in local_tracks {
+            let idx = entries.len();
+            let alb = album_by_id.get(tr.album_id.as_str()).copied();
+
+            let norm_full_path = normalize_handoff_rel_path(&tr.file_path);
+            let san_full_path =
+                lan_backend::sanitize_exfat_rel_path(&tr.file_path).to_ascii_lowercase();
+            let portable_rel =
+                build_local_track_portable_rel(&tr, alb.map(|a| a.folder_path.as_str()))
+                    .to_ascii_lowercase();
+
+            let file_name_lower = Path::new(&tr.file_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let san_file_name_lower =
+                lan_backend::sanitize_exfat_rel_path(&file_name_lower).to_ascii_lowercase();
+
+            let title_norm = normalize_favorite_match_token(&tr.title);
+            let artist_norm = normalize_favorite_match_token(&tr.artist);
+            let album_norm = alb
+                .map(|a| normalize_favorite_match_token(&a.title))
+                .unwrap_or_default();
+
+            by_id.insert(tr.id.clone(), idx);
+
+            if !portable_rel.is_empty() {
+                push_unique_index(&mut by_portable_rel, portable_rel.clone(), idx);
+                if let Some(s2) = extract_suffix2_lower(&portable_rel) {
+                    push_unique_index(&mut by_suffix2, s2, idx);
+                }
+            }
+            if let Some(s2) = extract_suffix2_lower(&norm_full_path) {
+                push_unique_index(&mut by_suffix2, s2, idx);
+            }
+            if let Some(s2_san) = extract_suffix2_lower(&san_full_path) {
+                push_unique_index(&mut by_suffix2, s2_san, idx);
+            }
+
+            if !file_name_lower.is_empty() {
+                push_unique_index(&mut by_filename, file_name_lower, idx);
+            }
+            if !san_file_name_lower.is_empty() {
+                push_unique_index(&mut by_filename, san_file_name_lower, idx);
+            }
+
+            if !title_norm.is_empty() {
+                if !artist_norm.is_empty() {
+                    if !album_norm.is_empty() {
+                        if tr.track_no > 0 {
+                            by_title_artist_album_no
+                                .entry((
+                                    title_norm.clone(),
+                                    artist_norm.clone(),
+                                    album_norm.clone(),
+                                    tr.track_no,
+                                ))
+                                .or_default()
+                                .push(idx);
+                        }
+                        by_title_artist_album
+                            .entry((
+                                title_norm.clone(),
+                                artist_norm.clone(),
+                                album_norm.clone(),
+                            ))
+                            .or_default()
+                            .push(idx);
+                    }
+                    by_title_artist
+                        .entry((title_norm.clone(), artist_norm.clone()))
+                        .or_default()
+                        .push(idx);
+                }
+                if !album_norm.is_empty() {
+                    by_title_album
+                        .entry((title_norm.clone(), album_norm.clone()))
+                        .or_default()
+                        .push(idx);
+                }
+            }
+
+            entries.push(LocalHandoffEntry {
+                track: tr,
+                norm_full_path,
+                san_full_path,
+                title_norm,
+                artist_norm,
+                album_norm,
+            });
+        }
+
+        Ok(Self {
+            entries,
+            by_id,
+            by_portable_rel,
+            by_suffix2,
+            by_filename,
+            by_title_artist_album_no,
+            by_title_artist_album,
+            by_title_artist,
+            by_title_album,
+        })
+    }
+
+    fn pick_best_from_candidates(
+        &self,
+        indices: &[usize],
+        want_title: &str,
+        want_artist: &str,
+        want_album: &str,
+        want_track_no: u32,
+        check_path_compat: bool,
+    ) -> Option<LocalTrack> {
+        let mut valid: Vec<usize> = Vec::new();
+        for &idx in indices {
+            if valid.contains(&idx) {
+                continue;
+            }
+            let entry = &self.entries[idx];
+            if !entry_exists_on_disk(entry) {
+                continue;
+            }
+            if check_path_compat && !entry_compatible_for_path_match(entry, want_title, want_track_no) {
+                continue;
+            }
+            valid.push(idx);
+        }
+        if valid.is_empty() {
+            return None;
+        }
+        if valid.len() == 1 {
+            return Some(self.entries[valid[0]].track.clone());
+        }
+
+        // Disambiguate multiple disk-backed matches by album + artist + track_no affinity.
+        let mut best_idx = valid[0];
+        let mut best_score: i32 = -1;
+        for idx in valid {
+            let e = &self.entries[idx];
+            let mut score: i32 = 0;
+            if !want_album.is_empty() && e.album_norm == want_album {
+                score += 4;
+            }
+            if !want_artist.is_empty() && e.artist_norm == want_artist {
+                score += 3;
+            }
+            if !want_title.is_empty() && e.title_norm == want_title {
+                score += 2;
+            }
+            if want_track_no > 0 && e.track.track_no == want_track_no {
+                score += 1;
+            }
+            if score > best_score {
+                best_score = score;
+                best_idx = idx;
+            }
+        }
+        Some(self.entries[best_idx].track.clone())
+    }
+
+    fn match_descriptor(&self, desc: &HandoffTrackDescriptor) -> Option<LocalTrack> {
+        let want_id = desc.id.trim();
+        let want_rel = normalize_handoff_rel_path(&desc.relative_path);
+        let want_rel_san =
+            lan_backend::sanitize_exfat_rel_path(&desc.relative_path).to_ascii_lowercase();
+        let want_title = normalize_favorite_match_token(&desc.title);
+        let want_artist = normalize_favorite_match_token(&desc.artist);
+        let want_album = normalize_favorite_match_token(&desc.album);
+
+        // 1a. Exact local track ID match (verifying file exists on disk).
+        if !want_id.is_empty() {
+            if let Some(&idx) = self.by_id.get(want_id) {
+                let entry = &self.entries[idx];
+                if entry_exists_on_disk(entry) {
+                    return Some(entry.track.clone());
+                }
+            }
+        }
+
+        // 1b. Normalized multi-segment `relative_path` suffix match.
+        if !want_rel.is_empty() && want_rel.contains('/') {
+            let mut rel_candidates: Vec<usize> = Vec::new();
+            if let Some(list) = self.by_portable_rel.get(&want_rel) {
+                rel_candidates.extend_from_slice(list);
+            }
+            if !want_rel_san.is_empty() && want_rel_san != want_rel {
+                if let Some(list) = self.by_portable_rel.get(&want_rel_san) {
+                    rel_candidates.extend_from_slice(list);
+                }
+            }
+            if let Some(found) = self.pick_best_from_candidates(
+                &rel_candidates,
+                &want_title,
+                &want_artist,
+                &want_album,
+                desc.track_no,
+                true,
+            ) {
+                return Some(found);
+            }
+
+            // Full `/`-separated suffix match against local paths sharing the leaf filename.
+            let leaf = want_rel.rsplit('/').next().unwrap_or("");
+            let leaf_san = want_rel_san.rsplit('/').next().unwrap_or("");
+            let slash_want = format!("/{want_rel}");
+            let slash_want_san = format!("/{want_rel_san}");
+
+            let mut suffix_matches: Vec<usize> = Vec::new();
+            for key in [leaf, leaf_san] {
+                if key.is_empty() {
+                    continue;
+                }
+                if let Some(list) = self.by_filename.get(key) {
+                    for &idx in list {
+                        let e = &self.entries[idx];
+                        let matched = e.norm_full_path == want_rel
+                            || e.norm_full_path.ends_with(&slash_want)
+                            || (!want_rel_san.is_empty()
+                                && (e.san_full_path == want_rel_san
+                                    || e.san_full_path.ends_with(&slash_want_san)));
+                        if matched {
+                            suffix_matches.push(idx);
+                        }
+                    }
+                }
+            }
+            if let Some(found) = self.pick_best_from_candidates(
+                &suffix_matches,
+                &want_title,
+                &want_artist,
+                &want_album,
+                desc.track_no,
+                true,
+            ) {
+                return Some(found);
+            }
+
+            // 2-segment suffix (`<album_folder>/<file_name>`) catches differing root prefixes (e.g. `Music/...`).
+            let mut s2_candidates: Vec<usize> = Vec::new();
+            if let Some(s2) = extract_suffix2_lower(&want_rel) {
+                if let Some(list) = self.by_suffix2.get(&s2) {
+                    s2_candidates.extend_from_slice(list);
+                }
+            }
+            if let Some(s2_san) = extract_suffix2_lower(&want_rel_san) {
+                if let Some(list) = self.by_suffix2.get(&s2_san) {
+                    s2_candidates.extend_from_slice(list);
+                }
+            }
+            if let Some(found) = self.pick_best_from_candidates(
+                &s2_candidates,
+                &want_title,
+                &want_artist,
+                &want_album,
+                desc.track_no,
+                true,
+            ) {
+                return Some(found);
+            }
+        }
+
+        // 1c. Exact filename match (when unambiguous OR matching album/artist).
+        if !want_rel.is_empty() {
+            let leaf = want_rel.rsplit('/').next().unwrap_or("");
+            let leaf_san = want_rel_san.rsplit('/').next().unwrap_or("");
+            if leaf.contains('.') || leaf_san.contains('.') {
+                let mut fname_valid: Vec<usize> = Vec::new();
+                for key in [leaf, leaf_san] {
+                    if key.is_empty() {
+                        continue;
+                    }
+                    if let Some(list) = self.by_filename.get(key) {
+                        for &idx in list {
+                            if fname_valid.contains(&idx) {
+                                continue;
+                            }
+                            let e = &self.entries[idx];
+                            if entry_exists_on_disk(e)
+                                && entry_compatible_for_path_match(e, &want_title, desc.track_no)
+                            {
+                                fname_valid.push(idx);
+                            }
+                        }
+                    }
+                }
+                if fname_valid.len() == 1 {
+                    return Some(self.entries[fname_valid[0]].track.clone());
+                }
+                if fname_valid.len() > 1 {
+                    let meta_matched: Vec<usize> = fname_valid
+                        .into_iter()
+                        .filter(|&idx| {
+                            let e = &self.entries[idx];
+                            let alb_hit = !want_album.is_empty() && e.album_norm == want_album;
+                            let art_hit = !want_artist.is_empty() && e.artist_norm == want_artist;
+                            alb_hit || art_hit
+                        })
+                        .collect();
+                    if let Some(found) = self.pick_best_from_candidates(
+                        &meta_matched,
+                        &want_title,
+                        &want_artist,
+                        &want_album,
+                        desc.track_no,
+                        false,
+                    ) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+
+        // 1d. Normalized metadata fallback: (title, artist, album, track_no) -> (title, artist, album) -> (title, artist).
+        if !want_title.is_empty() {
+            if !want_artist.is_empty() && !want_album.is_empty() && desc.track_no > 0 {
+                if let Some(list) = self.by_title_artist_album_no.get(&(
+                    want_title.clone(),
+                    want_artist.clone(),
+                    want_album.clone(),
+                    desc.track_no,
+                )) {
+                    if let Some(found) = self.pick_best_from_candidates(
+                        list,
+                        &want_title,
+                        &want_artist,
+                        &want_album,
+                        desc.track_no,
+                        false,
+                    ) {
+                        return Some(found);
+                    }
+                }
+            }
+
+            if !want_artist.is_empty() && !want_album.is_empty() {
+                if let Some(list) = self.by_title_artist_album.get(&(
+                    want_title.clone(),
+                    want_artist.clone(),
+                    want_album.clone(),
+                )) {
+                    if let Some(found) = self.pick_best_from_candidates(
+                        list,
+                        &want_title,
+                        &want_artist,
+                        &want_album,
+                        desc.track_no,
+                        false,
+                    ) {
+                        return Some(found);
+                    }
+                }
+            }
+
+            if !want_artist.is_empty() {
+                if let Some(list) = self
+                    .by_title_artist
+                    .get(&(want_title.clone(), want_artist.clone()))
+                {
+                    if let Some(found) = self.pick_best_from_candidates(
+                        list,
+                        &want_title,
+                        &want_artist,
+                        &want_album,
+                        desc.track_no,
+                        false,
+                    ) {
+                        return Some(found);
+                    }
+                }
+            } else if !want_album.is_empty() {
+                if let Some(list) = self
+                    .by_title_album
+                    .get(&(want_title.clone(), want_album.clone()))
+                {
+                    if let Some(found) = self.pick_best_from_candidates(
+                        list,
+                        &want_title,
+                        &want_artist,
+                        &want_album,
+                        desc.track_no,
+                        false,
+                    ) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+
+        None
+    }
+}
+
+fn find_handoff_current_index(
+    descriptors: &[HandoffTrackDescriptor],
+    cur: &HandoffTrackDescriptor,
+) -> Option<usize> {
+    let cur_id = cur.id.trim();
+    if !cur_id.is_empty() {
+        if let Some(pos) = descriptors.iter().position(|d| d.id.trim() == cur_id) {
+            return Some(pos);
+        }
+    }
+
+    let cur_rel = normalize_handoff_rel_path(&cur.relative_path);
+    if !cur_rel.is_empty() {
+        if let Some(pos) = descriptors
+            .iter()
+            .position(|d| normalize_handoff_rel_path(&d.relative_path) == cur_rel)
+        {
+            return Some(pos);
+        }
+    }
+
+    let cur_title = normalize_favorite_match_token(&cur.title);
+    if !cur_title.is_empty() {
+        let cur_artist = normalize_favorite_match_token(&cur.artist);
+        let cur_album = normalize_favorite_match_token(&cur.album);
+        if !cur_album.is_empty() {
+            if let Some(pos) = descriptors.iter().position(|d| {
+                normalize_favorite_match_token(&d.title) == cur_title
+                    && (cur_artist.is_empty()
+                        || normalize_favorite_match_token(&d.artist) == cur_artist)
+                    && normalize_favorite_match_token(&d.album) == cur_album
+                    && (cur.track_no == 0 || d.track_no == 0 || d.track_no == cur.track_no)
+            }) {
+                return Some(pos);
+            }
+        }
+        if let Some(pos) = descriptors.iter().position(|d| {
+            normalize_favorite_match_token(&d.title) == cur_title
+                && (cur_artist.is_empty()
+                    || normalize_favorite_match_token(&d.artist) == cur_artist)
+                && (cur.track_no == 0 || d.track_no == 0 || d.track_no == cur.track_no)
+        }) {
+            return Some(pos);
+        }
+    }
+
+    None
+}
+
+fn resolve_handoff_base_url(
+    source_base_url: Option<&str>,
+    fallback_peer_ip: Option<&str>,
+) -> Option<String> {
+    if let Some(raw) = source_base_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let clean = raw.trim_end_matches('/');
+        if clean.starts_with("http://") || clean.starts_with("https://") {
+            return Some(clean.to_string());
+        }
+        return Some(format!("http://{clean}"));
+    }
+
+    let peer_raw = fallback_peer_ip.map(str::trim).filter(|s| !s.is_empty())?;
+    let peer_ip = peer_raw
+        .strip_prefix("::ffff:")
+        .or_else(|| peer_raw.strip_prefix("::FFFF:"))
+        .unwrap_or(peer_raw);
+    let port = lan_backend::LAN_DEFAULT_HTTP_PORT;
+    if peer_ip.contains(':') && !peer_ip.starts_with('[') {
+        Some(format!("http://[{peer_ip}]:{port}"))
+    } else {
+        Some(format!("http://{peer_ip}:{port}"))
+    }
+}
+
+fn url_has_pin_query_param(url: &str) -> bool {
+    let Some((_, query)) = url.split_once('?') else {
+        return false;
+    };
+    let query_no_frag = query.split('#').next().unwrap_or(query);
+    query_no_frag.split('&').any(|pair| {
+        pair.split_once('=')
+            .is_some_and(|(k, v)| k.eq_ignore_ascii_case("pin") && !v.is_empty())
+    })
+}
+
+fn build_handoff_stream_url(
+    desc: &HandoffTrackDescriptor,
+    base_url: Option<&str>,
+    source_pin: Option<&str>,
+) -> Option<String> {
+    let raw_stream = desc.stream_url.trim();
+    let mut url = if raw_stream.starts_with("http://") || raw_stream.starts_with("https://") {
+        raw_stream.to_string()
+    } else if let Some(base) = base_url {
+        let clean_base = base.trim_end_matches('/');
+        if !raw_stream.is_empty() {
+            if raw_stream.starts_with('/') {
+                format!("{clean_base}{raw_stream}")
+            } else {
+                format!("{clean_base}/{raw_stream}")
+            }
+        } else if !desc.id.trim().is_empty() {
+            format!(
+                "{clean_base}/api/stream?trackId={}",
+                urlencoding::encode(desc.id.trim())
+            )
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    if let Some(pin) = source_pin.map(str::trim).filter(|s| !s.is_empty()) {
+        if !url_has_pin_query_param(&url) {
+            let sep = if url.contains('?') { '&' } else { '?' };
+            url.push(sep);
+            url.push_str("pin=");
+            url.push_str(&urlencoding::encode(pin));
+        }
+    }
+
+    Some(url)
+}
+
+fn build_handoff_remote_local_track(
+    desc: &HandoffTrackDescriptor,
+    idx: usize,
+    resolved_http_url: String,
+) -> LocalTrack {
+    let trimmed_id = desc.id.trim();
+    let id = format!(
+        "dap::handoff::{}",
+        if !trimmed_id.is_empty() {
+            trimmed_id
+        } else {
+            "track"
+        }
+    );
+    let album_id = format!("dap::handoff::album::{}", desc.album.trim());
+
+    let fallback_leaf = desc
+        .relative_path
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let (inferred_no, inferred_title, inferred_fmt) = if !fallback_leaf.is_empty() {
+        infer_filename_metadata(&fallback_leaf)
+    } else {
+        (None, "Unknown Track".to_string(), "AUDIO".to_string())
+    };
+
+    let title = if !desc.title.trim().is_empty() {
+        desc.title.trim().to_string()
+    } else {
+        inferred_title
+    };
+    let artist = if !desc.artist.trim().is_empty() {
+        desc.artist.trim().to_string()
+    } else {
+        "Unknown Artist".to_string()
+    };
+    let format = if !desc.format.trim().is_empty() {
+        desc.format.trim().to_ascii_uppercase()
+    } else {
+        inferred_fmt
+    };
+
+    LocalTrack {
+        id,
+        album_id,
+        disc_no: desc.disc_no.max(1),
+        track_no: if desc.track_no > 0 {
+            desc.track_no
+        } else {
+            inferred_no.unwrap_or((idx + 1) as u32)
+        },
+        title,
+        artist,
+        file_path: resolved_http_url,
+        cue_path: None,
+        start_secs: 0.0,
+        end_secs: None,
+        duration_secs: if desc.duration_secs.is_finite() {
+            desc.duration_secs.max(0.0)
+        } else {
+            0.0
+        },
+        format,
+        sample_rate: desc.sample_rate,
+        bit_depth: desc.bit_depth,
+        channels: if desc.channels > 0 { desc.channels } else { 2 },
+        bitrate_kbps: desc.bitrate_kbps,
+        is_favorite: false,
+        cover_path: None,
+    }
+}
+
+/// Resolve an incoming or pulled playback handoff queue against Desktop SQLite first (verifying
+/// each matched file exists on disk), falling back transparently to wireless HTTP 206 stream URLs.
+/// Returns `(resolved_tracks, start_index, matched_local_for_current)`.
+pub fn resolve_handoff_queue_tracks(
+    db: &Database,
+    req: &LanHandoffRequest,
+    fallback_peer_ip: Option<&str>,
+) -> AppResult<(Vec<LocalTrack>, usize, bool)> {
+    let mut descriptors: Vec<HandoffTrackDescriptor> = req.queue.clone();
+    let current_idx: usize = if descriptors.is_empty() {
+        let Some(cur) = req.current_track.clone() else {
+            return Err(AppError::InvalidInput(
+                "接力请求中缺少可播放曲目".to_string(),
+            ));
+        };
+        descriptors.push(cur);
+        0
+    } else if let Some(ref cur) = req.current_track {
+        if let Some(pos) = find_handoff_current_index(&descriptors, cur) {
+            if descriptors[pos].stream_url.trim().is_empty() && !cur.stream_url.trim().is_empty() {
+                descriptors[pos].stream_url = cur.stream_url.clone();
+            }
+            if descriptors[pos].relative_path.trim().is_empty()
+                && !cur.relative_path.trim().is_empty()
+            {
+                descriptors[pos].relative_path = cur.relative_path.clone();
+            }
+            pos
+        } else {
+            descriptors.insert(0, cur.clone());
+            0
+        }
+    } else {
+        0
+    };
+
+    let local_index = LocalHandoffIndex::build(db)?;
+    let base_url = resolve_handoff_base_url(req.source_base_url.as_deref(), fallback_peer_ip);
+
+    let mut resolved_tracks: Vec<LocalTrack> = Vec::with_capacity(descriptors.len());
+    let mut start_index: usize = 0;
+    let mut matched_local_for_current = false;
+    let mut current_resolved = false;
+
+    for (idx, desc) in descriptors.iter().enumerate() {
+        if let Some(local_tr) = local_index.match_descriptor(desc) {
+            if idx == current_idx {
+                start_index = resolved_tracks.len();
+                matched_local_for_current = true;
+                current_resolved = true;
+            }
+            resolved_tracks.push(local_tr);
+        } else if let Some(http_url) =
+            build_handoff_stream_url(desc, base_url.as_deref(), req.source_pin.as_deref())
+        {
+            if idx == current_idx {
+                start_index = resolved_tracks.len();
+                matched_local_for_current = false;
+                current_resolved = true;
+            }
+            resolved_tracks.push(build_handoff_remote_local_track(desc, idx, http_url));
+        }
+    }
+
+    if resolved_tracks.is_empty() {
+        return Err(AppError::NotFound(
+            "未在本地曲库找到接力曲目，且缺少可用的无线流地址".to_string(),
+        ));
+    }
+
+    if !current_resolved {
+        start_index = 0;
+        matched_local_for_current = !resolved_tracks[0].id.starts_with("dap::handoff::");
+    }
+
+    Ok((resolved_tracks, start_index, matched_local_for_current))
 }

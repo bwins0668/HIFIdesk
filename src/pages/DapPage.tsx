@@ -2,10 +2,13 @@ import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useSt
 import {
   AlertTriangle,
   ArrowDown,
+  ArrowDownLeft,
   ArrowDownToLine,
   ArrowLeft,
+  ArrowLeftRight,
   ArrowUp,
   ArrowUpDown,
+  ArrowUpRight,
   Check,
   CheckCircle2,
   CheckSquare,
@@ -25,7 +28,6 @@ import {
   HardDrive,
   Heart,
   Image as ImageIcon,
-  Layers,
   ListMusic,
   ListPlus,
   ListStart,
@@ -505,6 +507,7 @@ export const DapPage: React.FC = () => {
   const pcLanStatus = useAppStore((s) => s.pcLanStatus);
   const pcLanBusy = useAppStore((s) => s.pcLanBusy);
   const dapFavSyncing = useAppStore((s) => s.dapFavSyncing);
+  const handoffBusy = useAppStore((s) => s.handoffBusy);
   const settings = useAppStore((s) => s.settings);
   const currentPlayingTrackId = useAppStore((s) =>
     s.playback.isAudition ? null : (s.playback.currentTrack?.id ?? null),
@@ -525,6 +528,8 @@ export const DapPage: React.FC = () => {
   const setPcLanShareEnabled = useAppStore((s) => s.setPcLanShareEnabled);
   const regeneratePcLanPin = useAppStore((s) => s.regeneratePcLanPin);
   const syncDapFavorites = useAppStore((s) => s.syncDapFavorites);
+  const pushHandoffToPlayer = useAppStore((s) => s.pushHandoffToPlayer);
+  const pullHandoffFromPlayer = useAppStore((s) => s.pullHandoffFromPlayer);
   const loadDapLanAlbumTracks = useAppStore((s) => s.loadDapLanAlbumTracks);
   const bindDapCustomFolder = useAppStore((s) => s.bindDapCustomFolder);
   const unbindDapCustomFolder = useAppStore((s) => s.unbindDapCustomFolder);
@@ -611,6 +616,7 @@ export const DapPage: React.FC = () => {
   const [batchArtistUpdateEmbedded, setBatchArtistUpdateEmbedded] = useState(true);
   const [savingBatchArtist, setSavingBatchArtist] = useState(false);
   const [importMenuOpen, setImportMenuOpen] = useState(false);
+  const [handoffMenuOpen, setHandoffMenuOpen] = useState(false);
   const [maintenanceOpen, setMaintenanceOpen] = useState(false);
   const [diffSyncOpen, setDiffSyncOpen] = useState(false);
   const [dapDedupOpen, setDapDedupOpen] = useState(false);
@@ -727,6 +733,7 @@ export const DapPage: React.FC = () => {
       hint?: string | null;
     }) => {
       setImportMenuOpen(false);
+      setHandoffMenuOpen(false);
       setMaintenanceOpen(false);
       setAlbumMoreMenuOpen(false);
       setLanError(null);
@@ -958,6 +965,7 @@ export const DapPage: React.FC = () => {
     prevDeviceIdRef.current = currentDeviceId;
 
     if (deviceChanged) {
+      setHandoffMenuOpen(false);
       setMaintenanceOpen(false);
       setDiffSyncOpen(false);
       setDapDedupOpen(false);
@@ -1103,6 +1111,7 @@ export const DapPage: React.FC = () => {
   useEffect(() => {
     const handleOpenDedup = () => {
       setImportMenuOpen(false);
+      setHandoffMenuOpen(false);
       setMaintenanceOpen(false);
       if (!isConnected || !device) {
         pushToast({
@@ -1117,6 +1126,7 @@ export const DapPage: React.FC = () => {
 
     const handleOpenCoverRematch = () => {
       setImportMenuOpen(false);
+      setHandoffMenuOpen(false);
       setMaintenanceOpen(false);
       if (!isConnected || !device) {
         pushToast({
@@ -1639,7 +1649,8 @@ export const DapPage: React.FC = () => {
         lanModalOpen ||
         albumMoreMenuOpen ||
         contextMenu ||
-        importMenuOpen,
+        importMenuOpen ||
+        handoffMenuOpen,
     );
     if (!hasInlineOverlay) return;
 
@@ -1699,6 +1710,10 @@ export const DapPage: React.FC = () => {
       }
       if (importMenuOpen) {
         setImportMenuOpen(false);
+        return;
+      }
+      if (handoffMenuOpen) {
+        setHandoffMenuOpen(false);
       }
     };
 
@@ -1721,6 +1736,7 @@ export const DapPage: React.FC = () => {
     albumMoreMenuOpen,
     contextMenu,
     importMenuOpen,
+    handoffMenuOpen,
   ]);
 
   // Bubble-phase Escape for batch mode exit + Level-2 back navigation (Esc / Alt+ArrowLeft / Mouse side back button)
@@ -1756,6 +1772,7 @@ export const DapPage: React.FC = () => {
           contextMenu ||
           maintenanceOpen ||
           importMenuOpen ||
+          handoffMenuOpen ||
           st.queueDrawerOpen ||
           st.nowPlayingOpen ||
           st.detailOpen ||
@@ -1854,6 +1871,7 @@ export const DapPage: React.FC = () => {
     contextMenu,
     maintenanceOpen,
     importMenuOpen,
+    handoffMenuOpen,
     subTab,
     selectedAlbumId,
     albumBatchMode,
@@ -2219,6 +2237,24 @@ export const DapPage: React.FC = () => {
     if (!device || !isLanWifi || dapFavSyncing) return;
     try {
       await syncDapFavorites(device.deviceId);
+    } catch (err) {
+      handlePossibleLanPinError(err, device);
+    }
+  };
+
+  const handlePushHandoff = async () => {
+    if (!device || !isLanWifi || handoffBusy || !currentPlayingTrackId) return;
+    try {
+      await pushHandoffToPlayer(device.deviceId);
+    } catch (err) {
+      handlePossibleLanPinError(err, device);
+    }
+  };
+
+  const handlePullHandoff = async () => {
+    if (!device || !isLanWifi || handoffBusy) return;
+    try {
+      await pullHandoffFromPlayer(device.deviceId);
     } catch (err) {
       handlePossibleLanPinError(err, device);
     }
@@ -3314,6 +3350,15 @@ export const DapPage: React.FC = () => {
     : (dapSnapshot.enrichTotal ?? 0);
   const hiddenJunkCount = dapSnapshot.hiddenJunkCount ?? 0;
   const hiddenJunkBytes = dapSnapshot.hiddenJunkBytes ?? 0;
+  const maintenanceAttentionCount = isConnected ? hiddenJunkCount + missingCoverCount : 0;
+  const maintenanceBadgeTitle = useMemo(() => {
+    const parts: string[] = [];
+    if (missingCoverCount > 0) parts.push(`${missingCoverCount} 张专辑缺失封面`);
+    if (hiddenJunkCount > 0) {
+      parts.push(`${hiddenJunkCount} 个系统残留文件（${formatBytes(hiddenJunkBytes)}）`);
+    }
+    return parts.join('，');
+  }, [missingCoverCount, hiddenJunkCount, hiddenJunkBytes]);
   const isJunkCleaning = Boolean(dapJunkProgress?.running || cleaningJunk);
   const junkDone = dapJunkProgress?.done ?? 0;
   const junkTotal = dapJunkProgress?.total ?? 0;
@@ -3386,28 +3431,12 @@ export const DapPage: React.FC = () => {
               </h2>
 
               {isConnected && device ? (
-                <>
-                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-medium bg-emerald-500/12 text-emerald-300">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                    已连接
-                  </span>
-                  {device.transport === 'lanWifi' ? (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-mono font-medium bg-emerald-500/12 text-emerald-300 border border-emerald-500/25">
-                      <Wifi className="w-3 h-3 shrink-0" />
-                      <span>Wi-Fi</span>
-                    </span>
-                  ) : device.transport === 'wpdMtp' ? (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-mono font-medium bg-white/[0.06] text-[#9BA1AE] border border-white/[0.08]">
-                      <Usb className="w-3 h-3 shrink-0" />
-                      <span>USB · MTP</span>
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-mono font-medium bg-white/[0.06] text-[#9BA1AE] border border-white/[0.08]">
-                      <MemoryStick className="w-3 h-3 shrink-0" />
-                      <span>USB / TF</span>
-                    </span>
-                  )}
-                </>
+                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-medium bg-emerald-500/15 text-emerald-300">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                  <span>已连接</span>
+                  <span className="text-emerald-300/60">·</span>
+                  <span className="font-mono">{getTransportShortLabel(device.transport)}</span>
+                </span>
               ) : (
                 <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-white/[0.05] text-[#9BA1AE]">
                   未连接
@@ -3474,13 +3503,14 @@ export const DapPage: React.FC = () => {
                   type="button"
                   onClick={() => {
                     setMaintenanceOpen(false);
+                    setHandoffMenuOpen(false);
                     setImportMenuOpen((v) => !v);
                   }}
                   disabled={isTransferBusy}
                   className="px-3.5 py-1.5 rounded-lg bg-[#D4A853] hover:bg-[#DFB968] text-[#111215] font-medium text-[12px] inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
                 >
                   <Upload className="w-3.5 h-3.5" />
-                  <span>导入电脑音乐</span>
+                  <span>导入音乐</span>
                 </button>
 
                 {importMenuOpen && (
@@ -3523,6 +3553,7 @@ export const DapPage: React.FC = () => {
                 type="button"
                 onClick={() => {
                   setImportMenuOpen(false);
+                  setHandoffMenuOpen(false);
                   setMaintenanceOpen(false);
                   setDiffSyncOpen(true);
                 }}
@@ -3534,46 +3565,107 @@ export const DapPage: React.FC = () => {
               </button>
             )}
 
-            {isConnected && device && (
+            {isConnected && device && isLanWifi && (
               <button
                 type="button"
                 onClick={() => {
                   setImportMenuOpen(false);
+                  setHandoffMenuOpen(false);
                   setMaintenanceOpen(false);
-                  setDapDedupOpen(true);
+                  void handleSyncDapFavorites();
                 }}
-                disabled={dapScanning || isTransferBusy || dapSnapshot.totalTracks === 0}
-                title="检测播放器内重复音轨与多版本专辑"
-                className="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] text-zinc-200 border border-white/[0.08] text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-45"
+                disabled={dapFavSyncing || isTransferBusy}
+                title="双向同步桌面端与无线播放器收藏"
+                className="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] text-zinc-200 border border-white/[0.08] text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
               >
-                <Layers className="w-3.5 h-3.5 text-[#D4A853]" />
-                <span>播放器去重</span>
+                {dapFavSyncing ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D4A853]" />
+                ) : (
+                  <Heart className="w-3.5 h-3.5 text-[#D4A853]" />
+                )}
+                <span>{dapFavSyncing ? '同步中...' : '同步收藏'}</span>
               </button>
             )}
 
-            {isConnected && device && (
-              <button
-                type="button"
-                onClick={() => {
-                  setImportMenuOpen(false);
-                  setMaintenanceOpen(false);
-                  setDapCoverRematchOpen(true);
-                }}
-                disabled={dapScanning || isTransferBusy || dapSnapshot.totalAlbums === 0}
-                title="重新匹配封面或补齐缺失封面"
-                className="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] text-zinc-200 border border-white/[0.08] text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-45"
-              >
-                <Crosshair className="w-3.5 h-3.5 text-[#D4A853]" />
-                <span>重新匹配封面</span>
-                {missingCoverCount > 0 && (
-                  <span
-                    title={`当前共有 ${missingCoverCount} 张专辑缺失封面`}
-                    className="px-1.5 py-[0.5px] rounded text-[11px] font-mono tabular-nums bg-[#D4A853]/18 text-[#D4A853]"
-                  >
-                    {missingCoverCount}
-                  </span>
+            {isConnected && device && isLanWifi && (
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImportMenuOpen(false);
+                    setMaintenanceOpen(false);
+                    setHandoffMenuOpen((v) => !v);
+                  }}
+                  disabled={handoffBusy}
+                  aria-haspopup="menu"
+                  aria-expanded={handoffMenuOpen}
+                  title="桌面端与无线播放器接力续播"
+                  className={`px-3 py-1.5 rounded-lg border text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 ${
+                    handoffMenuOpen
+                      ? 'bg-[#D4A853]/15 text-[#D4A853] border-[#D4A853]/35'
+                      : 'bg-white/[0.05] hover:bg-white/[0.09] text-zinc-200 border-white/[0.08]'
+                  }`}
+                >
+                  {handoffBusy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D4A853]" />
+                  ) : (
+                    <ArrowLeftRight className="w-3.5 h-3.5 text-[#D4A853]" />
+                  )}
+                  <span>播放接力</span>
+                </button>
+
+                {handoffMenuOpen && (
+                  <>
+                    <div
+                      className="fixed inset-0 z-20"
+                      onClick={() => setHandoffMenuOpen(false)}
+                    />
+                    <div
+                      role="menu"
+                      className="absolute right-0 top-10 z-30 w-56 rounded-xl bg-[#121419]/95 backdrop-blur-xl border border-white/[0.09] shadow-popover py-1.5"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={!currentPlayingTrackId || handoffBusy}
+                        onClick={() => {
+                          setHandoffMenuOpen(false);
+                          void handlePushHandoff();
+                        }}
+                        className="w-full px-3.5 py-2 text-left text-[12px] text-[#ECEEF2] hover:bg-white/[0.06] flex items-center gap-2.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        <ArrowUpRight className="w-4 h-4 text-[#D4A853] shrink-0" />
+                        <div className="min-w-0">
+                          <p className="font-medium truncate">推送至播放器续播</p>
+                          <p className="text-[11px] text-[#636978] truncate">
+                            {currentPlayingTrackId
+                              ? '将当前曲目与进度交由播放器'
+                              : '桌面端当前未在播放'}
+                          </p>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={handoffBusy}
+                        onClick={() => {
+                          setHandoffMenuOpen(false);
+                          void handlePullHandoff();
+                        }}
+                        className="w-full px-3.5 py-2 text-left text-[12px] text-[#ECEEF2] hover:bg-white/[0.06] flex items-center gap-2.5 transition-colors disabled:opacity-40"
+                      >
+                        <ArrowDownLeft className="w-4 h-4 text-[#9BA1AE] shrink-0" />
+                        <div className="min-w-0">
+                          <p className="font-medium truncate">拉取播放器当前播放</p>
+                          <p className="text-[11px] text-[#636978] truncate">
+                            将播放器曲目接回桌面端续播
+                          </p>
+                        </div>
+                      </button>
+                    </div>
+                  </>
                 )}
-              </button>
+              </div>
             )}
 
             <div className="relative">
@@ -3581,22 +3673,23 @@ export const DapPage: React.FC = () => {
                 type="button"
                 onClick={() => {
                   setImportMenuOpen(false);
+                  setHandoffMenuOpen(false);
                   setMaintenanceOpen((v) => !v);
                 }}
                 className={`px-3 py-1.5 rounded-lg border text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors ${
                   maintenanceOpen
-                    ? 'bg-[#D4A853]/14 text-[#D4A853] border-[#D4A853]/35'
+                    ? 'bg-[#D4A853]/15 text-[#D4A853] border-[#D4A853]/35'
                     : 'bg-white/[0.05] hover:bg-white/[0.09] text-zinc-200 border-white/[0.08]'
                 }`}
               >
                 <Wrench className="w-3.5 h-3.5 text-[#9BA1AE]" />
-                <span>设备维护</span>
-                {isConnected && hiddenJunkCount > 0 && (
+                <span>维护工具</span>
+                {maintenanceAttentionCount > 0 && (
                   <span
-                    title={`已隐藏 ${hiddenJunkCount} 个系统残留文件（${formatBytes(hiddenJunkBytes)}）`}
-                    className="px-1.5 py-[0.5px] rounded text-[11px] font-mono tabular-nums bg-amber-500/20 text-amber-300"
+                    title={maintenanceBadgeTitle}
+                    className="px-1.5 py-0.5 rounded text-[11px] font-mono tabular-nums bg-amber-500/20 text-amber-300"
                   >
-                    {hiddenJunkCount}
+                    {maintenanceAttentionCount}
                   </span>
                 )}
               </button>
@@ -3625,6 +3718,11 @@ export const DapPage: React.FC = () => {
                 junkRunning={Boolean(dapJunkProgress?.running)}
                 onCleanJunkFiles={handleCleanJunkFiles}
                 onCancelJunkCleanup={handleCancelJunkCleanup}
+                missingCoverCount={missingCoverCount}
+                dedupDisabled={dapScanning || isTransferBusy || dapSnapshot.totalTracks === 0}
+                coverRematchDisabled={
+                  dapScanning || isTransferBusy || dapSnapshot.totalAlbums === 0
+                }
                 onOpenDedup={() => {
                   setMaintenanceOpen(false);
                   setDapDedupOpen(true);
@@ -3636,48 +3734,31 @@ export const DapPage: React.FC = () => {
               />
             </div>
 
-            {isConnected && device && isLanWifi && (
-              <button
-                type="button"
-                onClick={() => void handleSyncDapFavorites()}
-                disabled={dapFavSyncing || isTransferBusy}
-                title="双向同步桌面端与无线播放器收藏"
-                className="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] text-zinc-200 border border-white/[0.08] text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
-              >
-                {dapFavSyncing ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D4A853]" />
-                ) : (
-                  <Heart className="w-3.5 h-3.5 text-[#D4A853]" />
-                )}
-                <span>{dapFavSyncing ? '同步中...' : '同步收藏'}</span>
-              </button>
-            )}
-
-            {isConnected && device && isLanWifi && (
-              <button
-                type="button"
-                onClick={() => void handleDisconnectLan()}
-                disabled={disconnectingLan || isTransferBusy}
-                className="px-3 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/18 text-rose-300 border border-rose-500/25 text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
-              >
-                {disconnectingLan ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <WifiOff className="w-3.5 h-3.5" />
-                )}
-                <span>断开无线</span>
-              </button>
-            )}
-
             {isConnected && device && (
-              <button
-                type="button"
-                onClick={() => openLanModal()}
-                className="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] text-zinc-200 border border-white/[0.08] text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors"
-              >
-                <Wifi className="w-3.5 h-3.5 text-emerald-400" />
-                <span>连接无线播放器</span>
-              </button>
+              isLanWifi ? (
+                <button
+                  type="button"
+                  onClick={() => void handleDisconnectLan()}
+                  disabled={disconnectingLan || isTransferBusy}
+                  className="px-3 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/25 text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                >
+                  {disconnectingLan ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <WifiOff className="w-3.5 h-3.5" />
+                  )}
+                  <span>断开无线</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => openLanModal()}
+                  className="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] text-zinc-200 border border-white/[0.08] text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors"
+                >
+                  <Wifi className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>无线连接</span>
+                </button>
+              )
             )}
 
             <button
@@ -4303,6 +4384,18 @@ export const DapPage: React.FC = () => {
                   const isFiltered = storageFilterId === storage.storageId;
                   const isDefaultTarget = effectiveTargetStorageId === storage.storageId;
                   const isSd = storage.kind === 'sdCard';
+                  const kindLabel = getStorageKindLabel(storage.kind);
+                  const subtitleParts: string[] = [];
+                  if (kindLabel.trim().toLowerCase() !== storage.name.trim().toLowerCase()) {
+                    subtitleParts.push(kindLabel);
+                  }
+                  const fsLabel = storage.fileSystem?.trim();
+                  if (fsLabel) {
+                    subtitleParts.push(fsLabel);
+                  }
+                  if (storage.readOnly) {
+                    subtitleParts.push('写保护');
+                  }
 
                   return (
                     <div
@@ -4342,11 +4435,11 @@ export const DapPage: React.FC = () => {
                             >
                               {storage.name}
                             </h3>
-                            <p className="text-[11px] text-[#9BA1AE] font-mono tabular-nums">
-                              {getStorageKindLabel(storage.kind)}
-                              {storage.fileSystem ? ` · ${storage.fileSystem}` : ''}
-                              {storage.readOnly ? ' · 写保护' : ''}
-                            </p>
+                            {subtitleParts.length > 0 && (
+                              <p className="text-[11px] text-[#9BA1AE] font-mono tabular-nums truncate">
+                                {subtitleParts.join(' · ')}
+                              </p>
+                            )}
                           </div>
                         </div>
 

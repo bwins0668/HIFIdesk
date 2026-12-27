@@ -18,6 +18,7 @@ pub mod playlist_ops;
 pub mod purity;
 pub mod queue_ops;
 pub mod ram_buffer;
+pub mod repackager;
 pub mod sacd_export;
 pub mod sacd_iso;
 pub mod scanner;

@@ -1,5 +1,6 @@
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   ArrowLeft,
   BookOpen,
@@ -30,6 +31,7 @@ import {
   Loader2,
   MoreHorizontal,
   Music2,
+  Package,
   Play,
   Plus,
   RefreshCw,
@@ -230,6 +232,8 @@ const getPlaylistId = (p: { id: string }): string => p.id;
 interface PersistedLibraryBrowseState {
   tab: LibraryTab;
   formatFilter: FormatFilter;
+  highResOnly: boolean;
+  unplayedOnly: boolean;
   sortBy: SortKey;
   viewMode: ViewMode;
   query: string;
@@ -248,6 +252,8 @@ interface PersistedLibraryBrowseState {
 const persistedLibraryState: PersistedLibraryBrowseState = {
   tab: 'albums',
   formatFilter: 'ALL',
+  highResOnly: false,
+  unplayedOnly: false,
   sortBy: 'recent',
   viewMode: 'grid',
   query: '',
@@ -362,6 +368,8 @@ export const LibraryPage: React.FC = () => {
   const setAbCompareSlot = useAppStore((s) => s.setAbCompareSlot);
   const openCueSplitModal = useAppStore((s) => s.openCueSplitModal);
   const openRipLogModal = useAppStore((s) => s.openRipLogModal);
+  const openAlbumDrModal = useAppStore((s) => s.openAlbumDrModal);
+  const openRepackageModal = useAppStore((s) => s.openRepackageModal);
   const extractSacdIsoToDsf = useAppStore((s) => s.extractSacdIsoToDsf);
   const cancelSacdExtract = useAppStore((s) => s.cancelSacdExtract);
   const setFocusLibraryAlbumId = useAppStore((s) => s.setFocusLibraryAlbumId);
@@ -370,6 +378,12 @@ export const LibraryPage: React.FC = () => {
   const [tab, setTab] = useState<LibraryTab>(() => persistedLibraryState.tab);
   const [formatFilter, setFormatFilter] = useState<FormatFilter>(
     () => persistedLibraryState.formatFilter,
+  );
+  const [highResOnly, setHighResOnly] = useState<boolean>(
+    () => persistedLibraryState.highResOnly,
+  );
+  const [unplayedOnly, setUnplayedOnly] = useState<boolean>(
+    () => persistedLibraryState.unplayedOnly,
   );
   const [sortBy, setSortBy] = useState<SortKey>(() => persistedLibraryState.sortBy);
   const [viewMode, setViewMode] = useState<ViewMode>(() => persistedLibraryState.viewMode);
@@ -402,7 +416,7 @@ export const LibraryPage: React.FC = () => {
   tabRef.current = tab;
   const isRestoringMainScrollRef = useRef<boolean>(true);
   const prevBrowseFilterKeyRef = useRef<string>(
-    `${persistedLibraryState.tab}|${persistedLibraryState.formatFilter}|${persistedLibraryState.sortBy}|${persistedLibraryState.viewMode}|${persistedLibraryState.query}`,
+    `${persistedLibraryState.tab}|${persistedLibraryState.formatFilter}|${persistedLibraryState.highResOnly ? '1' : '0'}|${persistedLibraryState.unplayedOnly ? '1' : '0'}|${persistedLibraryState.sortBy}|${persistedLibraryState.viewMode}|${persistedLibraryState.query}`,
   );
   const filteredAllTracksRef = useRef<LocalTrack[]>([]);
   const [loadingTracksFor, setLoadingTracksFor] = useState<string | null>(null);
@@ -532,11 +546,41 @@ export const LibraryPage: React.FC = () => {
     [localAlbums],
   );
 
+  const playHistoryBootstrappedRef = useRef(false);
+  useEffect(() => {
+    if (playHistoryBootstrappedRef.current) return;
+    playHistoryBootstrappedRef.current = true;
+    if (useAppStore.getState().playHistory.albumStats.length === 0) {
+      void refreshPlayHistory();
+    }
+  }, [refreshPlayHistory]);
+
+  const playedAlbumIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const stat of playHistory.albumStats) {
+      if (stat.playCount > 0) {
+        ids.add(stat.albumId);
+      }
+    }
+    for (const [albumId, stat] of Object.entries(albumPlayStats)) {
+      if (stat.playCount > 0) {
+        ids.add(albumId);
+      }
+    }
+    return ids;
+  }, [playHistory.albumStats, albumPlayStats]);
+
   const filteredAlbums = useMemo(() => {
     const q = deferredQuery.trim().toLowerCase();
     const list = localAlbums.filter((album) => {
       if (tab === 'favorites' && !album.isFavorite) return false;
       if (!matchesFormatFilter(album.formatBadge, formatFilter)) {
+        return false;
+      }
+      if (highResOnly && (album.sampleRate || 0) < 96000) {
+        return false;
+      }
+      if (unplayedOnly && playedAlbumIds.has(album.id)) {
         return false;
       }
       if (q) {
@@ -573,7 +617,17 @@ export const LibraryPage: React.FC = () => {
       }
     });
     return sorted;
-  }, [localAlbums, tab, formatFilter, deferredQuery, sortBy, albumPlayStats]);
+  }, [
+    localAlbums,
+    tab,
+    formatFilter,
+    highResOnly,
+    unplayedOnly,
+    playedAlbumIds,
+    deferredQuery,
+    sortBy,
+    albumPlayStats,
+  ]);
 
   const filteredFavoriteTracks = useMemo(() => {
     if (tab !== 'favorites') return [];
@@ -582,20 +636,29 @@ export const LibraryPage: React.FC = () => {
       if (!matchesFormatFilter(tr.format, formatFilter)) {
         return false;
       }
+      if (highResOnly && (tr.sampleRate || 0) < 96000) {
+        return false;
+      }
+      if (unplayedOnly && tr.albumId && playedAlbumIds.has(tr.albumId)) {
+        return false;
+      }
       if (q) {
         const hay = `${tr.title} ${tr.artist} ${tr.format}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [favoriteTracks, tab, formatFilter, deferredQuery]);
+  }, [favoriteTracks, tab, formatFilter, highResOnly, unplayedOnly, playedAlbumIds, deferredQuery]);
 
   const filteredAllTracks = useMemo(() => {
     if (tab !== 'tracks') return [];
     const q = deferredQuery.trim().toLowerCase();
-    if (formatFilter === 'ALL' && !q) return allLocalTracks;
+    if (formatFilter === 'ALL' && !highResOnly && !q) return allLocalTracks;
     return allLocalTracks.filter((tr) => {
       if (!matchesFormatFilter(tr.format, formatFilter)) {
+        return false;
+      }
+      if (highResOnly && (tr.sampleRate || 0) < 96000) {
         return false;
       }
       if (q) {
@@ -605,7 +668,7 @@ export const LibraryPage: React.FC = () => {
       }
       return true;
     });
-  }, [allLocalTracks, tab, formatFilter, deferredQuery, albumTitleById]);
+  }, [allLocalTracks, tab, formatFilter, highResOnly, deferredQuery, albumTitleById]);
 
   filteredAllTracksRef.current = filteredAllTracks;
 
@@ -614,6 +677,8 @@ export const LibraryPage: React.FC = () => {
     const map = new Map<string, ArtistGroup>();
     for (const album of localAlbums) {
       if (!matchesFormatFilter(album.formatBadge, formatFilter)) continue;
+      if (highResOnly && (album.sampleRate || 0) < 96000) continue;
+      if (unplayedOnly && playedAlbumIds.has(album.id)) continue;
       const displayName = album.artist?.trim() || '未知艺人';
       const key = displayName.toLowerCase();
       const existing = map.get(key);
@@ -645,7 +710,7 @@ export const LibraryPage: React.FC = () => {
       group.albums.sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
     }
     return groups;
-  }, [localAlbums, formatFilter]);
+  }, [localAlbums, formatFilter, highResOnly, unplayedOnly, playedAlbumIds]);
 
   const artistGroups = useMemo<ArtistGroup[]>(() => {
     const q = deferredQuery.trim().toLowerCase();
@@ -1013,6 +1078,8 @@ export const LibraryPage: React.FC = () => {
   useEffect(() => {
     persistedLibraryState.tab = tab;
     persistedLibraryState.formatFilter = formatFilter;
+    persistedLibraryState.highResOnly = highResOnly;
+    persistedLibraryState.unplayedOnly = unplayedOnly;
     persistedLibraryState.sortBy = sortBy;
     persistedLibraryState.viewMode = viewMode;
     persistedLibraryState.query = query;
@@ -1026,6 +1093,8 @@ export const LibraryPage: React.FC = () => {
   }, [
     tab,
     formatFilter,
+    highResOnly,
+    unplayedOnly,
     sortBy,
     viewMode,
     query,
@@ -1113,7 +1182,7 @@ export const LibraryPage: React.FC = () => {
 
   // Scroll #hiresdesk-main-scroll cleanly to top when user explicitly changes browse filters/tabs
   useEffect(() => {
-    const nextKey = `${tab}|${formatFilter}|${sortBy}|${viewMode}|${deferredQuery}`;
+    const nextKey = `${tab}|${formatFilter}|${highResOnly ? '1' : '0'}|${unplayedOnly ? '1' : '0'}|${sortBy}|${viewMode}|${deferredQuery}`;
     if (prevBrowseFilterKeyRef.current === nextKey) return;
     prevBrowseFilterKeyRef.current = nextKey;
     mainScrollRef.current = 0;
@@ -1124,7 +1193,7 @@ export const LibraryPage: React.FC = () => {
       mainEl.scrollTo({ top: 0, behavior: 'instant' });
       if (mainEl.scrollTop !== 0) mainEl.scrollTop = 0;
     }
-  }, [tab, formatFilter, sortBy, viewMode, deferredQuery, gridScrollRef]);
+  }, [tab, formatFilter, highResOnly, unplayedOnly, sortBy, viewMode, deferredQuery, gridScrollRef]);
 
   const handleBackToAlbums = useCallback(() => {
     setAlbumMoreMenuOpen(false);
@@ -1628,7 +1697,7 @@ export const LibraryPage: React.FC = () => {
 
   useEffect(() => {
     setActiveAlphaBucket(null);
-  }, [tab, sortBy, formatFilter, deferredQuery]);
+  }, [tab, sortBy, formatFilter, highResOnly, unplayedOnly, deferredQuery]);
 
   const isVirtualizedAlbumGrid = filteredAlbums.length > 60;
   const isVirtualizedArtistGrid = artistGroups.length > 60;
@@ -3692,10 +3761,56 @@ export const LibraryPage: React.FC = () => {
                             : 'text-[#9BA1AE] hover:text-[#ECEEF2] hover:bg-white/[0.05]'
                         }`}
                       >
-                        {fmt === 'ALL' ? '全部' : fmt === 'WAV' ? 'WAV / AIFF' : fmt}
+                        {fmt === 'ALL'
+                          ? '全部'
+                          : fmt === 'WAV'
+                            ? 'WAV / AIFF'
+                            : fmt === 'DSD'
+                              ? 'DSD 原生'
+                              : fmt}
                       </button>
                     ))}
                   </div>
+
+                  {(tab === 'albums' ||
+                    tab === 'favorites' ||
+                    tab === 'artists' ||
+                    tab === 'tracks') && (
+                    <>
+                      <div className="h-4 w-px bg-white/[0.08] mx-0.5 hidden sm:block" />
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          aria-pressed={highResOnly}
+                          onClick={() => setHighResOnly((v) => !v)}
+                          title="仅显示采样率 96kHz 及以上的高解析曲目与 DSD"
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-medium tabular-nums transition-colors ${
+                            highResOnly
+                              ? 'bg-[#D4A853]/15 text-[#D4A853]'
+                              : 'text-[#9BA1AE] hover:text-[#ECEEF2] hover:bg-white/[0.05]'
+                          }`}
+                        >
+                          高解析 96kHz+
+                        </button>
+
+                        {(tab === 'albums' || tab === 'favorites' || tab === 'artists') && (
+                          <button
+                            type="button"
+                            aria-pressed={unplayedOnly}
+                            onClick={() => setUnplayedOnly((v) => !v)}
+                            title="仅显示尚未播放过的专辑"
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                              unplayedOnly
+                                ? 'bg-[#D4A853]/15 text-[#D4A853]'
+                                : 'text-[#9BA1AE] hover:text-[#ECEEF2] hover:bg-white/[0.05]'
+                            }`}
+                          >
+                            未播放专辑
+                          </button>
+                        )}
+                      </div>
+                    </>
+                  )}
                 </>
               )}
             </div>
@@ -4045,6 +4160,37 @@ export const LibraryPage: React.FC = () => {
                               <span>提取 DSF</span>
                             </button>
                           )}
+
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={!selectedAlbum.folderPath}
+                            onClick={() => {
+                              setAlbumMoreMenuOpen(false);
+                              openAlbumDrModal(
+                                selectedAlbum.id,
+                                selectedAlbum.folderPath,
+                                selectedAlbum.title,
+                              );
+                            }}
+                            className="w-full px-3.5 py-2 text-left text-[12px] text-[#ECEEF2] hover:bg-white/[0.06] inline-flex items-center gap-2.5 transition-colors disabled:opacity-45"
+                          >
+                            <Activity className="w-3.5 h-3.5 text-[#D4A853] shrink-0" />
+                            <span>整专声学测量</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setAlbumMoreMenuOpen(false);
+                              openRepackageModal(selectedAlbum.id, selectedAlbum.title);
+                            }}
+                            className="w-full px-3.5 py-2 text-left text-[12px] text-[#ECEEF2] hover:bg-white/[0.06] inline-flex items-center gap-2.5 transition-colors"
+                          >
+                            <Package className="w-3.5 h-3.5 text-[#D4A853] shrink-0" />
+                            <span>无损重封装</span>
+                          </button>
 
                           <button
                             type="button"
@@ -4600,7 +4746,7 @@ export const LibraryPage: React.FC = () => {
                 <span>
                   共 <strong className="text-[#ECEEF2]">{filteredAllTracks.length.toLocaleString()}</strong> 首单曲
                 </span>
-                {(formatFilter !== 'ALL' || deferredQuery.trim() !== '') && (
+                {(formatFilter !== 'ALL' || highResOnly || deferredQuery.trim() !== '') && (
                   <span className="text-[#636978]">
                     / 曲库总计 {allLocalTracks.length.toLocaleString()} 首
                   </span>
@@ -4608,6 +4754,20 @@ export const LibraryPage: React.FC = () => {
               </div>
 
               <div className="flex items-center gap-2">
+                {(formatFilter !== 'ALL' || highResOnly || query.trim() !== '') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFormatFilter('ALL');
+                      setHighResOnly(false);
+                      setQuery('');
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] text-zinc-200 border border-white/[0.08] text-[12px] font-medium transition-colors"
+                  >
+                    清除筛选
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => void refreshAllLocalTracks()}
@@ -4650,8 +4810,20 @@ export const LibraryPage: React.FC = () => {
               dapLabel={dapLabel}
               albumTitleById={albumTitleById}
               favoriteOverrides={trackFavoriteOverrides}
-              resetScrollKey={`tracks-${formatFilter}-${deferredQuery}`}
+              resetScrollKey={`tracks-${formatFilter}-${highResOnly ? 'hr' : 'all'}-${deferredQuery}`}
               scrollPositionRef={persistedLibraryVirtualScroll.allTracks}
+              emptyMessage={
+                allLocalTracks.length > 0 &&
+                (formatFilter !== 'ALL' || highResOnly || deferredQuery.trim() !== '')
+                  ? '无匹配单曲'
+                  : '暂无单曲'
+              }
+              emptyHint={
+                allLocalTracks.length > 0 &&
+                (formatFilter !== 'ALL' || highResOnly || deferredQuery.trim() !== '')
+                  ? '当前筛选条件下没有符合条件的单曲，请调整筛选条件'
+                  : '添加音乐目录并扫描曲库后将显示所有单曲'
+              }
               selectable
               selectedTrackIds={allTrackSelection.selectedSet}
               allSelected={allTrackSelection.allVisibleSelected}
@@ -4861,8 +5033,27 @@ export const LibraryPage: React.FC = () => {
               <p className="text-[12px] text-[#636978]">
                 {localAlbums.length === 0
                   ? '添加音乐文件夹并扫描曲库后将按艺人归档'
-                  : '请尝试调整筛选条件或搜索词'}
+                  : unplayedOnly && !highResOnly && formatFilter === 'ALL' && !query.trim()
+                    ? '当前视图中的所有专辑均已播放'
+                    : '请尝试调整筛选条件或搜索词'}
               </p>
+              {localAlbums.length > 0 &&
+                (formatFilter !== 'ALL' || highResOnly || unplayedOnly || query.trim() !== '') && (
+                  <div className="pt-1.5 flex items-center justify-center">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFormatFilter('ALL');
+                        setHighResOnly(false);
+                        setUnplayedOnly(false);
+                        setQuery('');
+                      }}
+                      className="px-4 py-1.5 rounded-lg bg-[#D4A853] hover:bg-[#DFB968] text-[#111215] text-[12px] font-medium"
+                    >
+                      清除筛选
+                    </button>
+                  </div>
+                )}
             </div>
           ) : (
             <div className="space-y-3.5">
@@ -4958,7 +5149,7 @@ export const LibraryPage: React.FC = () => {
                         overscanRows={3}
                         getKey={(g) => g.key}
                         renderItem={(g) => renderArtistCard(g)}
-                        resetScrollKey={`artists-${formatFilter}-${deferredQuery}`}
+                        resetScrollKey={`artists-${formatFilter}-${highResOnly ? 'hr' : 'all'}-${unplayedOnly ? 'unp' : 'all'}-${deferredQuery}`}
                         scrollPositionRef={artistsGridScrollRef}
                         restoreScrollToken={restoreArtistsScrollToken}
                         hasFloatingBar={abCompareActive}
@@ -5622,7 +5813,7 @@ export const LibraryPage: React.FC = () => {
                   dapSyncingKeys={dapSyncingKeys}
                   dapLabel={dapLabel}
                   albumTitleById={albumTitleById}
-                  resetScrollKey={`fav-tracks-${formatFilter}-${deferredQuery}`}
+                  resetScrollKey={`fav-tracks-${formatFilter}-${highResOnly ? 'hr' : 'all'}-${unplayedOnly ? 'unp' : 'all'}-${deferredQuery}`}
                   scrollPositionRef={persistedLibraryVirtualScroll.favTracks}
                   className={
                     filteredFavoriteTracks.length > 7
@@ -5708,16 +5899,29 @@ export const LibraryPage: React.FC = () => {
                     <p className="text-[15px] font-medium text-[#ECEEF2]">
                       {localAlbums.length === 0
                         ? '本地曲库为空'
-                        : tab === 'favorites'
+                        : tab === 'favorites' &&
+                            formatFilter === 'ALL' &&
+                            !highResOnly &&
+                            !unplayedOnly &&
+                            query.trim() === ''
                           ? '暂无收藏内容'
                           : '无匹配专辑'}
                     </p>
                     <p className="text-[12px] text-[#636978]">
                       {localAlbums.length === 0
                         ? '添加音乐文件夹或将目录拖入窗口'
-                        : tab === 'favorites'
+                        : tab === 'favorites' &&
+                            formatFilter === 'ALL' &&
+                            !highResOnly &&
+                            !unplayedOnly &&
+                            query.trim() === ''
                           ? '收藏的专辑与单曲将显示在此处'
-                          : '请尝试调整筛选条件或搜索词'}
+                          : unplayedOnly &&
+                              !highResOnly &&
+                              formatFilter === 'ALL' &&
+                              query.trim() === ''
+                            ? '当前视图中的所有专辑均已播放'
+                            : '请尝试调整筛选条件或搜索词'}
                     </p>
                     {localAlbums.length === 0 ? (
                       <div className="pt-1.5 flex items-center justify-center flex-wrap gap-2">
@@ -5744,12 +5948,17 @@ export const LibraryPage: React.FC = () => {
                           刷新
                         </button>
                       </div>
-                    ) : formatFilter !== 'ALL' || query.trim() !== '' ? (
+                    ) : formatFilter !== 'ALL' ||
+                      highResOnly ||
+                      unplayedOnly ||
+                      query.trim() !== '' ? (
                       <div className="pt-1.5 flex items-center justify-center flex-wrap gap-2">
                         <button
                           type="button"
                           onClick={() => {
                             setFormatFilter('ALL');
+                            setHighResOnly(false);
+                            setUnplayedOnly(false);
                             setQuery('');
                           }}
                           className="px-4 py-1.5 rounded-lg bg-[#D4A853] hover:bg-[#DFB968] text-[#111215] text-[12px] font-medium"
@@ -6034,7 +6243,7 @@ export const LibraryPage: React.FC = () => {
                               overscanRows={3}
                               getKey={(album) => album.id}
                               renderItem={renderLocalAlbumCard}
-                              resetScrollKey={`${tab}-${formatFilter}-${sortBy}-${deferredQuery}`}
+                              resetScrollKey={`${tab}-${formatFilter}-${highResOnly ? 'hr' : 'all'}-${unplayedOnly ? 'unp' : 'all'}-${sortBy}-${deferredQuery}`}
                               scrollPositionRef={gridScrollRef}
                               restoreScrollToken={restoreScrollToken}
                               hasFloatingBar={albumSelection.selectedCount > 0 || abCompareActive}

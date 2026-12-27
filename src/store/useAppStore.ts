@@ -53,6 +53,7 @@ import type {
   GracefulStopMode,
   LanDiscoveredDap,
   LanFavoritesSyncResult,
+  LanHandoffResult,
   LanPairRequest,
   LibraryDeleteResult,
   LibraryPlayHistorySnapshot,
@@ -75,6 +76,7 @@ import type {
   PlaybackState,
   Playlist,
   PlaylistBatchResult,
+  RepackageProgressEvent,
   SacdExportProgressEvent,
   SacdExportResult,
   SiteAuthStatus,
@@ -470,6 +472,45 @@ function matchesAlbumId(trackAlbumId: string | undefined | null, targetAlbumId: 
   );
 }
 
+function resolveLocalAlbumIdForPath(
+  state: AppStoreState,
+  targetPath: string,
+): string | null {
+  const normalized = targetPath.trim().toLowerCase().replace(/\//g, '\\').replace(/\\+$/, '');
+  if (!normalized) return null;
+
+  const cur = !state.playback.isAudition ? state.playback.currentTrack : null;
+  if (
+    cur &&
+    cur.albumId &&
+    !cur.albumId.startsWith('dap::') &&
+    !cur.albumId.startsWith('optical::')
+  ) {
+    const curPath = cur.filePath.trim().toLowerCase().replace(/\//g, '\\').replace(/\\+$/, '');
+    if (curPath === normalized) {
+      return cur.albumId;
+    }
+  }
+
+  let bestAlbumId: string | null = null;
+  let bestLen = -1;
+  for (const album of state.localAlbums) {
+    const folder = album.folderPath
+      .trim()
+      .toLowerCase()
+      .replace(/\//g, '\\')
+      .replace(/\\+$/, '');
+    if (!folder) continue;
+    if (normalized === folder || normalized.startsWith(`${folder}\\`)) {
+      if (folder.length > bestLen) {
+        bestLen = folder.length;
+        bestAlbumId = album.id;
+      }
+    }
+  }
+  return bestAlbumId;
+}
+
 const DEFAULT_PLAYBACK_STATE: PlaybackState = {
   isPlaying: false,
   isAudition: false,
@@ -591,12 +632,17 @@ interface AppStoreState {
   nowPlayingOpen: boolean;
   commandPaletteOpen: boolean;
   purityModalOpen: boolean;
-  purityModalTab: 'analysis' | 'riplog';
+  purityModalTab: 'analysis' | 'riplog' | 'albumDr';
+  purityAlbumId: string | null;
   purityTargetPath: string | null;
   purityLoading: boolean;
   purityReport: MasterPurityReport | null;
   purityError: string | null;
   purityTrackTitle: string | null;
+  repackageModalOpen: boolean;
+  repackageAlbumId: string | null;
+  repackageAlbumTitle: string | null;
+  repackageProgress: RepackageProgressEvent | null;
   batchPurityModalOpen: boolean;
   duplicateEditionsModalOpen: boolean;
   coverRematchModalOpen: boolean;
@@ -643,6 +689,7 @@ interface AppStoreState {
   lanDiscovering: boolean;
   pcLanStatus: PcLanServerStatus | null;
   pcLanBusy: boolean;
+  handoffBusy: boolean;
   dapFavSyncing: boolean;
   dapSyncProgress: DapSyncProgressEvent | null;
   dapBatchProgress: DapBatchProgressEvent | null;
@@ -702,10 +749,18 @@ interface AppStoreState {
   setBatchPurityModalOpen: (open: boolean) => void;
   setDuplicateEditionsModalOpen: (open: boolean) => void;
   setCoverRematchModalOpen: (open: boolean) => void;
-  setPurityModalTab: (tab: 'analysis' | 'riplog') => void;
-  openRipLogModal: (targetPath: string, title?: string) => void;
-  inspectTrackPurity: (filePath: string, trackTitle?: string) => Promise<void>;
+  setPurityModalTab: (tab: 'analysis' | 'riplog' | 'albumDr') => void;
+  openAlbumDrModal: (albumId: string, folderPath: string, title?: string) => void;
+  openRipLogModal: (targetPath: string, title?: string, albumId?: string | null) => void;
+  inspectTrackPurity: (
+    filePath: string,
+    trackTitle?: string,
+    albumId?: string | null,
+  ) => Promise<void>;
   closePurityModal: () => void;
+  openRepackageModal: (albumId: string, title: string) => void;
+  closeRepackageModal: () => void;
+  handleRepackageProgress: (ev: RepackageProgressEvent) => void;
   setFocusLibraryAlbumId: (albumId: string | null) => void;
   setFocusDapAlbumId: (albumId: string | null) => void;
   locateCurrentTrackAlbum: () => void;
@@ -830,6 +885,8 @@ interface AppStoreState {
   refreshPcLanStatus: () => Promise<PcLanServerStatus | null>;
   setPcLanShareEnabled: (enabled: boolean) => Promise<void>;
   regeneratePcLanPin: () => Promise<void>;
+  pushHandoffToPlayer: (deviceId?: string) => Promise<LanHandoffResult | null>;
+  pullHandoffFromPlayer: (deviceId?: string) => Promise<LanHandoffResult | null>;
   syncDapFavorites: (deviceId?: string) => Promise<LanFavoritesSyncResult | null>;
   loadDapLanAlbumTracks: (deviceId: string, albumId: string) => Promise<DapTrack[]>;
   syncPlaylistToDap: (playlistId: string, deviceId?: string | null) => Promise<void>;
@@ -1074,11 +1131,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   commandPaletteOpen: false,
   purityModalOpen: false,
   purityModalTab: 'analysis',
+  purityAlbumId: null,
   purityTargetPath: null,
   purityLoading: false,
   purityReport: null,
   purityError: null,
   purityTrackTitle: null,
+  repackageModalOpen: false,
+  repackageAlbumId: null,
+  repackageAlbumTitle: null,
+  repackageProgress: null,
   batchPurityModalOpen: false,
   duplicateEditionsModalOpen: false,
   coverRematchModalOpen: false,
@@ -1121,6 +1183,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   lanDiscovering: false,
   pcLanStatus: null,
   pcLanBusy: false,
+  handoffBusy: false,
   dapFavSyncing: false,
   dapSyncProgress: null,
   dapBatchProgress: null,
@@ -1217,13 +1280,35 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   setPurityModalTab: (tab) => set({ purityModalTab: tab }),
 
-  openRipLogModal: (targetPath, title) => {
-    const trimmed = (targetPath || '').trim();
+  openAlbumDrModal: (albumId, folderPath, title) => {
+    const trimmedAlbumId = (albumId || '').trim();
+    const trimmedFolder = (folderPath || '').trim();
     const cleanTitle = title?.trim() || null;
     purityRequestSeq += 1;
     set({
       purityModalOpen: true,
+      purityModalTab: 'albumDr',
+      purityAlbumId: trimmedAlbumId || null,
+      purityTargetPath: trimmedFolder || null,
+      purityTrackTitle: cleanTitle,
+      purityLoading: false,
+      purityReport: null,
+      purityError: null,
+    });
+  },
+
+  openRipLogModal: (targetPath, title, albumId) => {
+    const trimmed = (targetPath || '').trim();
+    const cleanTitle = title?.trim() || null;
+    const resolvedAlbumId =
+      albumId !== undefined
+        ? albumId?.trim() || null
+        : resolveLocalAlbumIdForPath(get(), trimmed);
+    purityRequestSeq += 1;
+    set({
+      purityModalOpen: true,
       purityModalTab: 'riplog',
+      purityAlbumId: resolvedAlbumId,
       purityTargetPath: trimmed || null,
       purityTrackTitle: cleanTitle,
       purityLoading: false,
@@ -1232,15 +1317,20 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     });
   },
 
-  inspectTrackPurity: async (filePath, trackTitle) => {
+  inspectTrackPurity: async (filePath, trackTitle, albumId) => {
     const trimmed = (filePath || '').trim();
     const cleanTitle = trackTitle?.trim() || null;
+    const resolvedAlbumId =
+      albumId !== undefined
+        ? albumId?.trim() || null
+        : resolveLocalAlbumIdForPath(get(), trimmed);
 
     if (!isReadableLocalPath(trimmed)) {
       purityRequestSeq += 1;
       set({
         purityModalOpen: true,
         purityModalTab: 'analysis',
+        purityAlbumId: resolvedAlbumId,
         purityTargetPath: trimmed || null,
         purityLoading: false,
         purityReport: null,
@@ -1255,6 +1345,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       set({
         purityModalOpen: true,
         purityModalTab: 'analysis',
+        purityAlbumId: resolvedAlbumId,
         purityTargetPath: trimmed,
         purityLoading: false,
         purityReport: null,
@@ -1268,6 +1359,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     set({
       purityModalOpen: true,
       purityModalTab: 'analysis',
+      purityAlbumId: resolvedAlbumId,
       purityTargetPath: trimmed,
       purityLoading: true,
       purityReport: null,
@@ -1299,12 +1391,42 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     set({
       purityModalOpen: false,
       purityModalTab: 'analysis',
+      purityAlbumId: null,
       purityTargetPath: null,
       purityLoading: false,
       purityReport: null,
       purityError: null,
       purityTrackTitle: null,
     });
+  },
+
+  openRepackageModal: (albumId, title) => {
+    const trimmedId = (albumId || '').trim();
+    if (!trimmedId) return;
+    const cleanTitle = (title || '').trim() || null;
+    set((s) => ({
+      repackageModalOpen: true,
+      repackageAlbumId: trimmedId,
+      repackageAlbumTitle: cleanTitle,
+      repackageProgress:
+        s.repackageProgress?.running && s.repackageProgress.albumId === trimmedId
+          ? s.repackageProgress
+          : null,
+    }));
+  },
+
+  closeRepackageModal: () => {
+    if (get().repackageProgress?.running) return;
+    set({
+      repackageModalOpen: false,
+      repackageAlbumId: null,
+      repackageAlbumTitle: null,
+      repackageProgress: null,
+    });
+  },
+
+  handleRepackageProgress: (ev) => {
+    set({ repackageProgress: ev.running ? ev : null });
   },
 
   setFocusLibraryAlbumId: (albumId) => set({ focusLibraryAlbumId: albumId }),
@@ -3795,6 +3917,82 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         title: '更新局域网配对码失败',
         description: parseIpcError(err).message,
       });
+    }
+  },
+
+  pushHandoffToPlayer: async (deviceId) => {
+    if (!isTauriRuntime() || get().handoffBusy) return null;
+    const targetDeviceId =
+      deviceId ??
+      get().dapSnapshot.device?.deviceId ??
+      get().settings.preferredDapDeviceId ??
+      null;
+    set({ handoffBusy: true });
+    try {
+      const result = await tauriApi.handoffPushToPlayer(targetDeviceId);
+      await Promise.allSettled([
+        get().refreshPlayerState(),
+        get().refreshPcLanStatus(),
+      ]);
+      set({ handoffBusy: false });
+      const deviceName =
+        result.deviceName?.trim() || get().dapSnapshot.device?.name || '播放器';
+      const trackInfo = result.trackTitle?.trim() || '';
+      get().pushToast({
+        tone: 'success',
+        title: `已接力至 ${deviceName} 续播`,
+        description: trackInfo
+          ? result.queueCount > 1
+            ? `${trackInfo} · 共 ${result.queueCount} 首`
+            : trackInfo
+          : undefined,
+      });
+      return result;
+    } catch (err) {
+      set({ handoffBusy: false });
+      get().pushToast({
+        tone: 'error',
+        title: '推送至播放器续播失败',
+        description: parseIpcError(err).message,
+      });
+      return null;
+    }
+  },
+
+  pullHandoffFromPlayer: async (deviceId) => {
+    if (!isTauriRuntime() || get().handoffBusy) return null;
+    const targetDeviceId =
+      deviceId ??
+      get().dapSnapshot.device?.deviceId ??
+      get().settings.preferredDapDeviceId ??
+      null;
+    set({ handoffBusy: true });
+    try {
+      const result = await tauriApi.handoffPullFromPlayer(targetDeviceId);
+      await get().refreshPlayerState();
+      set({ handoffBusy: false });
+      const deviceName =
+        result.deviceName?.trim() || get().dapSnapshot.device?.name || '播放器';
+      const sourceLabel = result.matchedLocal ? '(本地母带)' : '(无线直拉)';
+      const trackInfo = result.trackTitle?.trim() || '';
+      get().pushToast({
+        tone: 'success',
+        title: `已从 ${deviceName} 接力续播 ${sourceLabel}`,
+        description: trackInfo
+          ? result.queueCount > 1
+            ? `${trackInfo} · 共 ${result.queueCount} 首`
+            : trackInfo
+          : undefined,
+      });
+      return result;
+    } catch (err) {
+      set({ handoffBusy: false });
+      get().pushToast({
+        tone: 'error',
+        title: '拉取播放器当前播放失败',
+        description: parseIpcError(err).message,
+      });
+      return null;
     }
   },
 

@@ -11,10 +11,11 @@ import {
   Info,
   Loader2,
   RefreshCw,
+  Save,
   X,
 } from 'lucide-react';
-import type { RipLogItem } from '../types/ipc';
-import { formatBytes, parseIpcError, tauriApi } from '../api/tauri';
+import type { AlbumDrReport, AlbumDrTrackEntry, RipLogItem } from '../types/ipc';
+import { formatBytes, formatDuration, parseIpcError, tauriApi } from '../api/tauri';
 import { useAppStore } from '../store/useAppStore';
 import { formatRateLabel } from '../utils/audioFormat';
 
@@ -508,8 +509,26 @@ function looksLikeAudioFilePath(path?: string | null): boolean {
   return /\.(?:flac|wav|dsf|dff|ape|alac|m4a|aiff|aif|wv|mp3|ogg|opus)$/i.test(path.trim());
 }
 
+function resolveAlbumDrTextClass(dr: number | null | undefined): string {
+  if (dr == null || !Number.isFinite(dr)) return 'text-[#636978]';
+  if (dr >= 12) return 'text-emerald-400';
+  if (dr >= 8) return 'text-[#D4A853]';
+  return 'text-rose-400';
+}
+
+function isDsdAlbumTrack(track: AlbumDrTrackEntry): boolean {
+  const fmt = (track.format || '').trim().toUpperCase();
+  return (
+    fmt.includes('DSD') ||
+    fmt === 'DSF' ||
+    fmt === 'DFF' ||
+    track.sampleRate >= 2_800_000
+  );
+}
+
 const MasterPurityModalContent: React.FC = () => {
   const purityModalTab = useAppStore((s) => s.purityModalTab);
+  const purityAlbumId = useAppStore((s) => s.purityAlbumId);
   const purityTargetPath = useAppStore((s) => s.purityTargetPath);
   const purityLoading = useAppStore((s) => s.purityLoading);
   const purityReport = useAppStore((s) => s.purityReport);
@@ -528,6 +547,7 @@ const MasterPurityModalContent: React.FC = () => {
 
   const modalRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const drCopyTimerRef = useRef<number | null>(null);
 
   const [ripLogs, setRipLogs] = useState<RipLogItem[]>([]);
   const [ripLogsLoading, setRipLogsLoading] = useState(false);
@@ -537,15 +557,29 @@ const MasterPurityModalContent: React.FC = () => {
   const [selectedLogIndex, setSelectedLogIndex] = useState(0);
   const [copiedLog, setCopiedLog] = useState(false);
 
+  const [albumDrReport, setAlbumDrReport] = useState<AlbumDrReport | null>(null);
+  const [albumDrLoading, setAlbumDrLoading] = useState(false);
+  const [albumDrError, setAlbumDrError] = useState<string | null>(null);
+  const [albumDrLoadedKey, setAlbumDrLoadedKey] = useState<string | null>(null);
+  const [albumDrReloadTick, setAlbumDrReloadTick] = useState(0);
+  const [copiedDrReport, setCopiedDrReport] = useState(false);
+  const [savingDrReport, setSavingDrReport] = useState(false);
+
+  const showAlbumDrTab = Boolean(purityAlbumId) || purityModalTab === 'albumDr';
+
   const resolvedRipTargetPath =
     (purityTargetPath && purityTargetPath.trim()) ||
     (purityReport?.filePath && purityReport.filePath.trim()) ||
+    (albumDrReport?.folderPath && albumDrReport.folderPath.trim()) ||
     null;
 
   useEffect(() => {
     return () => {
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
+      }
+      if (drCopyTimerRef.current !== null) {
+        window.clearTimeout(drCopyTimerRef.current);
       }
     };
   }, []);
@@ -602,8 +636,47 @@ const MasterPurityModalContent: React.FC = () => {
     };
   }, [purityModalTab, resolvedRipTargetPath, ripLogsLoadedPath, ripLogsReloadTick]);
 
+  useEffect(() => {
+    if (purityModalTab !== 'albumDr') return;
+    if (!purityAlbumId) {
+      setAlbumDrReport(null);
+      setAlbumDrLoading(false);
+      setAlbumDrError(null);
+      setAlbumDrLoadedKey(null);
+      return;
+    }
+    const cacheKey = `${purityAlbumId}::${albumDrReloadTick}`;
+    if (albumDrLoadedKey === cacheKey) return;
+
+    let cancelled = false;
+    setAlbumDrLoading(true);
+    setAlbumDrError(null);
+    setCopiedDrReport(false);
+
+    void tauriApi
+      .libraryMeasureAlbumDr(purityAlbumId)
+      .then((report) => {
+        if (cancelled) return;
+        setAlbumDrReport(report);
+        setAlbumDrLoading(false);
+        setAlbumDrError(null);
+        setAlbumDrLoadedKey(cacheKey);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setAlbumDrReport(null);
+        setAlbumDrLoading(false);
+        setAlbumDrError(parseIpcError(err).message);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [purityModalTab, purityAlbumId, albumDrLoadedKey, albumDrReloadTick]);
+
   const subtitle =
     (purityTrackTitle && purityTrackTitle.trim()) ||
+    (albumDrReport?.albumTitle && albumDrReport.albumTitle.trim()) ||
     extractFileBasename(purityReport?.filePath || purityTargetPath) ||
     '本地音频轨';
 
@@ -640,6 +713,48 @@ const MasterPurityModalContent: React.FC = () => {
     }
   };
 
+  const handleCopyDrReport = async () => {
+    if (!albumDrReport?.reportText) return;
+    try {
+      await navigator.clipboard.writeText(albumDrReport.reportText);
+      setCopiedDrReport(true);
+      if (drCopyTimerRef.current !== null) {
+        window.clearTimeout(drCopyTimerRef.current);
+      }
+      drCopyTimerRef.current = window.setTimeout(() => {
+        setCopiedDrReport(false);
+        drCopyTimerRef.current = null;
+      }, 1800);
+    } catch {
+      pushToast({
+        tone: 'error',
+        title: '复制 DR 报告失败',
+        description: '无法写入系统剪贴板',
+      });
+    }
+  };
+
+  const handleSaveDrReport = async () => {
+    if (!albumDrReport?.albumId || savingDrReport) return;
+    setSavingDrReport(true);
+    try {
+      const savedPath = await tauriApi.librarySaveAlbumDrReport(albumDrReport.albumId);
+      pushToast({
+        tone: 'success',
+        title: '已保存 DR_Report.txt',
+        description: savedPath,
+      });
+    } catch (err) {
+      pushToast({
+        tone: 'error',
+        title: '保存 DR_Report.txt 失败',
+        description: parseIpcError(err).message,
+      });
+    } finally {
+      setSavingDrReport(false);
+    }
+  };
+
   const renderVerdictIcon = (_verdict: string, tone: VerdictTone, iconClass: string) => {
     if (tone === 'amber') {
       return <AlertTriangle className={`w-4 h-4 shrink-0 mt-0.5 ${iconClass}`} />;
@@ -665,8 +780,8 @@ const MasterPurityModalContent: React.FC = () => {
         if (e.target === e.currentTarget) closePurityModal();
       }}
     >
-      <div className="w-full max-w-[680px] max-h-[88vh] flex flex-col rounded-xl bg-[#121419] border border-white/[0.07] shadow-popover overflow-hidden">
-        {/* Header + 2-Tab Switcher */}
+      <div className="w-full max-w-[720px] max-h-[88vh] flex flex-col rounded-xl bg-[#121419] border border-white/[0.07] shadow-popover overflow-hidden">
+        {/* Header + Tab Switcher */}
         <div className="px-5 py-3.5 border-b border-white/[0.07] flex items-center justify-between gap-3 shrink-0">
           <div className="min-w-0 flex-1">
             <h3
@@ -698,6 +813,21 @@ const MasterPurityModalContent: React.FC = () => {
             >
               音源分析
             </button>
+            {showAlbumDrTab && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={purityModalTab === 'albumDr'}
+                onClick={() => setPurityModalTab('albumDr')}
+                className={`px-2.5 py-1 rounded-md text-[12px] font-medium border transition-colors ${
+                  purityModalTab === 'albumDr'
+                    ? 'bg-[#D4A853]/15 text-[#D4A853] border-[#D4A853]/30'
+                    : 'bg-transparent text-[#9BA1AE] hover:text-[#ECEEF2] border-transparent'
+                }`}
+              >
+                整专 DR
+              </button>
+            )}
             <button
               type="button"
               role="tab"
@@ -725,7 +855,247 @@ const MasterPurityModalContent: React.FC = () => {
 
         {/* Body */}
         <div className="p-4 sm:p-5 flex-1 min-h-0 overflow-y-auto">
-          {purityModalTab === 'riplog' ? (
+          {purityModalTab === 'albumDr' ? (
+            albumDrLoading ? (
+              <div className="py-12 px-4 flex flex-col items-center justify-center gap-3 text-center">
+                <Loader2 className="w-6 h-6 animate-spin text-[#D4A853]" />
+                <p className="text-[13px] text-[#9BA1AE]">正在测量整专动态范围...</p>
+              </div>
+            ) : albumDrError ? (
+              <div className="rounded-lg bg-rose-500/10 border border-rose-500/30 px-4 py-3.5 flex items-start justify-between gap-3 text-rose-200">
+                <div className="flex items-start gap-3 min-w-0">
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <p className="text-[13px] font-medium text-rose-100">测量整专动态范围失败</p>
+                    <p className="text-[12px] text-rose-200/90 mt-1 leading-relaxed break-words">
+                      {albumDrError}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAlbumDrReloadTick((t) => t + 1)}
+                  className="px-2.5 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] border border-white/[0.1] text-[12px] font-medium text-[#ECEEF2] inline-flex items-center gap-1.5 transition-colors shrink-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 text-[#D4A853]" />
+                  <span>重试</span>
+                </button>
+              </div>
+            ) : albumDrReport ? (
+              (() => {
+                const hasMultiDisc = albumDrReport.tracks.some((t) => t.discNo > 1);
+                return (
+                  <div className="space-y-3.5">
+                    {/* Clean Typographic Header Summary Bar */}
+                    <div className="pb-3 border-b border-white/[0.07] flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-baseline gap-3 min-w-0">
+                        <span
+                          className={`font-mono tabular-nums text-[20px] font-semibold leading-none shrink-0 ${resolveAlbumDrTextClass(
+                            albumDrReport.officialDr,
+                          )}`}
+                        >
+                          {albumDrReport.officialDr != null
+                            ? `DR${albumDrReport.officialDr}`
+                            : 'DR—'}
+                        </span>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0 text-[12px] font-mono tabular-nums text-[#9BA1AE]">
+                          {albumDrReport.formatSummary && (
+                            <>
+                              <span
+                                title={albumDrReport.formatSummary}
+                                className="text-[#ECEEF2] truncate max-w-[260px]"
+                              >
+                                {albumDrReport.formatSummary}
+                              </span>
+                              <span className="text-[#636978]">·</span>
+                            </>
+                          )}
+                          <span className="shrink-0">
+                            {albumDrReport.measuredTracks} / {albumDrReport.trackCount} 轨
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={!albumDrReport.reportText}
+                          onClick={() => void handleCopyDrReport()}
+                          className="px-2.5 py-1 rounded-lg bg-[#161920] hover:bg-white/[0.08] border border-white/[0.07] text-[12px] font-medium text-[#ECEEF2] inline-flex items-center gap-1.5 transition-colors disabled:opacity-45 shrink-0"
+                        >
+                          {copiedDrReport ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5 text-[#D4A853] shrink-0" />
+                          )}
+                          <span>{copiedDrReport ? '已复制' : '复制报告'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={savingDrReport}
+                          onClick={() => void handleSaveDrReport()}
+                          className="px-2.5 py-1 rounded-lg bg-[#D4A853]/15 hover:bg-[#D4A853]/25 border border-[#D4A853]/30 text-[12px] font-medium text-[#D4A853] inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 shrink-0"
+                        >
+                          {savingDrReport ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                          ) : (
+                            <Save className="w-3.5 h-3.5 shrink-0" />
+                          )}
+                          <span>保存 DR_Report.txt</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Compact Per-Track Acoustic Table */}
+                    <div className="rounded-lg bg-[#0C0D10] border border-white/[0.07] overflow-auto max-h-[46vh]">
+                      {albumDrReport.tracks.length === 0 ? (
+                        <div className="py-10 text-center text-[13px] text-[#636978]">
+                          当前专辑暂无可测量音轨
+                        </div>
+                      ) : (
+                        <table className="w-full border-collapse text-left">
+                          <thead className="sticky top-0 z-10 bg-[#161920] border-b border-white/[0.07]">
+                            <tr className="text-[11px] font-medium text-[#9BA1AE]">
+                              <th
+                                className={`py-2 pl-3 pr-2 text-center font-mono whitespace-nowrap ${
+                                  hasMultiDisc ? 'w-16' : 'w-11'
+                                }`}
+                              >
+                                #
+                              </th>
+                              <th className="py-2 px-2">曲目</th>
+                              <th className="py-2 px-2 w-[54px] text-right font-mono">DR</th>
+                              <th className="py-2 px-2 w-[84px] text-right whitespace-nowrap">
+                                峰值电平
+                              </th>
+                              <th className="py-2 px-2 w-[84px] text-right whitespace-nowrap">
+                                平均响度
+                              </th>
+                              <th className="py-2 px-2 w-[78px] text-right whitespace-nowrap">
+                                有效位深
+                              </th>
+                              <th className="py-2 pl-2 pr-3 w-[60px] text-right whitespace-nowrap">
+                                时长
+                              </th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-white/[0.05] text-[12px]">
+                            {albumDrReport.tracks.map((track, idx) => {
+                              const trackNoText = hasMultiDisc
+                                ? `${track.discNo}-${String(track.trackNo).padStart(2, '0')}`
+                                : String(track.trackNo).padStart(2, '0');
+                              const dsd = isDsdAlbumTrack(track);
+                              const isPadded =
+                                !dsd &&
+                                track.containerBitDepth > 0 &&
+                                track.effectiveBitDepth > 0 &&
+                                track.effectiveBitDepth < track.containerBitDepth;
+                              const bitDepthText = dsd
+                                ? '1-bit'
+                                : isPadded
+                                  ? `${track.effectiveBitDepth}/${track.containerBitDepth}-bit`
+                                  : track.effectiveBitDepth > 0
+                                    ? `${track.effectiveBitDepth}-bit`
+                                    : track.containerBitDepth > 0
+                                      ? `${track.containerBitDepth}-bit`
+                                      : '—';
+                              const peakText =
+                                track.peakDbfs != null && Number.isFinite(track.peakDbfs)
+                                  ? `${track.peakDbfs.toFixed(2)} dB`
+                                  : '—';
+                              const rmsText =
+                                track.rmsDbfs != null && Number.isFinite(track.rmsDbfs)
+                                  ? `${track.rmsDbfs.toFixed(2)} dB`
+                                  : '—';
+                              const hasClips = track.clippedSamples > 0;
+
+                              return (
+                                <tr
+                                  key={`${track.trackId}-${idx}`}
+                                  className="hover:bg-white/[0.025] transition-colors"
+                                >
+                                  <td className="py-2 pl-3 pr-2 text-center font-mono tabular-nums text-[#636978] whitespace-nowrap">
+                                    {trackNoText}
+                                  </td>
+                                  <td className="py-2 px-2 max-w-[240px]">
+                                    <p
+                                      title={track.title}
+                                      className="text-[#ECEEF2] truncate"
+                                    >
+                                      {track.title || `Track ${trackNoText}`}
+                                    </p>
+                                  </td>
+                                  <td
+                                    className={`py-2 px-2 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${resolveAlbumDrTextClass(
+                                      track.dynamicRangeDr,
+                                    )}`}
+                                  >
+                                    {track.dynamicRangeDr != null
+                                      ? `DR${track.dynamicRangeDr}`
+                                      : '—'}
+                                  </td>
+                                  <td
+                                    title={
+                                      hasClips
+                                        ? `削波采样 ${track.clippedSamples.toLocaleString()}`
+                                        : undefined
+                                    }
+                                    className={`py-2 px-2 text-right font-mono tabular-nums whitespace-nowrap ${
+                                      hasClips
+                                        ? 'text-amber-300'
+                                        : peakText !== '—'
+                                          ? 'text-[#ECEEF2]'
+                                          : 'text-[#636978]'
+                                    }`}
+                                  >
+                                    {peakText}
+                                  </td>
+                                  <td
+                                    className={`py-2 px-2 text-right font-mono tabular-nums whitespace-nowrap ${
+                                      rmsText !== '—' ? 'text-[#9BA1AE]' : 'text-[#636978]'
+                                    }`}
+                                  >
+                                    {rmsText}
+                                  </td>
+                                  <td
+                                    title={
+                                      dsd
+                                        ? '1-bit DSD 原生位流'
+                                        : isPadded
+                                          ? `容器 ${track.containerBitDepth}-bit / 实测有效 ${track.effectiveBitDepth}-bit`
+                                          : undefined
+                                    }
+                                    className={`py-2 px-2 text-right font-mono tabular-nums whitespace-nowrap ${
+                                      dsd
+                                        ? 'text-emerald-300'
+                                        : isPadded
+                                          ? 'text-amber-300'
+                                          : 'text-[#9BA1AE]'
+                                    }`}
+                                  >
+                                    {bitDepthText}
+                                  </td>
+                                  <td className="py-2 pl-2 pr-3 text-right font-mono tabular-nums text-[#9BA1AE] whitespace-nowrap">
+                                    {formatDuration(track.durationSecs)}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()
+            ) : (
+              <div className="py-12 px-6 flex flex-col items-center justify-center text-center">
+                <p className="text-[13px] text-[#9BA1AE]">
+                  请在专辑菜单中选择「整专声学测量」查看动态范围报告
+                </p>
+              </div>
+            )
+          ) : purityModalTab === 'riplog' ? (
             ripLogsLoading ? (
               <div className="py-12 px-4 flex flex-col items-center justify-center gap-3 text-center">
                 <Loader2 className="w-6 h-6 animate-spin text-[#D4A853]" />

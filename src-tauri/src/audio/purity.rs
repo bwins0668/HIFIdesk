@@ -1,13 +1,22 @@
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
+use chrono::Utc;
 use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::probe::Probe;
 use serde::{Deserialize, Serialize};
 
+use crate::audio::cue_splitter::{
+    align_cue_frame_index, probe_lossless_pcm_spec, stream_lossless_pcm_le_range,
+};
 use crate::audio::mpv::dsd_tier_label;
+use crate::audio::sacd_iso::{parse_sacd_track_uri, SacdVirtualDsfReader};
+use crate::db::Database;
 use crate::error::{AppError, AppResult};
+use crate::models::{AlbumDrReport, AlbumDrTrackEntry, LocalTrack};
 
 const FULL_SCAN_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SAMPLE_WINDOWS: usize = 48;
@@ -2263,6 +2272,1168 @@ pub fn inspect_track_purity(path: &Path) -> AppResult<MasterPurityReport> {
     Ok(report)
 }
 
+// ============================================================================
+// Whole-Album Dynamic Range (DR) Measurement & `DR_Report.txt` Export
+// ============================================================================
+
+const DSD_METER_FULL_SCAN_BYTES_PER_CH: u64 = 128 * 1024;
+const DSD_METER_WINDOW_SUPERBLOCKS: u64 = 4;
+
+#[derive(Debug, Default, Clone, Copy)]
+struct DsdMeteringResult {
+    dynamic_range_dr: Option<u8>,
+    peak_dbfs: Option<f64>,
+    rms_dbfs: Option<f64>,
+    clipped_samples: u64,
+}
+
+fn read_reader_window<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    buf: &mut [u8],
+) -> AppResult<usize> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    reader.seek(SeekFrom::Start(offset))?;
+    let mut total = 0usize;
+    while total < buf.len() {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(AppError::from(e)),
+        }
+    }
+    Ok(total)
+}
+
+/// Decimate raw 1-bit DSD bytes into a read-only PCM envelope solely for acoustic DR/Peak/RMS metering.
+/// Uses bit-order-invariant popcount averaging followed by a unity-DC `[0.25, 0.5, 0.25]` low-pass filter
+/// to suppress ultrasonic Sigma-Delta noise shaping.
+fn decimate_dsd_bytes_to_envelope(bytes: &[u8], decim_bytes: usize, out: &mut Vec<f64>) {
+    out.clear();
+    let step = decim_bytes.max(1);
+    let num_raw = bytes.len() / step;
+    if num_raw == 0 {
+        return;
+    }
+    let total_bits = (step * 8) as f64;
+    let mut raw = Vec::with_capacity(num_raw);
+    for chunk in bytes.chunks_exact(step) {
+        let mut ones: u32 = 0;
+        for &b in chunk {
+            ones += b.count_ones();
+        }
+        let val = ((2.0 * (ones as f64)) - total_bits) / total_bits;
+        raw.push(val);
+    }
+    if raw.len() >= 3 {
+        out.reserve(raw.len() - 2);
+        for i in 1..(raw.len() - 1) {
+            out.push(0.25 * raw[i - 1] + 0.5 * raw[i] + 0.25 * raw[i + 1]);
+        }
+    } else {
+        out.extend_from_slice(&raw);
+    }
+}
+
+fn push_float_channels_block(channel_pcm: &[Vec<f64>], telemetry: &mut PcmTelemetry) {
+    let mut block_max_abs = 0.0_f64;
+    let mut block_sum_sq = 0.0_f64;
+    let mut block_count = 0u64;
+    let mut block_clipped = 0u64;
+
+    for ch in channel_pcm {
+        for &s in ch {
+            if !s.is_finite() {
+                continue;
+            }
+            let a = s.abs();
+            if a > block_max_abs {
+                block_max_abs = a;
+            }
+            if a >= CLIPPING_THRESHOLD {
+                block_clipped += 1;
+            }
+            block_sum_sq += s * s;
+            block_count += 1;
+        }
+    }
+
+    if block_max_abs > telemetry.global_max_abs {
+        telemetry.global_max_abs = block_max_abs;
+    }
+    telemetry.global_sum_sq += block_sum_sq;
+    telemetry.total_samples += block_count;
+    telemetry.clipped_samples += block_clipped;
+    if block_count > 0 {
+        let rms = (block_sum_sq / (block_count as f64)).sqrt();
+        telemetry.block_stats.push((block_max_abs, rms));
+    }
+}
+
+fn finalize_dsd_metering(telemetry: &PcmTelemetry) -> DsdMeteringResult {
+    if telemetry.total_samples == 0 || telemetry.global_max_abs <= 1e-6 {
+        return DsdMeteringResult::default();
+    }
+    let peak_dbfs = Some(linear_to_dbfs(telemetry.global_max_abs));
+    let rms = (telemetry.global_sum_sq / (telemetry.total_samples as f64)).sqrt();
+    let rms_dbfs = Some(linear_to_dbfs(rms));
+    let dynamic_range_dr = compute_dynamic_range_dr(&telemetry.block_stats);
+    DsdMeteringResult {
+        dynamic_range_dr,
+        peak_dbfs,
+        rms_dbfs,
+        clipped_samples: telemetry.clipped_samples,
+    }
+}
+
+fn measure_dsf_stream_metering<R: Read + Seek>(
+    reader: &mut R,
+    stream_len: u64,
+) -> AppResult<DsdMeteringResult> {
+    let mut dsd_hdr = [0u8; 28];
+    if read_reader_window(reader, 0, &mut dsd_hdr)? < 28 || &dsd_hdr[0..4] != b"DSD " {
+        return Ok(DsdMeteringResult::default());
+    }
+    let dsd_chunk_size = u64::from_le_bytes([
+        dsd_hdr[4], dsd_hdr[5], dsd_hdr[6], dsd_hdr[7], dsd_hdr[8], dsd_hdr[9], dsd_hdr[10],
+        dsd_hdr[11],
+    ]);
+    if dsd_chunk_size < 28 || dsd_chunk_size.saturating_add(52) > stream_len {
+        return Ok(DsdMeteringResult::default());
+    }
+
+    let mut fmt = [0u8; 52];
+    if read_reader_window(reader, dsd_chunk_size, &mut fmt)? < 52 || &fmt[0..4] != b"fmt " {
+        return Ok(DsdMeteringResult::default());
+    }
+    let fmt_chunk_size = u64::from_le_bytes([
+        fmt[4], fmt[5], fmt[6], fmt[7], fmt[8], fmt[9], fmt[10], fmt[11],
+    ]);
+    let channels = u32::from_le_bytes([fmt[24], fmt[25], fmt[26], fmt[27]]) as usize;
+    let sample_rate = u32::from_le_bytes([fmt[28], fmt[29], fmt[30], fmt[31]]);
+    let sample_count = u64::from_le_bytes([
+        fmt[36], fmt[37], fmt[38], fmt[39], fmt[40], fmt[41], fmt[42], fmt[43],
+    ]);
+    let block_size_per_ch =
+        u32::from_le_bytes([fmt[44], fmt[45], fmt[46], fmt[47]]).max(1) as usize;
+
+    if channels == 0 || channels > 8 || sample_rate == 0 || sample_count < 64 {
+        return Ok(DsdMeteringResult::default());
+    }
+
+    let data_offset = dsd_chunk_size.saturating_add(fmt_chunk_size);
+    let mut data_hdr = [0u8; 12];
+    if read_reader_window(reader, data_offset, &mut data_hdr)? < 12 || &data_hdr[0..4] != b"data" {
+        return Ok(DsdMeteringResult::default());
+    }
+    let data_chunk_size = u64::from_le_bytes([
+        data_hdr[4], data_hdr[5], data_hdr[6], data_hdr[7], data_hdr[8], data_hdr[9],
+        data_hdr[10], data_hdr[11],
+    ]);
+    let payload_offset = data_offset.saturating_add(12);
+    let payload_avail = data_chunk_size
+        .saturating_sub(12)
+        .min(stream_len.saturating_sub(payload_offset));
+    let superblock_bytes = (block_size_per_ch as u64).saturating_mul(channels as u64);
+    if superblock_bytes == 0 || payload_avail < superblock_bytes {
+        return Ok(DsdMeteringResult::default());
+    }
+
+    let total_superblocks = payload_avail / superblock_bytes;
+    let valid_bytes_per_ch = (sample_count / 8).min(total_superblocks * block_size_per_ch as u64);
+    if valid_bytes_per_ch < 8 {
+        return Ok(DsdMeteringResult::default());
+    }
+
+    let decim_bytes = (((sample_rate / 44_100).max(1)) / 8).clamp(1, 64) as usize;
+    let mut telemetry = PcmTelemetry::default();
+
+    if valid_bytes_per_ch <= DSD_METER_FULL_SCAN_BYTES_PER_CH {
+        let mut ch_raw: Vec<Vec<u8>> = (0..channels)
+            .map(|_| Vec::with_capacity(valid_bytes_per_ch as usize))
+            .collect();
+        let mut sb_buf = vec![0u8; superblock_bytes as usize];
+        let needed_sbs = valid_bytes_per_ch.div_ceil(block_size_per_ch as u64);
+        let mut remaining = valid_bytes_per_ch;
+
+        for sb_idx in 0..needed_sbs.min(total_superblocks) {
+            let off = payload_offset.saturating_add(sb_idx.saturating_mul(superblock_bytes));
+            let got = read_reader_window(reader, off, &mut sb_buf)?;
+            if got < superblock_bytes as usize {
+                break;
+            }
+            let take = remaining.min(block_size_per_ch as u64) as usize;
+            for (c, dst) in ch_raw.iter_mut().enumerate() {
+                let start = c * block_size_per_ch;
+                dst.extend_from_slice(&sb_buf[start..start + take]);
+            }
+            remaining = remaining.saturating_sub(take as u64);
+        }
+
+        let mut ch_env: Vec<Vec<f64>> = (0..channels).map(|_| Vec::new()).collect();
+        for c in 0..channels {
+            decimate_dsd_bytes_to_envelope(&ch_raw[c], decim_bytes, &mut ch_env[c]);
+        }
+        let min_len = ch_env.iter().map(Vec::len).min().unwrap_or(0);
+        if min_len > 0 {
+            let num_blocks = (min_len / 16).clamp(1, MAX_SAMPLE_WINDOWS);
+            for b in 0..num_blocks {
+                let lo = (b * min_len) / num_blocks;
+                let hi = ((b + 1) * min_len) / num_blocks;
+                if hi <= lo {
+                    continue;
+                }
+                let slice_channels: Vec<Vec<f64>> =
+                    ch_env.iter().map(|v| v[lo..hi].to_vec()).collect();
+                push_float_channels_block(&slice_channels, &mut telemetry);
+            }
+        }
+        return Ok(finalize_dsd_metering(&telemetry));
+    }
+
+    let windows = (total_superblocks as usize).clamp(1, MAX_SAMPLE_WINDOWS);
+    let mut sb_buf = vec![0u8; superblock_bytes as usize];
+    let mut ch_win_raw: Vec<Vec<u8>> = (0..channels)
+        .map(|_| Vec::with_capacity(block_size_per_ch * DSD_METER_WINDOW_SUPERBLOCKS as usize))
+        .collect();
+    let mut ch_win_env: Vec<Vec<f64>> = (0..channels).map(|_| Vec::new()).collect();
+
+    for w in 0..windows {
+        let start_sb = ((w as u128 * total_superblocks as u128) / (windows as u128)) as u64;
+        let end_sb = (start_sb + DSD_METER_WINDOW_SUPERBLOCKS).min(total_superblocks);
+        for v in &mut ch_win_raw {
+            v.clear();
+        }
+        for sb_idx in start_sb..end_sb {
+            let byte_base = sb_idx.saturating_mul(block_size_per_ch as u64);
+            if byte_base >= valid_bytes_per_ch {
+                break;
+            }
+            let off = payload_offset.saturating_add(sb_idx.saturating_mul(superblock_bytes));
+            let got = read_reader_window(reader, off, &mut sb_buf)?;
+            if got < superblock_bytes as usize {
+                break;
+            }
+            let take = (valid_bytes_per_ch - byte_base).min(block_size_per_ch as u64) as usize;
+            for (c, dst) in ch_win_raw.iter_mut().enumerate() {
+                let start = c * block_size_per_ch;
+                dst.extend_from_slice(&sb_buf[start..start + take]);
+            }
+        }
+        for c in 0..channels {
+            decimate_dsd_bytes_to_envelope(&ch_win_raw[c], decim_bytes, &mut ch_win_env[c]);
+        }
+        push_float_channels_block(&ch_win_env, &mut telemetry);
+    }
+
+    Ok(finalize_dsd_metering(&telemetry))
+}
+
+fn measure_dff_file_metering(file: &mut File, file_size: u64) -> AppResult<DsdMeteringResult> {
+    let mut top = [0u8; 16];
+    if read_window_bytes(file, 0, &mut top)? < 16 || &top[0..4] != b"FRM8" || &top[12..16] != b"DSD "
+    {
+        return Ok(DsdMeteringResult::default());
+    }
+
+    let mut sample_rate: u32 = 0;
+    let mut channels: usize = 0;
+    let mut is_dst = false;
+    let mut dsd_chunk: Option<(u64, u64)> = None;
+
+    let mut pos: u64 = 16;
+    for _ in 0..128 {
+        if pos.saturating_add(12) > file_size {
+            break;
+        }
+        let mut ck = [0u8; 12];
+        if read_window_bytes(file, pos, &mut ck)? < 12 {
+            break;
+        }
+        let id = &ck[0..4];
+        let size = u64::from_be_bytes([
+            ck[4], ck[5], ck[6], ck[7], ck[8], ck[9], ck[10], ck[11],
+        ]);
+        let data_start = pos + 12;
+        let data_end = data_start.saturating_add(size).min(file_size);
+
+        match id {
+            b"PROP" if size >= 4 => {
+                let mut ptype = [0u8; 4];
+                if read_window_bytes(file, data_start, &mut ptype)? == 4 && &ptype == b"SND " {
+                    let mut sub_pos = data_start + 4;
+                    for _ in 0..64 {
+                        if sub_pos.saturating_add(12) > data_end {
+                            break;
+                        }
+                        let mut sub_ck = [0u8; 12];
+                        if read_window_bytes(file, sub_pos, &mut sub_ck)? < 12 {
+                            break;
+                        }
+                        let sub_id = &sub_ck[0..4];
+                        let sub_sz = u64::from_be_bytes([
+                            sub_ck[4], sub_ck[5], sub_ck[6], sub_ck[7], sub_ck[8], sub_ck[9],
+                            sub_ck[10], sub_ck[11],
+                        ]);
+                        let sub_data = sub_pos + 12;
+                        match sub_id {
+                            b"FS  " if sub_sz >= 4 => {
+                                let mut b = [0u8; 4];
+                                if read_window_bytes(file, sub_data, &mut b)? == 4 {
+                                    sample_rate = u32::from_be_bytes(b);
+                                }
+                            }
+                            b"CHNL" if sub_sz >= 2 => {
+                                let mut b = [0u8; 2];
+                                if read_window_bytes(file, sub_data, &mut b)? == 2 {
+                                    channels = u16::from_be_bytes(b) as usize;
+                                }
+                            }
+                            b"CMPR" if sub_sz >= 4 => {
+                                let mut b = [0u8; 4];
+                                if read_window_bytes(file, sub_data, &mut b)? == 4
+                                    && &b == b"DST "
+                                {
+                                    is_dst = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                        let next = sub_data.saturating_add(sub_sz.saturating_add(sub_sz & 1));
+                        if next <= sub_pos {
+                            break;
+                        }
+                        sub_pos = next;
+                    }
+                }
+            }
+            b"DSD " => {
+                dsd_chunk = Some((data_start, size.min(file_size.saturating_sub(data_start))));
+            }
+            b"DST " => {
+                is_dst = true;
+            }
+            _ => {}
+        }
+
+        let next_pos = data_start.saturating_add(size.saturating_add(size & 1));
+        if next_pos <= pos || next_pos >= file_size {
+            break;
+        }
+        pos = next_pos;
+    }
+
+    if is_dst || sample_rate == 0 || channels == 0 || channels > 8 {
+        return Ok(DsdMeteringResult::default());
+    }
+    let Some((data_offset, data_size)) = dsd_chunk else {
+        return Ok(DsdMeteringResult::default());
+    };
+    let valid_bytes_per_ch = data_size / (channels as u64);
+    if valid_bytes_per_ch < 8 {
+        return Ok(DsdMeteringResult::default());
+    }
+
+    let decim_bytes = (((sample_rate / 44_100).max(1)) / 8).clamp(1, 64) as usize;
+    let mut telemetry = PcmTelemetry::default();
+
+    if valid_bytes_per_ch <= DSD_METER_FULL_SCAN_BYTES_PER_CH {
+        let total_bytes = (valid_bytes_per_ch as usize) * channels;
+        let mut raw = vec![0u8; total_bytes];
+        let got = read_window_bytes(file, data_offset, &mut raw)?;
+        let frames = got / channels;
+        let mut ch_raw: Vec<Vec<u8>> = (0..channels).map(|_| Vec::with_capacity(frames)).collect();
+        for i in 0..frames {
+            for (c, dst) in ch_raw.iter_mut().enumerate() {
+                dst.push(raw[i * channels + c]);
+            }
+        }
+        let mut ch_env: Vec<Vec<f64>> = (0..channels).map(|_| Vec::new()).collect();
+        for c in 0..channels {
+            decimate_dsd_bytes_to_envelope(&ch_raw[c], decim_bytes, &mut ch_env[c]);
+        }
+        let min_len = ch_env.iter().map(Vec::len).min().unwrap_or(0);
+        if min_len > 0 {
+            let num_blocks = (min_len / 16).clamp(1, MAX_SAMPLE_WINDOWS);
+            for b in 0..num_blocks {
+                let lo = (b * min_len) / num_blocks;
+                let hi = ((b + 1) * min_len) / num_blocks;
+                if hi <= lo {
+                    continue;
+                }
+                let slice_channels: Vec<Vec<f64>> =
+                    ch_env.iter().map(|v| v[lo..hi].to_vec()).collect();
+                push_float_channels_block(&slice_channels, &mut telemetry);
+            }
+        }
+        return Ok(finalize_dsd_metering(&telemetry));
+    }
+
+    let win_per_ch: usize = 16_384;
+    let win_bytes = win_per_ch * channels;
+    let mut raw = vec![0u8; win_bytes];
+    let mut ch_raw: Vec<Vec<u8>> = (0..channels)
+        .map(|_| Vec::with_capacity(win_per_ch))
+        .collect();
+    let mut ch_env: Vec<Vec<f64>> = (0..channels).map(|_| Vec::new()).collect();
+
+    for w in 0..MAX_SAMPLE_WINDOWS {
+        let start_per_ch =
+            ((w as u128 * valid_bytes_per_ch as u128) / (MAX_SAMPLE_WINDOWS as u128)) as u64;
+        let avail_per_ch = valid_bytes_per_ch.saturating_sub(start_per_ch);
+        let take_per_ch = avail_per_ch.min(win_per_ch as u64) as usize;
+        if take_per_ch < decim_bytes {
+            continue;
+        }
+        let off = data_offset.saturating_add(start_per_ch.saturating_mul(channels as u64));
+        let got = read_window_bytes(file, off, &mut raw[..take_per_ch * channels])?;
+        let frames = got / channels;
+        for v in &mut ch_raw {
+            v.clear();
+        }
+        for i in 0..frames {
+            for (c, dst) in ch_raw.iter_mut().enumerate() {
+                dst.push(raw[i * channels + c]);
+            }
+        }
+        for c in 0..channels {
+            decimate_dsd_bytes_to_envelope(&ch_raw[c], decim_bytes, &mut ch_env[c]);
+        }
+        push_float_channels_block(&ch_env, &mut telemetry);
+    }
+
+    Ok(finalize_dsd_metering(&telemetry))
+}
+
+fn measure_physical_dsd_file_metering(path: &Path) -> DsdMeteringResult {
+    let Ok(mut file) = File::open(path) else {
+        return DsdMeteringResult::default();
+    };
+    let Ok(meta) = file.metadata() else {
+        return DsdMeteringResult::default();
+    };
+    let file_size = meta.len();
+    let mut magic = [0u8; 16];
+    let Ok(got) = read_window_bytes(&mut file, 0, &mut magic) else {
+        return DsdMeteringResult::default();
+    };
+    if got >= 4 && &magic[0..4] == b"DSD " {
+        measure_dsf_stream_metering(&mut file, file_size).unwrap_or_default()
+    } else if got >= 16 && &magic[0..4] == b"FRM8" && &magic[12..16] == b"DSD " {
+        measure_dff_file_metering(&mut file, file_size).unwrap_or_default()
+    } else {
+        DsdMeteringResult::default()
+    }
+}
+
+fn is_flac_source_file(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 10];
+    let Ok(got) = read_window_bytes(&mut file, 0, &mut magic) else {
+        return false;
+    };
+    if got >= 4 && &magic[0..4] == b"fLaC" {
+        return true;
+    }
+    if got >= 10 && &magic[0..3] == b"ID3" {
+        if let Some(id3_len) = id3v2_prefix_size(&magic) {
+            let mut flac_magic = [0u8; 4];
+            if read_window_bytes(&mut file, id3_len, &mut flac_magic).ok() == Some(4)
+                && &flac_magic == b"fLaC"
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+struct StreamedPcmMeasurement {
+    sample_rate: u32,
+    container_bit_depth: u16,
+    effective_bit_depth: u16,
+    dynamic_range_dr: Option<u8>,
+    peak_dbfs: Option<f64>,
+    rms_dbfs: Option<f64>,
+    clipped_samples: u64,
+    frames_measured: u64,
+}
+
+fn measure_lossless_pcm_range(
+    path: &Path,
+    start_frame: u64,
+    end_frame: Option<u64>,
+) -> AppResult<StreamedPcmMeasurement> {
+    let spec = probe_lossless_pcm_spec(path)?;
+    let is_flac = is_flac_source_file(path);
+    let channels = spec.channels.max(1) as usize;
+    let bytes_per_sample = if spec.is_float {
+        if spec.bits_per_sample >= 64 {
+            8usize
+        } else {
+            4usize
+        }
+    } else {
+        ((spec.bits_per_sample + 7) / 8).clamp(1, 4) as usize
+    };
+    let frame_bytes = channels.saturating_mul(bytes_per_sample).max(1);
+
+    let effective_end = end_frame.unwrap_or(spec.total_frames);
+    let est_slice_frames = effective_end.saturating_sub(start_frame);
+    let three_sec_frames = (spec.sample_rate as u64).saturating_mul(3).max(1);
+    let block_frames = if est_slice_frames > 0
+        && est_slice_frames < three_sec_frames.saturating_mul(2)
+    {
+        (est_slice_frames / 16).max(64).min(three_sec_frames)
+    } else {
+        three_sec_frames
+    };
+
+    let int_bps = spec.bits_per_sample.clamp(4, 32);
+    let int_scale = (1u64 << (int_bps - 1)) as f64;
+    let int_bit_mask: u32 = if int_bps >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << int_bps) - 1
+    };
+
+    let mut telemetry = PcmTelemetry::default();
+    let mut cur_max_abs = 0.0_f64;
+    let mut cur_sum_sq = 0.0_f64;
+    let mut cur_samples = 0u64;
+    let mut cur_frames = 0u64;
+    let mut cur_clipped = 0u64;
+    let mut cur_or_mask = 0u32;
+
+    let flush_block = |telemetry: &mut PcmTelemetry,
+                       max_abs: &mut f64,
+                       sum_sq: &mut f64,
+                       samples: &mut u64,
+                       frames: &mut u64,
+                       clipped: &mut u64,
+                       or_mask: &mut u32| {
+        if *samples == 0 {
+            return;
+        }
+        telemetry.or_mask |= *or_mask;
+        if *max_abs > telemetry.global_max_abs {
+            telemetry.global_max_abs = *max_abs;
+        }
+        telemetry.global_sum_sq += *sum_sq;
+        telemetry.total_samples += *samples;
+        telemetry.clipped_samples += *clipped;
+        let block_rms = (*sum_sq / (*samples as f64)).sqrt();
+        telemetry.block_stats.push((*max_abs, block_rms));
+
+        *max_abs = 0.0;
+        *sum_sq = 0.0;
+        *samples = 0;
+        *frames = 0;
+        *clipped = 0;
+        *or_mask = 0;
+    };
+
+    let (_, frames_emitted) =
+        stream_lossless_pcm_le_range(path, start_frame, end_frame, |chunk| {
+            for frame_slice in chunk.chunks_exact(frame_bytes) {
+                for ch_slice in frame_slice.chunks_exact(bytes_per_sample) {
+                    let norm = if spec.is_float {
+                        if bytes_per_sample == 8 {
+                            f64::from_le_bytes([
+                                ch_slice[0],
+                                ch_slice[1],
+                                ch_slice[2],
+                                ch_slice[3],
+                                ch_slice[4],
+                                ch_slice[5],
+                                ch_slice[6],
+                                ch_slice[7],
+                            ])
+                        } else {
+                            f32::from_le_bytes([
+                                ch_slice[0],
+                                ch_slice[1],
+                                ch_slice[2],
+                                ch_slice[3],
+                            ]) as f64
+                        }
+                    } else {
+                        match bytes_per_sample {
+                            1 => {
+                                let signed = if is_flac {
+                                    ch_slice[0] as i8 as i32
+                                } else {
+                                    (ch_slice[0] as i32) - 128
+                                };
+                                cur_or_mask |= (signed as u32) & int_bit_mask;
+                                (signed as f64) / int_scale
+                            }
+                            2 => {
+                                let signed = i16::from_le_bytes([ch_slice[0], ch_slice[1]]) as i32;
+                                cur_or_mask |= (signed as u32) & int_bit_mask;
+                                (signed as f64) / int_scale
+                            }
+                            3 => {
+                                let raw24 = (ch_slice[0] as u32)
+                                    | ((ch_slice[1] as u32) << 8)
+                                    | ((ch_slice[2] as u32) << 16);
+                                let signed = ((raw24 << 8) as i32) >> 8;
+                                cur_or_mask |= raw24 & int_bit_mask;
+                                (signed as f64) / int_scale
+                            }
+                            4 => {
+                                let signed = i32::from_le_bytes([
+                                    ch_slice[0],
+                                    ch_slice[1],
+                                    ch_slice[2],
+                                    ch_slice[3],
+                                ]);
+                                cur_or_mask |= (signed as u32) & int_bit_mask;
+                                (signed as f64) / int_scale
+                            }
+                            _ => 0.0,
+                        }
+                    };
+
+                    let s = if norm.is_finite() { norm } else { 0.0 };
+                    let a = s.abs();
+                    if a > cur_max_abs {
+                        cur_max_abs = a;
+                    }
+                    if a >= CLIPPING_THRESHOLD {
+                        cur_clipped += 1;
+                    }
+                    cur_sum_sq += s * s;
+                    cur_samples += 1;
+                }
+
+                cur_frames += 1;
+                if cur_frames >= block_frames {
+                    flush_block(
+                        &mut telemetry,
+                        &mut cur_max_abs,
+                        &mut cur_sum_sq,
+                        &mut cur_samples,
+                        &mut cur_frames,
+                        &mut cur_clipped,
+                        &mut cur_or_mask,
+                    );
+                }
+            }
+            Ok(true)
+        })?;
+
+    flush_block(
+        &mut telemetry,
+        &mut cur_max_abs,
+        &mut cur_sum_sq,
+        &mut cur_samples,
+        &mut cur_frames,
+        &mut cur_clipped,
+        &mut cur_or_mask,
+    );
+
+    let effective_bit_depth = if spec.is_float {
+        spec.bits_per_sample
+    } else {
+        classify_integer_bit_depth(spec.bits_per_sample, telemetry.or_mask).0
+    };
+    let peak_dbfs = if telemetry.total_samples > 0 {
+        Some(linear_to_dbfs(telemetry.global_max_abs))
+    } else {
+        None
+    };
+    let rms_dbfs = if telemetry.total_samples > 0 {
+        let rms = (telemetry.global_sum_sq / (telemetry.total_samples as f64)).sqrt();
+        Some(linear_to_dbfs(rms))
+    } else {
+        None
+    };
+    let dynamic_range_dr = compute_dynamic_range_dr(&telemetry.block_stats);
+
+    Ok(StreamedPcmMeasurement {
+        sample_rate: spec.sample_rate,
+        container_bit_depth: spec.bits_per_sample,
+        effective_bit_depth,
+        dynamic_range_dr,
+        peak_dbfs,
+        rms_dbfs,
+        clipped_samples: telemetry.clipped_samples,
+        frames_measured: frames_emitted,
+    })
+}
+
+fn measure_single_album_track_dr(track: &LocalTrack) -> AlbumDrTrackEntry {
+    let fallback_entry = || AlbumDrTrackEntry {
+        track_id: track.id.clone(),
+        disc_no: track.disc_no,
+        track_no: track.track_no,
+        title: track.title.clone(),
+        duration_secs: track.duration_secs.max(0.0),
+        format: track.format.clone(),
+        sample_rate: track.sample_rate,
+        container_bit_depth: track.bit_depth,
+        effective_bit_depth: track.bit_depth,
+        dynamic_range_dr: None,
+        peak_dbfs: None,
+        rms_dbfs: None,
+        clipped_samples: 0,
+    };
+
+    let path = Path::new(&track.file_path);
+
+    // 1. Virtual `sacd-iso://` track: read-only DSD decimation envelope via `SacdVirtualDsfReader`.
+    if let Some(sacd_track_no) = parse_sacd_track_uri(track.cue_path.as_deref()) {
+        let Ok(mut reader) = SacdVirtualDsfReader::open(path, sacd_track_no) else {
+            return fallback_entry();
+        };
+        let stream_len = reader.total_len();
+        let metering = measure_dsf_stream_metering(&mut reader, stream_len).unwrap_or_default();
+        let sr = if track.sample_rate > 0 {
+            track.sample_rate
+        } else {
+            2_822_400
+        };
+        let fmt = if !track.format.trim().is_empty() {
+            track.format.clone()
+        } else {
+            dsd_tier_label(sr).to_string()
+        };
+        return AlbumDrTrackEntry {
+            track_id: track.id.clone(),
+            disc_no: track.disc_no,
+            track_no: track.track_no,
+            title: track.title.clone(),
+            duration_secs: if track.duration_secs > 0.0 {
+                track.duration_secs
+            } else {
+                reader.track_info().duration_secs
+            },
+            format: fmt,
+            sample_rate: sr,
+            container_bit_depth: 1,
+            effective_bit_depth: 1,
+            dynamic_range_dr: metering.dynamic_range_dr,
+            peak_dbfs: metering.peak_dbfs,
+            rms_dbfs: metering.rms_dbfs,
+            clipped_samples: metering.clipped_samples,
+        };
+    }
+
+    // 2. Virtual `.cue` track: exact `[start_frame, Some(end_frame))` slice streamed into `PcmTelemetry`.
+    if track.cue_path.is_some() {
+        if let Ok(spec) = probe_lossless_pcm_spec(path) {
+            let (start_frame, _) = align_cue_frame_index(track.start_secs, spec.sample_rate);
+            let end_frame = if let Some(end_s) =
+                track.end_secs.filter(|s| s.is_finite() && *s > track.start_secs)
+            {
+                Some(align_cue_frame_index(end_s, spec.sample_rate).0)
+            } else if track.duration_secs.is_finite() && track.duration_secs > 0.0 {
+                Some(align_cue_frame_index(track.start_secs + track.duration_secs, spec.sample_rate).0)
+            } else {
+                None
+            };
+
+            if let Ok(measured) = measure_lossless_pcm_range(path, start_frame, end_frame) {
+                let dur = if track.duration_secs > 0.0 {
+                    track.duration_secs
+                } else if measured.sample_rate > 0 && measured.frames_measured > 0 {
+                    (measured.frames_measured as f64) / (measured.sample_rate as f64)
+                } else {
+                    0.0
+                };
+                return AlbumDrTrackEntry {
+                    track_id: track.id.clone(),
+                    disc_no: track.disc_no,
+                    track_no: track.track_no,
+                    title: track.title.clone(),
+                    duration_secs: dur,
+                    format: track.format.clone(),
+                    sample_rate: measured.sample_rate,
+                    container_bit_depth: measured.container_bit_depth,
+                    effective_bit_depth: measured.effective_bit_depth,
+                    dynamic_range_dr: measured.dynamic_range_dr,
+                    peak_dbfs: measured.peak_dbfs,
+                    rms_dbfs: measured.rms_dbfs,
+                    clipped_samples: measured.clipped_samples,
+                };
+            }
+        }
+        return fallback_entry();
+    }
+
+    // 3. Standalone physical PCM / DSD file.
+    match inspect_track_purity(path) {
+        Ok(mut rep) => {
+            if rep.dynamic_range_dr.is_none() && rep.integrity_ok {
+                if rep.purity_verdict == "dsd1Bit" {
+                    let metering = measure_physical_dsd_file_metering(path);
+                    rep.dynamic_range_dr = metering.dynamic_range_dr;
+                    rep.peak_dbfs = metering.peak_dbfs;
+                    rep.rms_dbfs = metering.rms_dbfs;
+                    rep.clipped_samples = metering.clipped_samples;
+                } else if rep.format == "FLAC" {
+                    if let Ok(measured) = measure_lossless_pcm_range(path, 0, None) {
+                        rep.dynamic_range_dr = measured.dynamic_range_dr;
+                        rep.peak_dbfs = measured.peak_dbfs;
+                        rep.rms_dbfs = measured.rms_dbfs;
+                        rep.clipped_samples = measured.clipped_samples;
+                        if measured.effective_bit_depth > 0 {
+                            rep.effective_bit_depth = measured.effective_bit_depth;
+                        }
+                    }
+                }
+            }
+
+            let duration_secs = if track.duration_secs > 0.0 {
+                track.duration_secs
+            } else if rep.sample_rate > 0 && rep.total_frames > 0 {
+                (rep.total_frames as f64) / (rep.sample_rate as f64)
+            } else {
+                0.0
+            };
+
+            AlbumDrTrackEntry {
+                track_id: track.id.clone(),
+                disc_no: track.disc_no,
+                track_no: track.track_no,
+                title: track.title.clone(),
+                duration_secs,
+                format: if !rep.format.is_empty() {
+                    rep.format
+                } else {
+                    track.format.clone()
+                },
+                sample_rate: if rep.sample_rate > 0 {
+                    rep.sample_rate
+                } else {
+                    track.sample_rate
+                },
+                container_bit_depth: if rep.container_bit_depth > 0 {
+                    rep.container_bit_depth
+                } else {
+                    track.bit_depth
+                },
+                effective_bit_depth: if rep.effective_bit_depth > 0 {
+                    rep.effective_bit_depth
+                } else {
+                    track.bit_depth
+                },
+                dynamic_range_dr: rep.dynamic_range_dr,
+                peak_dbfs: rep.peak_dbfs,
+                rms_dbfs: rep.rms_dbfs,
+                clipped_samples: rep.clipped_samples,
+            }
+        }
+        Err(_) => fallback_entry(),
+    }
+}
+
+fn format_dr_duration(secs: f64) -> String {
+    let total_secs = if secs.is_finite() && secs > 0.0 {
+        secs.round() as u64
+    } else {
+        0
+    };
+    let mins = total_secs / 60;
+    let rem_secs = total_secs % 60;
+    format!("{mins}:{rem_secs:02}")
+}
+
+fn format_dr_bit_depth(container: u16, effective: u16) -> String {
+    if container == 1 {
+        "1-bit".to_string()
+    } else if container == 0 {
+        "--".to_string()
+    } else if effective > 0 && effective != container {
+        format!("{container}/{effective}-bit")
+    } else {
+        format!("{container}-bit")
+    }
+}
+
+/// Format a classic audiophile monospace `DR_Report.txt` report with aligned acoustic columns.
+pub fn format_album_dr_report_txt(
+    album_title: &str,
+    artist: &str,
+    format_summary: &str,
+    analyzed_at: &str,
+    official_dr: Option<u8>,
+    tracks: &[AlbumDrTrackEntry],
+) -> String {
+    let mut out = String::with_capacity(512 + tracks.len() * 96);
+    let rule = "--------------------------------------------------------------------------------\n";
+    let double_rule =
+        "================================================================================\n";
+
+    out.push_str(rule);
+    out.push_str(&format!(
+        "Analyzed: {} / {}\n",
+        if artist.trim().is_empty() {
+            "Unknown Artist"
+        } else {
+            artist.trim()
+        },
+        if album_title.trim().is_empty() {
+            "Unknown Album"
+        } else {
+            album_title.trim()
+        }
+    ));
+    if !format_summary.trim().is_empty() {
+        out.push_str(&format!("Format:   {}\n", format_summary.trim()));
+    }
+    if !analyzed_at.trim().is_empty() {
+        out.push_str(&format!("Date:     {}\n", analyzed_at.trim()));
+    }
+    out.push_str(rule);
+    out.push('\n');
+    out.push_str(&format!(
+        "{:<6}  {:>10}  {:>10}  {:>8}  {:>10}  {}\n",
+        "DR", "Peak", "RMS", "Duration", "Bit Depth", "Track"
+    ));
+    out.push_str(rule);
+
+    let multi_disc = tracks.iter().any(|t| t.disc_no > 1);
+    for t in tracks {
+        let dr_col = match t.dynamic_range_dr {
+            Some(dr) => format!("DR{dr:<2}"),
+            None => "--".to_string(),
+        };
+        let peak_col = match t.peak_dbfs {
+            Some(p) => format!("{p:>6.2} dB"),
+            None => "--".to_string(),
+        };
+        let rms_col = match t.rms_dbfs {
+            Some(r) => format!("{r:>6.2} dB"),
+            None => "--".to_string(),
+        };
+        let dur_col = format_dr_duration(t.duration_secs);
+        let bd_col = format_dr_bit_depth(t.container_bit_depth, t.effective_bit_depth);
+        let track_col = if multi_disc {
+            format!("{}-{:02} {}", t.disc_no, t.track_no, t.title)
+        } else {
+            format!("{:02} {}", t.track_no, t.title)
+        };
+        out.push_str(&format!(
+            "{:<6}  {:>10}  {:>10}  {:>8}  {:>10}  {}\n",
+            dr_col, peak_col, rms_col, dur_col, bd_col, track_col
+        ));
+    }
+
+    out.push_str(rule);
+    out.push('\n');
+    out.push_str(&format!("Number of tracks:  {}\n", tracks.len()));
+    let official_label = match official_dr {
+        Some(dr) => format!("DR{dr}"),
+        None => "N/A".to_string(),
+    };
+    out.push_str(&format!("Official DR value: {official_label}\n"));
+    out.push_str(double_rule);
+    out
+}
+
+/// Measure the Dynamic Range (DR), Peak/RMS dBFS, effective bit depth, and clipping across all
+/// tracks of a local album (supporting standalone PCM/DSD files, virtual `.cue` slices, and
+/// virtual `sacd-iso://` tracks) concurrently with up to 4 worker threads.
+pub fn measure_album_dr(db: &Database, album_id: &str) -> AppResult<AlbumDrReport> {
+    let trimmed_id = album_id.trim();
+    if trimmed_id.is_empty() {
+        return Err(AppError::InvalidInput("专辑 ID 不能为空".to_string()));
+    }
+
+    let album = db
+        .get_local_album(trimmed_id)?
+        .ok_or_else(|| AppError::NotFound(format!("未找到专辑: {trimmed_id}")))?;
+    let mut tracks = db.get_album_tracks(&album.id)?;
+    tracks.sort_by(|a, b| {
+        (a.disc_no, a.track_no)
+            .cmp(&(b.disc_no, b.track_no))
+            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+    });
+
+    let measured_entries: Vec<AlbumDrTrackEntry> = if tracks.is_empty() {
+        Vec::new()
+    } else {
+        let slots: Vec<Mutex<Option<AlbumDrTrackEntry>>> =
+            (0..tracks.len()).map(|_| Mutex::new(None)).collect();
+        let next_idx = AtomicUsize::new(0);
+        let worker_count = tracks.len().min(4).max(1);
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= tracks.len() {
+                        break;
+                    }
+                    let entry = measure_single_album_track_dr(&tracks[idx]);
+                    if let Ok(mut guard) = slots[idx].lock() {
+                        *guard = Some(entry);
+                    }
+                });
+            }
+        });
+
+        let mut out = Vec::with_capacity(tracks.len());
+        for (idx, slot) in slots.into_iter().enumerate() {
+            let item = slot
+                .into_inner()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| measure_single_album_track_dr(&tracks[idx]));
+            out.push(item);
+        }
+        out
+    };
+
+    let mut measured_tracks: u32 = 0;
+    let mut sum_dr: u64 = 0;
+    for entry in &measured_entries {
+        if let Some(dr) = entry.dynamic_range_dr {
+            measured_tracks = measured_tracks.saturating_add(1);
+            sum_dr = sum_dr.saturating_add(dr as u64);
+        }
+    }
+
+    let official_dr = if measured_tracks > 0 {
+        Some(((sum_dr as f64) / (measured_tracks as f64)).round().clamp(1.0, 24.0) as u8)
+    } else {
+        None
+    };
+
+    let format_summary = if !album.format_badge.trim().is_empty() {
+        album.format_badge.clone()
+    } else if let Some(first) = measured_entries.first() {
+        let khz = (first.sample_rate as f64) / 1000.0;
+        if first.container_bit_depth == 1 {
+            first.format.clone()
+        } else if first.sample_rate > 0 {
+            format!("{} {}-bit/{:.1}kHz", first.format, first.container_bit_depth, khz)
+        } else {
+            first.format.clone()
+        }
+    } else {
+        String::new()
+    };
+
+    let analyzed_at = Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string();
+    let report_text = format_album_dr_report_txt(
+        &album.title,
+        &album.artist,
+        &format_summary,
+        &analyzed_at,
+        official_dr,
+        &measured_entries,
+    );
+
+    Ok(AlbumDrReport {
+        album_id: album.id,
+        album_title: album.title,
+        artist: album.artist,
+        folder_path: album.folder_path,
+        format_summary,
+        track_count: measured_entries.len() as u32,
+        measured_tracks,
+        official_dr,
+        analyzed_at,
+        tracks: measured_entries,
+        report_text,
+    })
+}
+
+/// Measure an album's DR and write `DR_Report.txt` atomically via `.DR_Report.txt.tmp` -> rename.
+pub fn save_album_dr_report(
+    db: &Database,
+    album_id: &str,
+    output_path: Option<&str>,
+) -> AppResult<String> {
+    let report = measure_album_dr(db, album_id)?;
+    let dest = match output_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => PathBuf::from(custom),
+        None => {
+            if report.folder_path.trim().is_empty() {
+                return Err(AppError::InvalidInput(
+                    "专辑目录路径为空，请指定 DR_Report.txt 保存路径".to_string(),
+                ));
+            }
+            PathBuf::from(&report.folder_path).join("DR_Report.txt")
+        }
+    };
+
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                AppError::Io(format!("创建 DR 报告输出目录 '{}' 失败: {e}", parent.display()))
+            })?;
+        }
+    }
+
+    let file_name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("DR_Report.txt");
+    let tmp_path = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join(format!(".{file_name}.tmp")))
+        .unwrap_or_else(|| PathBuf::from(format!(".{file_name}.tmp")));
+
+    {
+        let mut f = File::create(&tmp_path).map_err(|e| {
+            AppError::Io(format!(
+                "创建临时 DR 报告文件 '{}' 失败: {e}",
+                tmp_path.display()
+            ))
+        })?;
+        if let Err(err) = f
+            .write_all(report.report_text.as_bytes())
+            .and_then(|_| f.flush())
+        {
+            drop(f);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(AppError::Io(format!(
+                "写入临时 DR 报告文件 '{}' 失败: {err}",
+                tmp_path.display()
+            )));
+        }
+        let _ = f.sync_data();
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, &dest) {
+        let mut recovered = false;
+        if err.kind() == std::io::ErrorKind::PermissionDenied && dest.exists() {
+            if let Ok(meta) = fs::metadata(&dest) {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    if fs::set_permissions(&dest, perms).is_ok()
+                        && fs::rename(&tmp_path, &dest).is_ok()
+                    {
+                        recovered = true;
+                    }
+                }
+            }
+        }
+        if !recovered {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(AppError::Io(format!(
+                "原子保存 DR 报告 '{}' 失败: {err}",
+                dest.display()
+            )));
+        }
+    }
+
+    Ok(dest.to_string_lossy().into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2966,5 +4137,237 @@ mod tests {
         assert_eq!(rep_odd_wav.container_bit_depth, 24);
         assert_eq!(rep_odd_wav.effective_bit_depth, 16);
         assert_eq!(rep_odd_wav.purity_verdict, "paddedContainer");
+    }
+
+    #[test]
+    fn test_measure_album_dr_multi_track_wav_and_atomic_export() {
+        use crate::models::LocalAlbum;
+
+        let dir = tempdir().unwrap();
+        let db = Database::new_in_memory().unwrap();
+
+        // Track 1: steady sine wave -> crest factor ~3 dB -> DR 3
+        let wav1 = dir.path().join("01_sine.wav");
+        let frames_per_track = 48usize * 128; // 6144 frames
+        let mut payload1 = Vec::with_capacity(frames_per_track * 2 * 3);
+        for i in 0..frames_per_track {
+            let phase = (i as f64) * std::f64::consts::TAU / 32.0;
+            let s = (0.5 * phase.sin() * 8_388_607.0).round() as i32;
+            let b = s.to_le_bytes();
+            payload1.extend_from_slice(&b[0..3]);
+            payload1.extend_from_slice(&b[0..3]);
+        }
+        write_wav_raw_samples(&wav1, 96_000, 2, 24, &payload1);
+
+        // Track 2: highly dynamic impulses in 4 blocks + quiet floor -> much higher DR (>= 10)
+        let wav2 = dir.path().join("02_dynamic.wav");
+        let mut payload2 = Vec::with_capacity(frames_per_track * 2 * 3);
+        for blk in 0..48usize {
+            for j in 0..128usize {
+                let amp = if blk < 4 && j < 4 {
+                    0.95
+                } else {
+                    0.06
+                };
+                let phase = (j as f64) * std::f64::consts::TAU / 16.0;
+                let s = (amp * phase.sin() * 8_388_607.0).round() as i32;
+                let b = s.to_le_bytes();
+                payload2.extend_from_slice(&b[0..3]);
+                payload2.extend_from_slice(&b[0..3]);
+            }
+        }
+        write_wav_raw_samples(&wav2, 96_000, 2, 24, &payload2);
+
+        let album = LocalAlbum {
+            id: "alb-dr-wav".to_string(),
+            title: "Reference Test Album".to_string(),
+            artist: "Acoustic Ensemble".to_string(),
+            format_badge: "WAV 24-bit/96kHz".to_string(),
+            sample_rate: 96_000,
+            bit_depth: 24,
+            cover_path: None,
+            cover_updated_at: 0,
+            folder_path: dir.path().to_string_lossy().into_owned(),
+            track_count: 2,
+            total_duration_secs: 2.0,
+            is_favorite: false,
+            added_at: 1_700_000_000,
+        };
+        db.upsert_local_album(&album).unwrap();
+        let tracks = vec![
+            LocalTrack {
+                id: "trk-dr-2".to_string(),
+                album_id: album.id.clone(),
+                disc_no: 1,
+                track_no: 2,
+                title: "Dynamic Movement".to_string(),
+                artist: album.artist.clone(),
+                file_path: wav2.to_string_lossy().into_owned(),
+                cue_path: None,
+                start_secs: 0.0,
+                end_secs: None,
+                duration_secs: (frames_per_track as f64) / 96_000.0,
+                format: "WAV".to_string(),
+                sample_rate: 96_000,
+                bit_depth: 24,
+                channels: 2,
+                bitrate_kbps: 4608,
+                is_favorite: false,
+                cover_path: None,
+            },
+            LocalTrack {
+                id: "trk-dr-1".to_string(),
+                album_id: album.id.clone(),
+                disc_no: 1,
+                track_no: 1,
+                title: "Steady Sine".to_string(),
+                artist: album.artist.clone(),
+                file_path: wav1.to_string_lossy().into_owned(),
+                cue_path: None,
+                start_secs: 0.0,
+                end_secs: None,
+                duration_secs: (frames_per_track as f64) / 96_000.0,
+                format: "WAV".to_string(),
+                sample_rate: 96_000,
+                bit_depth: 24,
+                channels: 2,
+                bitrate_kbps: 4608,
+                is_favorite: false,
+                cover_path: None,
+            },
+        ];
+        db.replace_album_tracks(&album.id, &tracks).unwrap();
+
+        let report = measure_album_dr(&db, &album.id).unwrap();
+        assert_eq!(report.track_count, 2);
+        assert_eq!(report.measured_tracks, 2);
+        assert_eq!(report.tracks[0].track_no, 1);
+        assert_eq!(report.tracks[1].track_no, 2);
+        let dr1 = report.tracks[0].dynamic_range_dr.expect("track 1 DR");
+        let dr2 = report.tracks[1].dynamic_range_dr.expect("track 2 DR");
+        assert_eq!(dr1, 3);
+        assert!(dr2 >= 10, "expected high DR for dynamic track 2, got DR{dr2}");
+        let expected_official = (((dr1 as f64) + (dr2 as f64)) / 2.0).round() as u8;
+        assert_eq!(report.official_dr, Some(expected_official));
+        assert!(report.report_text.contains("Number of tracks:  2"));
+        assert!(report
+            .report_text
+            .contains(&format!("Official DR value: DR{expected_official}")));
+
+        // Atomic export to default `folder_path/DR_Report.txt`
+        let saved = save_album_dr_report(&db, &album.id, None).unwrap();
+        let saved_path = Path::new(&saved);
+        assert_eq!(saved_path, dir.path().join("DR_Report.txt"));
+        assert!(saved_path.is_file());
+        assert!(!dir.path().join(".DR_Report.txt.tmp").exists());
+        let on_disk = fs::read_to_string(saved_path).unwrap();
+        assert!(on_disk.contains("Reference Test Album"));
+        assert!(on_disk.contains("Steady Sine"));
+        assert!(on_disk.contains("Dynamic Movement"));
+        assert!(on_disk.contains(&format!("Official DR value: DR{expected_official}")));
+    }
+
+    #[test]
+    fn test_measure_album_dr_virtual_cue_slices_produce_distinct_dr() {
+        use crate::models::LocalAlbum;
+
+        let dir = tempdir().unwrap();
+        let db = Database::new_in_memory().unwrap();
+        let sr = 44_100u32;
+        // Build a single 2-second 16-bit stereo WAV backing image (88,200 frames):
+        // - Slice 1 [0.0s .. 1.0s): compressed near-square / brickwalled signal -> low DR (DR 1..2)
+        // - Slice 2 [1.0s .. 2.0s): dynamic transient pulses over quiet bed -> high DR (>= 10)
+        let half_frames = sr as usize;
+        let mut payload = Vec::with_capacity(half_frames * 2 * 2 * 2);
+
+        // Slice 1: constant high amplitude square-like signal (peak ~= rms -> DR 1)
+        for i in 0..half_frames {
+            let s: i16 = if (i / 16) % 2 == 0 { 28_000 } else { -28_000 };
+            payload.extend_from_slice(&s.to_le_bytes());
+            payload.extend_from_slice(&s.to_le_bytes());
+        }
+
+        // Slice 2: 16 blocks of ~2756 frames each; sparse crisp peaks + low RMS bed -> DR >= 10
+        for i in 0..half_frames {
+            let in_block = i % 2756;
+            let amp = if in_block < 12 { 0.92 } else { 0.05 };
+            let phase = (i as f64) * std::f64::consts::TAU / 24.0;
+            let s = (amp * phase.sin() * 32_767.0).round() as i16;
+            payload.extend_from_slice(&s.to_le_bytes());
+            payload.extend_from_slice(&s.to_le_bytes());
+        }
+
+        let image_path = dir.path().join("album_image.wav");
+        write_wav_raw_samples(&image_path, sr, 2, 16, &payload);
+        let cue_path = dir.path().join("album_image.cue");
+        fs::write(&cue_path, "FILE \"album_image.wav\" WAVE\n").unwrap();
+
+        let album = LocalAlbum {
+            id: "alb-dr-cue".to_string(),
+            title: "Virtual CUE Suite".to_string(),
+            artist: "Chamber Quartet".to_string(),
+            format_badge: "WAV 16-bit/44.1kHz".to_string(),
+            sample_rate: sr,
+            bit_depth: 16,
+            cover_path: None,
+            cover_updated_at: 0,
+            folder_path: dir.path().to_string_lossy().into_owned(),
+            track_count: 2,
+            total_duration_secs: 2.0,
+            is_favorite: false,
+            added_at: 1_700_000_001,
+        };
+        db.upsert_local_album(&album).unwrap();
+        let tracks = vec![
+            LocalTrack {
+                id: "cue-trk-1".to_string(),
+                album_id: album.id.clone(),
+                disc_no: 1,
+                track_no: 1,
+                title: "Brickwalled Intro".to_string(),
+                artist: album.artist.clone(),
+                file_path: image_path.to_string_lossy().into_owned(),
+                cue_path: Some(cue_path.to_string_lossy().into_owned()),
+                start_secs: 0.0,
+                end_secs: Some(1.0),
+                duration_secs: 1.0,
+                format: "WAV".to_string(),
+                sample_rate: sr,
+                bit_depth: 16,
+                channels: 2,
+                bitrate_kbps: 1411,
+                is_favorite: false,
+                cover_path: None,
+            },
+            LocalTrack {
+                id: "cue-trk-2".to_string(),
+                album_id: album.id.clone(),
+                disc_no: 1,
+                track_no: 2,
+                title: "Dynamic Adagio".to_string(),
+                artist: album.artist.clone(),
+                file_path: image_path.to_string_lossy().into_owned(),
+                cue_path: Some(cue_path.to_string_lossy().into_owned()),
+                start_secs: 1.0,
+                end_secs: Some(2.0),
+                duration_secs: 1.0,
+                format: "WAV".to_string(),
+                sample_rate: sr,
+                bit_depth: 16,
+                channels: 2,
+                bitrate_kbps: 1411,
+                is_favorite: false,
+                cover_path: None,
+            },
+        ];
+        db.replace_album_tracks(&album.id, &tracks).unwrap();
+
+        let report = measure_album_dr(&db, &album.id).unwrap();
+        assert_eq!(report.measured_tracks, 2);
+        let dr1 = report.tracks[0].dynamic_range_dr.expect("CUE track 1 DR");
+        let dr2 = report.tracks[1].dynamic_range_dr.expect("CUE track 2 DR");
+        assert!(dr1 <= 2, "expected compressed CUE track 1 DR <= 2, got DR{dr1}");
+        assert!(dr2 >= 10, "expected dynamic CUE track 2 DR >= 10, got DR{dr2}");
+        assert_ne!(dr1, dr2, "virtual CUE slices must measure distinct DR values");
     }
 }
