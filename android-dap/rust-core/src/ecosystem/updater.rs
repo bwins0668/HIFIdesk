@@ -22,7 +22,7 @@ use tracing::info;
 use crate::error::{AppError, AppResult};
 use crate::models::{emit_event, AppUpdateCheckResult, AppUpdateProgressEvent, EventSink};
 
-pub const CURRENT_APP_VERSION: &str = "15.0.0";
+pub const CURRENT_APP_VERSION: &str = "16.0.0";
 pub const GITHUB_OWNER: &str = "bwins0668";
 pub const GITHUB_REPO: &str = "HIFIdesk";
 pub const GITHUB_LATEST_RELEASE_API: &str =
@@ -1273,7 +1273,7 @@ mod tests {
 
     #[test]
     fn test_select_best_apk_release_mixed_platform_ignores_windows_exe() {
-        assert_eq!(CURRENT_APP_VERSION, "15.0.0");
+        assert_eq!(CURRENT_APP_VERSION, "16.0.0");
         assert!(GITHUB_RELEASES_LIST_API.ends_with("per_page=20"));
         assert_eq!(parse_semver_tuple("dap-v3.0.0"), (3, 0, 0));
         assert_eq!(parse_semver_tuple("dap-v4.0.0"), (4, 0, 0));

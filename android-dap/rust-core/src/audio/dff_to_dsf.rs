@@ -818,7 +818,9 @@ fn extract_dff_diin_metadata(path: &Path) -> AppResult<(Option<String>, Option<S
     if &top[0..4] != b"FRM8" || &top[12..16] != b"DSD " {
         return Ok((None, None));
     }
-    let frm8_size = u64::from_be_bytes(top[4..12].try_into().unwrap());
+    let Some(frm8_size) = crate::read_u64_be(&top, 4) else {
+        return Ok((None, None));
+    };
     let frm8_end = 12u64.saturating_add(frm8_size).min(file_len);
 
     let mut title = None;
@@ -832,7 +834,9 @@ fn extract_dff_diin_metadata(path: &Path) -> AppResult<(Option<String>, Option<S
             break;
         }
         let id = &ck[0..4];
-        let size = u64::from_be_bytes(ck[4..12].try_into().unwrap());
+        let Some(size) = crate::read_u64_be(&ck, 4) else {
+            break;
+        };
         let data_start = pos + 12;
         let data_end = data_start.saturating_add(size).min(frm8_end);
 
@@ -845,7 +849,9 @@ fn extract_dff_diin_metadata(path: &Path) -> AppResult<(Option<String>, Option<S
                     break;
                 }
                 let sub_id = &sub_ck[0..4];
-                let sub_sz = u64::from_be_bytes(sub_ck[4..12].try_into().unwrap());
+                let Some(sub_sz) = crate::read_u64_be(&sub_ck, 4) else {
+                    break;
+                };
                 let sub_data = sub_pos + 12;
                 if (sub_id == b"DITI" || sub_id == b"DIAR")
                     && sub_sz >= 4
@@ -854,8 +860,7 @@ fn extract_dff_diin_metadata(path: &Path) -> AppResult<(Option<String>, Option<S
                 {
                     let mut payload = vec![0u8; sub_sz as usize];
                     if file.read_exact(&mut payload).is_ok() {
-                        let count =
-                            u32::from_be_bytes(payload[0..4].try_into().unwrap()) as usize;
+                        let count = crate::read_u32_be(&payload, 0).unwrap_or(0) as usize;
                         let text_end = (4 + count).min(payload.len());
                         let text = String::from_utf8_lossy(&payload[4..text_end])
                             .trim_matches('\0')

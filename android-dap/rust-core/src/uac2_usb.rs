@@ -2360,16 +2360,10 @@ pub fn parse_uac1_volume_range(
     })
 }
 
-/// Resolve the playback-path `FEATURE_UNIT` exposing writable hardware volume control,
-/// strictly excluding microphone capture paths (`INPUT_TERMINAL 0x02xx -> FU -> OUTPUT_TERMINAL 0x0101`).
-/// Pure digital bridges / DDCs without a playback-path volume `FEATURE_UNIT` return `None`.
-pub fn resolve_playback_volume_feature_unit(
-    topology: &UacDeviceTopology,
-) -> Option<&UacFeatureUnit> {
-    if !topology.has_control_interface || topology.feature_units.is_empty() {
-        return None;
-    }
-
+/// Collect every `FEATURE_UNIT` sitting on an audio playback chain (walking upstream from
+/// non-USB-Streaming OutputTerminals such as Headphones/Speaker/Line-Out) while explicitly
+/// rejecting capture/microphone FUs wired from non-USB inputs or feeding USB capture outputs.
+pub(crate) fn playback_path_feature_units(topology: &UacDeviceTopology) -> Vec<&UacFeatureUnit> {
     let usb_in_ids: Vec<u8> = topology
         .input_terminals
         .iter()
@@ -2396,7 +2390,7 @@ pub fn resolve_playback_volume_feature_unit(
         .collect();
 
     // Walk upstream from non-USB-Streaming OutputTerminals (Headphones / Speaker / Line-Out)
-    // to collect every FeatureUnit sitting on an audio playback chain.
+    // to collect every FeatureUnit sitting on an audio playback chain (including multi-hop chains).
     let mut playback_chain_fu_ids: Vec<u8> = Vec::new();
     for &start_id in &playback_out_sources {
         let mut cursor = start_id;
@@ -2431,10 +2425,24 @@ pub fn resolve_playback_volume_feature_unit(
         topology.input_terminals.is_empty() && topology.output_terminals.is_empty()
     };
 
-    let candidates: Vec<&UacFeatureUnit> = topology
+    topology
         .feature_units
         .iter()
-        .filter(|fu| fu.supports_volume() && is_fu_on_playback_path(fu))
+        .filter(|fu| is_fu_on_playback_path(fu))
+        .collect()
+}
+
+/// Resolve the active playback-path `FEATURE_UNIT` supporting hardware volume control.
+pub fn resolve_playback_volume_feature_unit(
+    topology: &UacDeviceTopology,
+) -> Option<&UacFeatureUnit> {
+    if !topology.has_control_interface || topology.feature_units.is_empty() {
+        return None;
+    }
+
+    let candidates: Vec<&UacFeatureUnit> = playback_path_feature_units(topology)
+        .into_iter()
+        .filter(|fu| fu.supports_volume())
         .collect();
 
     candidates
@@ -2444,8 +2452,21 @@ pub fn resolve_playback_volume_feature_unit(
         .or_else(|| candidates.first().copied())
 }
 
+/// Resolve the exact mute control channels (`[0]` for master-mute DACs or `[1, 2, ...]` for
+/// per-channel mute DACs) for the active playback `FEATURE_UNIT`, falling back to `fallback_channels`.
+pub(crate) fn resolve_playback_mute_channels(
+    topology: &UacDeviceTopology,
+    fallback_channels: &[u8],
+) -> Vec<u8> {
+    resolve_playback_volume_feature_unit(topology)
+        .map(UacFeatureUnit::mute_channels)
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| fallback_channels.to_vec())
+}
+
 /// Synthesize unmute (`FU_MUTE_CONTROL = 0`) packets for playback-path `FEATURE_UNIT`s so
 /// USB-C dongles that power-on muted (e.g. CX31993 / ALC5686 / Savitech) unmute cleanly in hardware.
+/// Traverses multi-hop playback chains while strictly excluding capture/microphone FeatureUnits.
 pub fn build_playback_feature_unit_unmute_packets(
     topology: &UacDeviceTopology,
 ) -> Vec<UacControlPacket> {
@@ -2453,27 +2474,8 @@ pub fn build_playback_feature_unit_unmute_packets(
         return Vec::new();
     }
 
-    let usb_streaming_it_ids: Vec<u8> = topology
-        .input_terminals
-        .iter()
-        .filter(|it| it.terminal_type == UAC_TERMINAL_USB_STREAMING)
-        .map(|it| it.terminal_id)
-        .collect();
-    let speaker_ot_source_ids: Vec<u8> = topology
-        .output_terminals
-        .iter()
-        .filter(|ot| ot.terminal_type != UAC_TERMINAL_USB_STREAMING)
-        .map(|ot| ot.source_id)
-        .collect();
-
     let mut pkts = Vec::new();
-    for fu in &topology.feature_units {
-        let on_playback_path = (usb_streaming_it_ids.is_empty() && speaker_ot_source_ids.is_empty())
-            || usb_streaming_it_ids.contains(&fu.source_id)
-            || speaker_ot_source_ids.contains(&fu.unit_id);
-        if !on_playback_path {
-            continue;
-        }
+    for fu in playback_path_feature_units(topology) {
         if fu.has_master_mute {
             pkts.push(build_uac_feature_unit_mute_ctrl(
                 topology.control_interface,
@@ -4208,6 +4210,7 @@ mod android_usbfs {
 }
 
 /// Sentinel URB `usercontext` value tagging the asynchronous ISO IN feedback URB.
+#[cfg(any(target_os = "android", target_os = "linux", test))]
 pub(crate) const FEEDBACK_URB_CTX_ID: usize = usize::MAX;
 
 /// Drain discarded in-flight audio OUT + feedback IN URBs before freeing userspace DMA buffers:
@@ -4215,6 +4218,7 @@ pub(crate) const FEEDBACK_URB_CTX_ID: usize = usize::MAX;
 /// - On non-blocking `USBDEVFS_REAPURBNDELAY`, polls bounded `WouldBlock` (`EAGAIN`) up to 60ms
 ///   while HCD finishes asynchronous unlink, exiting immediately on terminal disconnect (`ENODEV`,
 ///   `EBADF`, `ENXIO`, `ESHUTDOWN`) or once every in-flight slot has been reaped.
+#[cfg(any(target_os = "android", target_os = "linux", test))]
 pub(crate) fn reap_discarded_urbs_until_drained<F>(
     in_flight: &mut [bool; ISO_URB_COUNT],
     fb_in_flight: &mut bool,
@@ -5669,6 +5673,13 @@ impl Uac2Driver {
             }
 
             let snapped = snap_uac_volume_raw(target_raw, dac.hw_volume.range());
+            #[allow(unused_mut)]
+            let mut unmuted_ok = true;
+            let mute_channels = if dac.hw_volume.muted && dac.hw_volume.mute_supported {
+                resolve_playback_mute_channels(&dac.topology, &dac.hw_volume.channels)
+            } else {
+                Vec::new()
+            };
             #[cfg(target_os = "android")]
             if dac.fd >= 0 {
                 let ctrl_iface = dac.topology.control_interface;
@@ -5679,17 +5690,20 @@ impl Uac2Driver {
                     android_usbfs::control_transfer(dac.fd, &mut pkt, 400)?;
                 }
                 if dac.hw_volume.muted && dac.hw_volume.mute_supported {
-                    for &ch in &dac.hw_volume.channels {
+                    for &ch in &mute_channels {
                         let mut unmute_pkt =
                             build_uac_feature_unit_mute_ctrl(ctrl_iface, unit_id, ch, false);
-                        let _ = android_usbfs::control_transfer(dac.fd, &mut unmute_pkt, 300);
+                        if android_usbfs::control_transfer(dac.fd, &mut unmute_pkt, 300).is_err() {
+                            unmuted_ok = false;
+                        }
                     }
                 }
             }
+            let _ = &mute_channels;
 
             dac.hw_volume.current_raw = snapped;
             dac.hw_volume.current_db = uac_raw_to_db(snapped);
-            if dac.hw_volume.muted && dac.hw_volume.mute_supported {
+            if dac.hw_volume.muted && dac.hw_volume.mute_supported && unmuted_ok {
                 dac.hw_volume.muted = false;
             }
             dac.hw_volume.clone()
@@ -5767,10 +5781,8 @@ impl Uac2Driver {
                     "当前外接 USB 设备不支持硬件静音寄存器".to_string(),
                 ));
             }
-            let mute_channels = resolve_playback_volume_feature_unit(&dac.topology)
-                .map(UacFeatureUnit::mute_channels)
-                .filter(|c| !c.is_empty())
-                .unwrap_or_else(|| dac.hw_volume.channels.clone());
+            let mute_channels =
+                resolve_playback_mute_channels(&dac.topology, &dac.hw_volume.channels);
             #[cfg(target_os = "android")]
             if dac.fd >= 0 {
                 let ctrl_iface = dac.topology.control_interface;

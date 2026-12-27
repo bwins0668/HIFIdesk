@@ -58,6 +58,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -101,9 +102,10 @@ import net.cnhifi.hiresdap.state.AppViewModel
 import net.cnhifi.hiresdap.state.AuthWebViewMode
 import net.cnhifi.hiresdap.state.DapTab
 import net.cnhifi.hiresdap.state.DownloadTask
-import net.cnhifi.hiresdap.state.stripPrefixIgnoreCaseSafe
-import net.cnhifi.hiresdap.state.LocalAlbum
+import net.cnhifi.hiresdap.state.OwnedAlbumLookupIndex
 import net.cnhifi.hiresdap.state.TaskStage
+import net.cnhifi.hiresdap.state.canonicalizeAndroidStoragePathPreservingCase
+import net.cnhifi.hiresdap.state.stripPrefixIgnoreCaseSafe
 import net.cnhifi.hiresdap.ui.components.AlbumThumbImage
 import net.cnhifi.hiresdap.ui.components.BadgeTone
 import net.cnhifi.hiresdap.ui.components.SpecBadgePill
@@ -126,18 +128,86 @@ private val PINNED_HEADER_HEIGHT = 44.dp
 private val COLLAPSIBLE_FILTER_ROW_HEIGHT = 44.dp
 private const val CANCEL_CONFIRM_BYTES_THRESHOLD = 10L * 1024L * 1024L
 private val COMPLETED_TRACK_COUNT_RE = Regex("(\\d+)\\s*(?:首|个音频文件|tracks?)", RegexOption.IGNORE_CASE)
-private val LEADING_BRACKET_TAG_RE = Regex("^(?:\\s*【[^】]*】\\s*)+")
-private val TRAILING_DATE_RE = Regex("\\s+\\d{4}[-./]\\d{1,2}[-./]\\d{1,2}$")
-private val TRAILING_SPEC_OR_DISC_TAG_RE = Regex(
-    "(?i)\\s*(?:\\[[^]]*]|\\((?:cd\\s*\\d+|disc\\s*\\d+|disk\\s*\\d+|flac[^)]*|wav[^)]*|dsd[^)]*|sacd[^)]*|hi-?res[^)]*|24[-/ ]?\\d+[^)]*|16[-/ ]?\\d+[^)]*)\\)|（(?:cd\\s*\\d+|disc\\s*\\d+|flac[^）]*|wav[^）]*|dsd[^）]*|sacd[^）]*)）|\\b(?:cd|disc|disk)\\s*\\d+)\\s*$",
-)
-private val TITLE_PUNCT_NORMALIZE_RE = Regex("[\\s·•._\\-—–/\\\\:：]+")
 private val PASSWORD_PREFIX_RE = Regex(
     "^\\s*(?:解压密码|解压缩密码|压缩密码|压缩包密码|提取码|解压码|密码|password|pass|pwd)\\s*[:：=]?\\s*",
     RegexOption.IGNORE_CASE,
 )
 private val LOW_SPACE_ERROR_RE = Regex("空间不足|剩余空间|no space left|enospc|disk full", RegexOption.IGNORE_CASE)
 private val RETRYABLE_LINK_ERROR_RE = Regex("403|410|expired|直链过期|链接失效|timeout|超时|reset|eof|网络异常|connection", RegexOption.IGNORE_CASE)
+
+@Immutable
+private data class DownloadsHeaderSummary(
+    val totalCount: Int = 0,
+    val activeCount: Int = 0,
+    val pausableCount: Int = 0,
+    val pausedCount: Int = 0,
+    val attentionCount: Int = 0,
+    val completedCount: Int = 0,
+    val hasNeedBaiduLogin: Boolean = false,
+)
+
+private fun computeDownloadsHeaderSummary(tasks: List<DownloadTask>): DownloadsHeaderSummary {
+    var activeRunning = 0
+    var pausable = 0
+    var paused = 0
+    var attention = 0
+    var completed = 0
+    var needBaidu = false
+    for (t in tasks) {
+        val st = t.stage
+        if (st.isActive) activeRunning++
+        if (isPausableStage(st)) pausable++
+        if (st == TaskStage.Paused) paused++
+        if (isAttentionStage(st)) attention++
+        if (st == TaskStage.Completed) completed++
+        if (st == TaskStage.NeedBaiduLogin) needBaidu = true
+    }
+    return DownloadsHeaderSummary(
+        totalCount = tasks.size,
+        activeCount = activeRunning + paused,
+        pausableCount = pausable,
+        pausedCount = paused,
+        attentionCount = attention,
+        completedCount = completed,
+        hasNeedBaiduLogin = needBaidu,
+    )
+}
+
+/**
+ * Isolated leaf throughput pill: only this tiny badge recomposes on 200ms byte/speed ticks,
+ * leaving the header bar, filter chips, and completed cards completely untouched.
+ */
+@Composable
+private fun LiveDownloadThroughputBadge(viewModel: AppViewModel) {
+    val throughput by remember(viewModel) {
+        viewModel.downloadsState
+            .map { st ->
+                var dlCount = 0
+                var speedSum = 0L
+                for (t in st.tasks) {
+                    if (t.stage == TaskStage.Downloading) {
+                        dlCount++
+                        speedSum += t.speedBytesPerSec.coerceAtLeast(0L)
+                    }
+                }
+                dlCount to speedSum
+            }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = 0 to 0L)
+
+    val (downloadingCount, totalSpeedBps) = throughput
+    if (downloadingCount > 0) {
+        SpecBadgePill(
+            text = if (totalSpeedBps > 0L) {
+                formatTransferSpeed(totalSpeedBps)
+            } else {
+                "下载中"
+            },
+            tone = BadgeTone.GOLD,
+            compact = true,
+        )
+    }
+}
 
 /**
  * Downloads pipeline screen displaying active/completed SVIP 8-thread download tasks,
@@ -151,10 +221,24 @@ fun DownloadsScreen(
     modifier: Modifier = Modifier,
     bottomContentPadding: Dp = 20.dp,
 ) {
-    val downloadsState by viewModel.downloadsState.collectAsStateWithLifecycle()
-    val localAlbums by remember(viewModel) {
-        viewModel.libraryState.map { it.albums }.distinctUntilChanged()
-    }.collectAsStateWithLifecycle(initialValue = viewModel.libraryState.value.albums)
+    val headerSummary by remember(viewModel) {
+        viewModel.downloadsState
+            .map { computeDownloadsHeaderSummary(it.tasks) }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(
+        initialValue = computeDownloadsHeaderSummary(viewModel.downloadsState.value.tasks),
+    )
+
+    val passwordTask by remember(viewModel) {
+        viewModel.downloadsState
+            .map { it.passwordPromptTask }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = viewModel.downloadsState.value.passwordPromptTask)
+
+    val ownedAlbumDigests by viewModel.ownedAlbumDigests.collectAsStateWithLifecycle()
+    val ownedAlbumIndex = remember(ownedAlbumDigests) {
+        OwnedAlbumLookupIndex.fromDigests(ownedAlbumDigests)
+    }
 
     val defaultTargetDir by remember(viewModel) {
         combine(
@@ -171,17 +255,63 @@ fun DownloadsScreen(
     var selectedFilter by rememberSaveable { mutableStateOf(DownloadsFilter.ALL) }
     var pendingCancelTaskId by rememberSaveable { mutableStateOf<String?>(null) }
 
-    val tasks = downloadsState.tasks
-    val activeRunningCount = remember(tasks) { tasks.count { it.stage.isActive } }
-    val downloadingCount = remember(tasks) { tasks.count { it.stage == TaskStage.Downloading } }
-    val pausableCount = remember(tasks) { tasks.count { isPausableStage(it.stage) } }
-    val pausedCount = remember(tasks) { tasks.count { it.stage == TaskStage.Paused } }
-    val activeCount = remember(tasks) { activeRunningCount + pausedCount }
-    val attentionCount = remember(tasks) { tasks.count { isAttentionStage(it.stage) } }
-    val completedCount = remember(tasks) { tasks.count { it.stage == TaskStage.Completed } }
-    val hasNeedBaiduLogin = remember(tasks) { tasks.any { it.stage == TaskStage.NeedBaiduLogin } }
-    val totalSpeedBps = remember(tasks) {
-        tasks.sumOf { if (it.stage == TaskStage.Downloading) it.speedBytesPerSec.coerceAtLeast(0L) else 0L }
+    // Filtered task stream: when viewing COMPLETED, active download 200ms progress ticks produce
+    // structurally identical lists -> distinctUntilChanged suppresses list recomposition entirely.
+    val filteredTasks by remember(viewModel, selectedFilter) {
+        viewModel.downloadsState
+            .map { st ->
+                val unique = st.tasks.distinctBy { it.id.ifBlank { "${it.albumTitle}|${it.shareUrl}" } }
+                when (selectedFilter) {
+                    DownloadsFilter.ALL -> unique
+                    DownloadsFilter.ACTIVE -> unique.filter { it.stage.isActive || it.stage == TaskStage.Paused }
+                    DownloadsFilter.ATTENTION -> unique.filter { isAttentionStage(it.stage) }
+                    DownloadsFilter.COMPLETED -> unique.filter { it.stage == TaskStage.Completed }
+                }
+            }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+
+    val pendingCancelTask by remember(viewModel, pendingCancelTaskId) {
+        viewModel.downloadsState
+            .map { st ->
+                val id = pendingCancelTaskId ?: return@map null
+                st.tasks.firstOrNull { it.id == id }
+            }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = null)
+
+    // Stable top-level callbacks so CompletedDownloadTaskCard and non-changing ActiveDownloadTaskCard
+    // skip 100% of recompositions during 200ms download byte/speed ticks.
+    val onOpenCompletedAlbum: (String) -> Unit = remember(viewModel) {
+        { taskId -> viewModel.viewCompletedDownloadById(taskId) }
+    }
+    val onDeleteTaskRecord: (String) -> Unit = remember(viewModel) {
+        { taskId -> viewModel.cancelTask(taskId) }
+    }
+    val onPauseTask: (String) -> Unit = remember(viewModel) {
+        { taskId -> viewModel.pauseTask(taskId) }
+    }
+    val onResumeTask: (String) -> Unit = remember(viewModel) {
+        { taskId -> viewModel.resumeTask(taskId) }
+    }
+    val onRetryTask: (String) -> Unit = remember(viewModel) {
+        { taskId -> viewModel.retryTask(taskId) }
+    }
+    val onOpenPasswordById: (String) -> Unit = remember(viewModel) {
+        { taskId -> viewModel.openPasswordPromptById(taskId) }
+    }
+    val onSyncBaidu: () -> Unit = remember(viewModel) {
+        { viewModel.openAuthWebView(AuthWebViewMode.BAIDU) }
+    }
+    val onRequestCancelTask: (String) -> Unit = remember(viewModel) {
+        { taskId ->
+            val current = viewModel.downloadsState.value.tasks.firstOrNull { it.id == taskId }
+            if (current != null && requiresCancelConfirmation(current)) {
+                pendingCancelTaskId = taskId
+            } else {
+                viewModel.cancelTask(taskId)
+            }
+        }
     }
 
     val targetStorageLabel = remember(defaultTargetDir) {
@@ -189,20 +319,6 @@ fun DownloadsScreen(
     }
     val targetIsRemovableSd = remember(defaultTargetDir) {
         isRemovableSdPath(defaultTargetDir)
-    }
-
-    val filteredTasks = remember(tasks, selectedFilter) {
-        val unique = tasks.distinctBy { it.id.ifBlank { "${it.albumTitle}|${it.shareUrl}" } }
-        when (selectedFilter) {
-            DownloadsFilter.ALL -> unique
-            DownloadsFilter.ACTIVE -> unique.filter { it.stage.isActive || it.stage == TaskStage.Paused }
-            DownloadsFilter.ATTENTION -> unique.filter { isAttentionStage(it.stage) }
-            DownloadsFilter.COMPLETED -> unique.filter { it.stage == TaskStage.Completed }
-        }
-    }
-
-    val pendingCancelTask = remember(pendingCancelTaskId, tasks) {
-        pendingCancelTaskId?.let { id -> tasks.firstOrNull { it.id == id } }
     }
 
     val listState = rememberLazyListState()
@@ -276,23 +392,13 @@ fun DownloadsScreen(
                             maxLines = 1,
                             softWrap = false,
                         )
-                        if (downloadingCount > 0) {
-                            SpecBadgePill(
-                                text = if (totalSpeedBps > 0L) {
-                                    formatTransferSpeed(totalSpeedBps)
-                                } else {
-                                    "下载中"
-                                },
-                                tone = BadgeTone.GOLD,
-                                compact = true,
-                            )
-                        }
+                        LiveDownloadThroughputBadge(viewModel = viewModel)
                     }
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (pausableCount > 0) {
+                        if (headerSummary.pausableCount > 0) {
                             HeaderCompactActionChip(
                                 label = "全部暂停",
                                 icon = Icons.Rounded.Pause,
@@ -302,7 +408,7 @@ fun DownloadsScreen(
                                 onClick = { viewModel.pauseAllDownloads() },
                             )
                         }
-                        if (pausedCount > 0 && (pausableCount == 0 || completedCount == 0)) {
+                        if (headerSummary.pausedCount > 0 && (headerSummary.pausableCount == 0 || headerSummary.completedCount == 0)) {
                             HeaderCompactActionChip(
                                 label = "全部继续",
                                 icon = Icons.Rounded.PlayArrow,
@@ -312,7 +418,7 @@ fun DownloadsScreen(
                                 onClick = { viewModel.resumeAllDownloads() },
                             )
                         }
-                        if (completedCount > 0) {
+                        if (headerSummary.completedCount > 0) {
                             HeaderCompactActionChip(
                                 label = "清除记录",
                                 icon = Icons.Rounded.DeleteSweep,
@@ -372,10 +478,10 @@ fun DownloadsScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         val chips = listOf(
-                            DownloadsFilter.ALL to tasks.size,
-                            DownloadsFilter.ACTIVE to activeCount,
-                            DownloadsFilter.ATTENTION to attentionCount,
-                            DownloadsFilter.COMPLETED to completedCount,
+                            DownloadsFilter.ALL to headerSummary.totalCount,
+                            DownloadsFilter.ACTIVE to headerSummary.activeCount,
+                            DownloadsFilter.ATTENTION to headerSummary.attentionCount,
+                            DownloadsFilter.COMPLETED to headerSummary.completedCount,
                         )
                         items(
                             items = chips,
@@ -491,7 +597,7 @@ fun DownloadsScreen(
                 }
 
                 // Compact Baidu web-cookie prompt banner when needed
-                if (hasNeedBaiduLogin) {
+                if (headerSummary.hasNeedBaiduLogin) {
                     Surface(
                         shape = RoundedCornerShape(8.dp),
                         color = DapColors.amberMuted,
@@ -570,45 +676,44 @@ fun DownloadsScreen(
                     contentType = { if (it.stage == TaskStage.Completed) "completed_task" else "active_task" },
                 ) { task ->
                     if (task.stage == TaskStage.Completed) {
-                        val matchedAlbums = remember(
+                        val matchedDigests = remember(
                             task.id,
                             task.outputDir,
-                            task.targetDir,
                             task.importedAlbumIds,
-                            localAlbums,
+                            ownedAlbumIndex,
                         ) {
-                            matchAllLocalAlbumsForTask(task, localAlbums)
+                            ownedAlbumIndex.matchDigestsForTask(task)
                         }
-                        val matchedAlbum = remember(matchedAlbums) { matchedAlbums.firstOrNull() }
-                        val matchedTrackCount = remember(matchedAlbums) {
-                            matchedAlbums.sumOf { it.trackCount.coerceAtLeast(0) }
+                        val matchedCover = matchedDigests.firstOrNull()?.coverPath.orEmpty()
+                        val matchedTrackCount = remember(matchedDigests) {
+                            matchedDigests.sumOf { it.trackCount.coerceAtLeast(0) }
+                        }
+                        val completedStatusLabel = remember(task.id, task.message, matchedTrackCount) {
+                            resolveCompletedCompactStatusLabel(
+                                task = task,
+                                matchedTrackCount = matchedTrackCount,
+                            )
                         }
 
                         CompletedDownloadTaskCard(
-                            task = task,
-                            matchedLocalAlbum = matchedAlbum,
-                            matchedAlbumCount = matchedAlbums.size,
-                            matchedTrackCount = matchedTrackCount,
-                            onOpenAlbum = { viewModel.viewCompletedDownloadInLibrary(task) },
-                            onDeleteRecord = { viewModel.cancelTask(task.id) },
+                            taskId = task.id,
+                            albumTitle = task.albumTitle,
+                            formatBadge = task.formatBadge,
+                            coverPathOrUrl = task.coverUrl.ifBlank { matchedCover },
+                            matchedAlbumCount = matchedDigests.size,
+                            completedStatusLabel = completedStatusLabel,
+                            onOpenAlbum = onOpenCompletedAlbum,
+                            onDeleteRecord = onDeleteTaskRecord,
                         )
                     } else {
                         ActiveDownloadTaskCard(
                             task = task,
-                            onPause = { viewModel.pauseTask(task.id) },
-                            onResume = { viewModel.resumeTask(task.id) },
-                            onRetry = { viewModel.retryTask(task.id) },
-                            onCancel = {
-                                if (requiresCancelConfirmation(task)) {
-                                    pendingCancelTaskId = task.id
-                                } else {
-                                    viewModel.cancelTask(task.id)
-                                }
-                            },
-                            onOpenPassword = { viewModel.openPasswordPrompt(task) },
-                            onSyncBaiduAndResume = {
-                                viewModel.openAuthWebView(AuthWebViewMode.BAIDU)
-                            },
+                            onPause = onPauseTask,
+                            onResume = onResumeTask,
+                            onRetry = onRetryTask,
+                            onCancel = onRequestCancelTask,
+                            onOpenPassword = onOpenPasswordById,
+                            onSyncBaiduAndResume = onSyncBaidu,
                         )
                     }
                 }
@@ -617,12 +722,13 @@ fun DownloadsScreen(
     }
 
     // Accidental-cancel guard dialog for >10 MB partial archives or `NeedPassword` kept archives
-    if (pendingCancelTask != null) {
+    val cancelDialogTask = pendingCancelTask
+    if (cancelDialogTask != null) {
         CancelDownloadConfirmDialog(
-            task = pendingCancelTask,
+            task = cancelDialogTask,
             onDismiss = { pendingCancelTaskId = null },
             onConfirmCancel = {
-                val targetId = pendingCancelTask.id
+                val targetId = cancelDialogTask.id
                 pendingCancelTaskId = null
                 viewModel.cancelTask(targetId)
             },
@@ -630,12 +736,12 @@ fun DownloadsScreen(
     }
 
     // Manual unzip password prompt dialog (`NEED_PASSWORD`)
-    val passwordTask = downloadsState.passwordPromptTask
-    if (passwordTask != null) {
+    val activePasswordTask = passwordTask
+    if (activePasswordTask != null) {
         UnzipPasswordPromptDialog(
-            task = passwordTask,
+            task = activePasswordTask,
             onDismiss = { viewModel.dismissPasswordPrompt() },
-            onSubmit = { pwd -> viewModel.submitPassword(passwordTask.id, pwd) },
+            onSubmit = { pwd -> viewModel.submitPassword(activePasswordTask.id, pwd) },
         )
     }
 }
@@ -693,20 +799,15 @@ private fun HeaderCompactActionChip(
 
 @Composable
 private fun CompletedDownloadTaskCard(
-    task: DownloadTask,
-    matchedLocalAlbum: LocalAlbum?,
+    taskId: String,
+    albumTitle: String,
+    formatBadge: String,
+    coverPathOrUrl: String,
     matchedAlbumCount: Int,
-    matchedTrackCount: Int,
-    onOpenAlbum: () -> Unit,
-    onDeleteRecord: () -> Unit,
+    completedStatusLabel: String,
+    onOpenAlbum: (String) -> Unit,
+    onDeleteRecord: (String) -> Unit,
 ) {
-    val completedStatusLabel = remember(task.id, task.message, matchedTrackCount) {
-        resolveCompletedCompactStatusLabel(
-            task = task,
-            matchedTrackCount = matchedTrackCount,
-        )
-    }
-
     Surface(
         shape = RoundedCornerShape(10.dp),
         color = DapColors.surface,
@@ -714,7 +815,7 @@ private fun CompletedDownloadTaskCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onOpenAlbum),
+            .clickable { onOpenAlbum(taskId) },
     ) {
         Row(
             modifier = Modifier
@@ -723,10 +824,10 @@ private fun CompletedDownloadTaskCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             AlbumThumbImage(
-                pathOrUrl = task.coverUrl.ifBlank { matchedLocalAlbum?.coverPath.orEmpty() },
+                pathOrUrl = coverPathOrUrl,
                 sizeDp = 48.dp,
                 cornerRadius = 6.dp,
-                contentDescription = task.albumTitle,
+                contentDescription = albumTitle,
             )
 
             Spacer(modifier = Modifier.width(10.dp))
@@ -736,7 +837,7 @@ private fun CompletedDownloadTaskCard(
                 verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
                 Text(
-                    text = task.albumTitle,
+                    text = albumTitle,
                     color = DapColors.textPrimary,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -749,7 +850,7 @@ private fun CompletedDownloadTaskCard(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     val specMeta = buildList {
-                        if (task.formatBadge.isNotBlank()) add(task.formatBadge)
+                        if (formatBadge.isNotBlank()) add(formatBadge)
                         if (matchedAlbumCount > 1) add("${matchedAlbumCount}CD")
                     }.joinToString(" · ")
                     if (specMeta.isNotEmpty()) {
@@ -782,7 +883,7 @@ private fun CompletedDownloadTaskCard(
                 modifier = Modifier
                     .size(44.dp)
                     .clip(RoundedCornerShape(8.dp))
-                    .clickable(role = Role.Button, onClick = onOpenAlbum),
+                    .clickable(role = Role.Button) { onOpenAlbum(taskId) },
                 contentAlignment = Alignment.Center,
             ) {
                 Surface(
@@ -806,7 +907,7 @@ private fun CompletedDownloadTaskCard(
                 modifier = Modifier
                     .size(44.dp)
                     .clip(RoundedCornerShape(8.dp))
-                    .clickable(role = Role.Button, onClick = onDeleteRecord),
+                    .clickable(role = Role.Button) { onDeleteRecord(taskId) },
                 contentAlignment = Alignment.Center,
             ) {
                 Surface(
@@ -836,11 +937,11 @@ private fun CompletedDownloadTaskCard(
 @Composable
 private fun ActiveDownloadTaskCard(
     task: DownloadTask,
-    onPause: () -> Unit,
-    onResume: () -> Unit,
-    onRetry: () -> Unit,
-    onCancel: () -> Unit,
-    onOpenPassword: () -> Unit,
+    onPause: (String) -> Unit,
+    onResume: (String) -> Unit,
+    onRetry: (String) -> Unit,
+    onCancel: (String) -> Unit,
+    onOpenPassword: (String) -> Unit,
     onSyncBaiduAndResume: () -> Unit,
 ) {
     val stageBadge = remember(task.stage, task.message) { resolveStageBadge(task.stage, task.message) }
@@ -1080,7 +1181,7 @@ private fun ActiveDownloadTaskCard(
                         icon = Icons.Rounded.Key,
                         bg = DapColors.gold,
                         fg = DapColors.bg,
-                        onClick = onOpenPassword,
+                        onClick = { onOpenPassword(task.id) },
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                 }
@@ -1101,7 +1202,7 @@ private fun ActiveDownloadTaskCard(
                         label = "暂停",
                         icon = Icons.Rounded.Pause,
                         tint = DapColors.textPrimary,
-                        onClick = onPause,
+                        onClick = { onPause(task.id) },
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                 }
@@ -1113,7 +1214,7 @@ private fun ActiveDownloadTaskCard(
                         bg = DapColors.goldMuted,
                         fg = DapColors.gold,
                         borderColor = DapColors.gold.copy(alpha = 0.5f),
-                        onClick = onResume,
+                        onClick = { onResume(task.id) },
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                 }
@@ -1125,7 +1226,7 @@ private fun ActiveDownloadTaskCard(
                         bg = DapColors.goldMuted,
                         fg = DapColors.gold,
                         borderColor = DapColors.gold.copy(alpha = 0.5f),
-                        onClick = onRetry,
+                        onClick = { onRetry(task.id) },
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                 }
@@ -1135,7 +1236,7 @@ private fun ActiveDownloadTaskCard(
                     icon = Icons.Rounded.Close,
                     tint = DapColors.danger,
                     borderColor = DapColors.danger.copy(alpha = 0.35f),
-                    onClick = onCancel,
+                    onClick = { onCancel(task.id) },
                 )
             }
         }
@@ -1864,7 +1965,7 @@ private fun formatCompactStorageSummaryText(rawPath: String?): String {
         }
         return "TF卡 $rel"
     }
-    val canonical = canonicalizeStorageCasePreserving(cleaned)
+    val canonical = canonicalizeAndroidStoragePathPreservingCase(cleaned)
     val rel = when {
         canonical.stripPrefixIgnoreCaseSafe("/storage/emulated/0/") != null ->
             "/" + canonical.stripPrefixIgnoreCaseSafe("/storage/emulated/0/")!!
@@ -1873,110 +1974,4 @@ private fun formatCompactStorageSummaryText(rawPath: String?): String {
         else -> canonical
     }
     return "内置 $rel"
-}
-
-private fun canonicalizeStorageCasePreserving(path: String?): String {
-    val raw = path.orEmpty().trim().replace('\\', '/').trimEnd('/')
-    if (raw.isEmpty()) return ""
-    return when {
-        raw.equals("/sdcard", ignoreCase = true) -> "/storage/emulated/0"
-        raw.stripPrefixIgnoreCaseSafe("/sdcard/") != null ->
-            "/storage/emulated/0/" + raw.stripPrefixIgnoreCaseSafe("/sdcard/")!!
-        raw.equals("/mnt/sdcard", ignoreCase = true) -> "/storage/emulated/0"
-        raw.stripPrefixIgnoreCaseSafe("/mnt/sdcard/") != null ->
-            "/storage/emulated/0/" + raw.stripPrefixIgnoreCaseSafe("/mnt/sdcard/")!!
-        raw.equals("/storage/self/primary", ignoreCase = true) -> "/storage/emulated/0"
-        raw.stripPrefixIgnoreCaseSafe("/storage/self/primary/") != null ->
-            "/storage/emulated/0/" + raw.stripPrefixIgnoreCaseSafe("/storage/self/primary/")!!
-        else -> raw
-    }
-}
-
-private fun normalizeDirPath(path: String?): String =
-    canonicalizeStorageCasePreserving(path).lowercase(Locale.US)
-
-private fun stripAlbumTitleForMatch(rawTitle: String?, artistHint: String? = null): String {
-    var cur = rawTitle.orEmpty().trim()
-    if (cur.isEmpty()) return ""
-    cur = cur.replace(LEADING_BRACKET_TAG_RE, "").trim()
-
-    val artist = artistHint.orEmpty().trim()
-    if (artist.isNotEmpty()) {
-        val afterArtist = cur.stripPrefixIgnoreCaseSafe(artist)?.trimStart()
-        if (afterArtist != null &&
-            (afterArtist.startsWith("-") || afterArtist.startsWith("—") || afterArtist.startsWith("–"))
-        ) {
-            cur = afterArtist.drop(1).trim()
-        }
-    }
-
-    var prev: String
-    do {
-        prev = cur
-        cur = cur.replace(TRAILING_SPEC_OR_DISC_TAG_RE, "").trim()
-        cur = cur.replace(TRAILING_DATE_RE, "").trim()
-    } while (cur != prev && cur.isNotEmpty())
-
-    return cur
-        .lowercase(Locale.US)
-        .replace(TITLE_PUNCT_NORMALIZE_RE, " ")
-        .trim()
-}
-
-private fun matchAllLocalAlbumsForTask(
-    task: DownloadTask,
-    localAlbums: List<LocalAlbum>,
-): List<LocalAlbum> {
-    if (localAlbums.isEmpty()) return emptyList()
-
-    // 1. Explicit imported album IDs recorded by the download pipeline (single or multi-disc)
-    if (task.importedAlbumIds.isNotEmpty()) {
-        val byId = localAlbums.associateBy { it.id }
-        val matchedById = task.importedAlbumIds.mapNotNull { byId[it] }.distinctBy { it.id }
-        if (matchedById.isNotEmpty()) return matchedById
-    }
-
-    // 2. Exact outputDir match or multi-disc subfolder match (`$outDir/CD1`, `$outDir/CD2`, etc.)
-    //    with `/sdcard` <-> `/storage/emulated/0` alias canonicalization
-    val outDir = normalizeDirPath(task.outputDir)
-    if (outDir.isNotEmpty()) {
-        val exactMatches = localAlbums.filter { normalizeDirPath(it.folderPath) == outDir }
-        val subDirMatches = localAlbums
-            .filter { normalizeDirPath(it.folderPath).startsWith("$outDir/") }
-            .sortedBy { normalizeDirPath(it.folderPath) }
-        val dirCombined = (exactMatches + subDirMatches).distinctBy { it.id }
-        if (dirCombined.isNotEmpty()) return dirCombined
-    }
-
-    // 3. Exact case-insensitive title + artist match
-    val rawTitle = task.albumTitle.trim().lowercase(Locale.US)
-    val rawArtist = task.artist.trim().lowercase(Locale.US)
-    if (rawTitle.isNotEmpty()) {
-        val exactTitle = localAlbums.filter { la ->
-            la.title.trim().lowercase(Locale.US) == rawTitle &&
-                (rawArtist.isEmpty() || la.artist.trim().lowercase(Locale.US) == rawArtist)
-        }
-        if (exactTitle.isNotEmpty()) return exactTitle
-    }
-
-    // 4. Stripped title matching (handles `[FLAC 24-48]`, `(CD1)` / `(Disc 2)`, `Artist - Album` prefixes)
-    val strippedTaskTitle = stripAlbumTitleForMatch(task.albumTitle, task.artist)
-    if (strippedTaskTitle.isEmpty()) return emptyList()
-    val strippedArtist = stripAlbumTitleForMatch(task.artist)
-
-    val withArtistMatches = if (strippedArtist.isNotEmpty()) {
-        localAlbums.filter { la ->
-            val laTitle = stripAlbumTitleForMatch(la.title, la.artist)
-            val laArtist = stripAlbumTitleForMatch(la.artist)
-            laTitle == strippedTaskTitle &&
-                (laArtist.isEmpty() || laArtist == strippedArtist || laArtist.contains(strippedArtist) || strippedArtist.contains(laArtist))
-        }
-    } else {
-        emptyList()
-    }
-    if (withArtistMatches.isNotEmpty()) return withArtistMatches
-
-    return localAlbums.filter { la ->
-        stripAlbumTitleForMatch(la.title, la.artist) == strippedTaskTitle
-    }
 }

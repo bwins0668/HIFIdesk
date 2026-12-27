@@ -14,7 +14,7 @@ use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::probe::Probe;
 use lofty::tag::{Tag, TagExt, TagType};
 use md5::{Digest, Md5};
-use once_cell::sync::Lazy;
+use crate::SafeRegex;
 use regex::Regex;
 use serde_json::Value;
 use tracing::{debug, info, warn};
@@ -39,24 +39,24 @@ const USER_AGENT: &str = "HiResDesk/1.0 (https://github.com/hiresdesk)";
 const COVER_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
 const MAX_DSF_ID3_BYTES: u64 = 32 * 1024 * 1024;
 
-static SQUARE_BRACKET_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)[\[【][^\]】]*[\]】]").unwrap());
-static PAREN_NOISE_RE: Lazy<Regex> = Lazy::new(|| {
+static SQUARE_BRACKET_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?i)[\[【][^\]】]*[\]】]").ok());
+static PAREN_NOISE_RE: SafeRegex = SafeRegex::new(|| {
     Regex::new(
         r"(?i)[\(（][^)）]*(?:flac|wav|dsd\d*|mqa|sacd|xrcd|hi-?res|hires|alac|ape|mp3|bit|khz|mhz|remaster\w*|deluxe|edition|version|limited|anniversary|mono|stereo|母带|无损|分轨|\b(?:19|20)\d{2}\b)[^)）]*[\)）]",
     )
-    .unwrap()
+    .ok()
 });
-static FORMAT_TOKENS_RE: Lazy<Regex> = Lazy::new(|| {
+static FORMAT_TOKENS_RE: SafeRegex = SafeRegex::new(|| {
     Regex::new(
         r"(?i)(?:^|[\s_\-/|·])(?:flac|wav|alac|ape|aiff|mqa|sacd|xrcd|hqcd|shm-?cd|k2hd|hi-?res|hires|dsd\s*(?:64|128|256|512|1024)?|(?:16|24|32)\s*bit(?:\s*[/\-_]\s*\d+(?:\.\d+)?\s*k?hz)?|\d+(?:\.\d+)?\s*(?:khz|mhz)|(?:super\s+)?deluxe\s*(?:edition|version)?|(?:special|limited|anniversary|expanded|collector'?s?)\s*(?:edition|version)|remastered|remaster|reissue)(?:$|[\s_\-/|·])",
     )
-    .unwrap()
+    .ok()
 });
-static TRAILING_YEAR_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?:^|[\s\-–—/|·])(?:19|20)\d{2}(?:$|[\s\-–—/|·])").unwrap());
-static ITUNES_DIM_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)\d+x\d+bb(?:\.[a-z0-9]+)?$").unwrap());
+static TRAILING_YEAR_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?:^|[\s\-–—/|·])(?:19|20)\d{2}(?:$|[\s\-–—/|·])").ok());
+static ITUNES_DIM_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?i)\d+x\d+bb(?:\.[a-z0-9]+)?$").ok());
 
 struct AutoRunningGuard(Arc<AtomicBool>);
 
@@ -2184,8 +2184,10 @@ fn write_dsf_cover(path: &Path, image_bytes: &[u8], mime: &str) -> AppResult<boo
             path.display()
         )));
     }
-    let dsd_chunk_size = u64::from_le_bytes(header[4..12].try_into().unwrap());
-    let metadata_pointer = u64::from_le_bytes(header[20..28].try_into().unwrap());
+    let dsd_chunk_size = crate::read_u64_le(&header, 4)
+        .ok_or_else(|| AppError::Parse(format!("无效的 DSF 文件头: {}", path.display())))?;
+    let metadata_pointer = crate::read_u64_le(&header, 20)
+        .ok_or_else(|| AppError::Parse(format!("无效的 DSF 文件头: {}", path.display())))?;
     if dsd_chunk_size < 28 || dsd_chunk_size >= file_len {
         return Err(AppError::Parse(format!(
             "无效的 DSF 头块长度: {}",
@@ -2200,14 +2202,14 @@ fn write_dsf_cover(path: &Path, image_bytes: &[u8], mime: &str) -> AppResult<boo
         file.seek(SeekFrom::Start(dsd_chunk_size))?;
         let mut fmt_hdr = [0u8; 12];
         if file.read_exact(&mut fmt_hdr).is_ok() && &fmt_hdr[0..4] == b"fmt " {
-            let fmt_size = u64::from_le_bytes(fmt_hdr[4..12].try_into().unwrap());
+            let fmt_size = crate::read_u64_le(&fmt_hdr, 4).unwrap_or(0);
             let data_offset = dsd_chunk_size.saturating_add(fmt_size);
             min_audio_end = data_offset.min(file_len);
             if data_offset.saturating_add(12) <= file_len {
                 file.seek(SeekFrom::Start(data_offset))?;
                 let mut data_hdr = [0u8; 12];
                 if file.read_exact(&mut data_hdr).is_ok() && &data_hdr[0..4] == b"data" {
-                    let data_size = u64::from_le_bytes(data_hdr[4..12].try_into().unwrap());
+                    let data_size = crate::read_u64_le(&data_hdr, 4).unwrap_or(0);
                     let computed_end = data_offset.saturating_add(data_size);
                     if computed_end <= file_len {
                         min_audio_end = computed_end;

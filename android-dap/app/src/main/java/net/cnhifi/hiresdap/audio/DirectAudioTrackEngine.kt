@@ -1694,13 +1694,14 @@ class DirectAudioTrackEngine(
             }
 
             // Compute actual buffered duration from (framesWritten - playedFrames) / bufferSizeInBytes
-            val bytesPerSecond = sampleRateHz.toLong() * frameSize.toLong()
+            val safeRateHz = sampleRateHz.coerceAtLeast(1).toLong()
+            val bytesPerSecond = safeRateHz * frameSize.toLong().coerceAtLeast(1L)
             val bufferDurationMs = if (bufferSizeInBytes > 0L && bytesPerSecond > 0L) {
                 (bufferSizeInBytes * 1000L) / bytesPerSecond
             } else {
                 0L
             }
-            val unplayedMs = (remainingFramesGuess * 1000L) / sampleRateHz.toLong()
+            val unplayedMs = (remainingFramesGuess * 1000L) / safeRateHz
             val lastCalibratedLatencyMs = (lastReportedLatencyNs.get() / 1_000_000L)
                 .coerceIn(0L, MAX_HARDWARE_DRAIN_TIMEOUT_MS)
             val bufferedMs = when {
@@ -1720,7 +1721,7 @@ class DirectAudioTrackEngine(
                     )
                 bufferDurationMs > 0L -> {
                     val writtenDurationMs =
-                        (targetTotalFrames.coerceAtLeast(silenceFrames) * 1000L) / sampleRateHz.toLong()
+                        (targetTotalFrames.coerceAtLeast(silenceFrames) * 1000L) / safeRateHz
                     minOf(bufferDurationMs, writtenDurationMs).coerceAtLeast(unplayedMs)
                 }
                 else -> unplayedMs
@@ -1741,7 +1742,7 @@ class DirectAudioTrackEngine(
             )
             // Maximum plausible forward head advance per poll window (2s of frames) so a HAL
             // reset-to-zero after > 0x8000_0000L frames (~93 min @ 384 kHz) is never treated as a 2.1B-frame wrap!
-            val maxPlausibleStepFrames = (sampleRateHz.toLong() * 2L).coerceAtLeast(65_536L)
+            val maxPlausibleStepFrames = (safeRateHz * 2L).coerceAtLeast(65_536L)
 
             var unwrappedDelta = 0L
             var prevRawHead = initialRawHead
@@ -2392,24 +2393,69 @@ class DirectAudioTrackEngine(
     }
 
     private fun handleDeadAudioTrack(deadTrack: AudioTrack) {
-        Log.e(TAG, "AudioTrack became ERROR_DEAD_OBJECT; halting stream")
+        Log.e(TAG, "AudioTrack became ERROR_DEAD_OBJECT; halting stream and releasing native cblk")
         val orphans: List<DrainTicket>
+        val prevAttrs: AudioAttributes?
+        val prevApi34Device: AudioDeviceInfo?
         synchronized(stateLock) {
             if (activeTrack !== deadTrack) {
                 return
             }
+            prevAttrs = activeAttributes
+            prevApi34Device = activeApi34BitPerfectDevice
+
             running.set(false)
+            paused.set(false)
             drainInProgress.set(false)
             seekBarrierActive.set(false)
+            wasPlayingBeforeSeekBarrier.set(false)
+            flushGeneration.incrementAndGet()
             notifyPauseMonitor()
+
+            activeTrack = null
+            activeConfig = null
+            activeRequestedSampleRateHz = 0
+            activeTargetFormat = null
+            activeAttributes = null
+            activeVendorFlagApplied = false
+            activeDirectFellBackToMixer = false
+            activeApi34BitPerfect = false
+            activeApi34BitPerfectDevice = null
+            activePromotedFrom16Bit = false
+            if (audioThread === Thread.currentThread()) {
+                audioThread = null
+            }
+
+            activeBufferSizeInBytes.set(0)
+            activeBufferFrames.set(0L)
+            flushFrameOffset.set(0L)
+            flushBaselineNanoTime.set(0L)
+            lastProjectedHwFrames.set(0L)
+            needsTimestampCalibration.set(false)
+            lastFramesWritten.set(0L)
+            lastReportedLatencyNs.set(0L)
+            pendingObserverLatencyNs.set(0L)
+            latencyObserverDispatchPending.set(false)
+            telemetryDispatchPending.set(false)
+
             orphans = stealPendingAndActiveDrainTickets()
             _routeState.value = _routeState.value.copy(
                 isRunning = false,
+                isPaused = false,
                 drainInProgress = false,
                 seekBarrierActive = false,
                 lastError = "AudioTrack dead object (output device disconnected)",
             )
         }
+        // Release native AudioTrack cblk & API 34 preferred mixer outside stateLock
+        runCatching { deadTrack.release() }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            prevAttrs != null &&
+            prevApi34Device != null
+        ) {
+            clearApi34BitPerfectMixer(prevAttrs, prevApi34Device)
+        }
+        NativeBridge.updateHardwareLatencyNsSafe(0L)
         for (orphan in orphans) {
             completeDrainTicketAsync(orphan)
         }

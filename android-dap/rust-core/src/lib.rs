@@ -29,6 +29,143 @@ pub mod uac2_usb;
 #[cfg(test)]
 mod tests;
 
+/// Zero-allocation panic-free lazily compiled regex wrapper (`0` `.unwrap()` / `.expect()` in production).
+pub(crate) struct SafeRegex(once_cell::sync::Lazy<Option<regex::Regex>>);
+
+pub(crate) enum SafeSplitIter<'r, 't> {
+    Regex(regex::Split<'r, 't>),
+    Fallback(std::option::IntoIter<&'t str>),
+}
+
+impl<'r, 't> Iterator for SafeSplitIter<'r, 't> {
+    type Item = &'t str;
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Regex(it) => it.next(),
+            Self::Fallback(it) => it.next(),
+        }
+    }
+}
+
+impl SafeRegex {
+    pub const fn new(init: fn() -> Option<regex::Regex>) -> Self {
+        Self(once_cell::sync::Lazy::new(init))
+    }
+
+    #[inline]
+    pub fn is_match(&self, text: &str) -> bool {
+        self.0.as_ref().is_some_and(|re| re.is_match(text))
+    }
+
+    #[inline]
+    pub fn find<'t>(&self, text: &'t str) -> Option<regex::Match<'t>> {
+        self.0.as_ref().and_then(|re| re.find(text))
+    }
+
+    #[inline]
+    pub fn captures<'t>(&self, text: &'t str) -> Option<regex::Captures<'t>> {
+        self.0.as_ref().and_then(|re| re.captures(text))
+    }
+
+    #[inline]
+    pub fn replace<'t, R: regex::Replacer>(
+        &self,
+        text: &'t str,
+        rep: R,
+    ) -> std::borrow::Cow<'t, str> {
+        match self.0.as_ref() {
+            Some(re) => re.replace(text, rep),
+            None => std::borrow::Cow::Borrowed(text),
+        }
+    }
+
+    #[inline]
+    pub fn replace_all<'t, R: regex::Replacer>(
+        &self,
+        text: &'t str,
+        rep: R,
+    ) -> std::borrow::Cow<'t, str> {
+        match self.0.as_ref() {
+            Some(re) => re.replace_all(text, rep),
+            None => std::borrow::Cow::Borrowed(text),
+        }
+    }
+
+    #[inline]
+    pub fn find_iter<'r, 't>(
+        &'r self,
+        text: &'t str,
+    ) -> std::iter::Flatten<std::option::IntoIter<regex::Matches<'r, 't>>> {
+        self.0.as_ref().map(|re| re.find_iter(text)).into_iter().flatten()
+    }
+
+    #[inline]
+    pub fn captures_iter<'r, 't>(
+        &'r self,
+        text: &'t str,
+    ) -> std::iter::Flatten<std::option::IntoIter<regex::CaptureMatches<'r, 't>>> {
+        self.0
+            .as_ref()
+            .map(|re| re.captures_iter(text))
+            .into_iter()
+            .flatten()
+    }
+
+    #[inline]
+    pub fn split<'r, 't>(&'r self, text: &'t str) -> SafeSplitIter<'r, 't> {
+        match self.0.as_ref() {
+            Some(re) => SafeSplitIter::Regex(re.split(text)),
+            None => SafeSplitIter::Fallback(Some(text).into_iter()),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_compiled(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+#[inline]
+pub(crate) fn read_u16_be(slice: &[u8], off: usize) -> Option<u16> {
+    let b = slice.get(off..off + 2)?;
+    Some(u16::from_be_bytes([b[0], b[1]]))
+}
+
+#[inline]
+pub(crate) fn read_u32_le(slice: &[u8], off: usize) -> Option<u32> {
+    let b = slice.get(off..off + 4)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+#[inline]
+pub(crate) fn read_u32_be(slice: &[u8], off: usize) -> Option<u32> {
+    let b = slice.get(off..off + 4)?;
+    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+#[inline]
+pub(crate) fn read_u64_le(slice: &[u8], off: usize) -> Option<u64> {
+    let b = slice.get(off..off + 8)?;
+    Some(u64::from_le_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
+}
+
+#[inline]
+pub(crate) fn read_u64_be(slice: &[u8], off: usize) -> Option<u64> {
+    let b = slice.get(off..off + 8)?;
+    Some(u64::from_be_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
+}
+
+#[inline]
+pub(crate) fn read_arr4(slice: &[u8], off: usize) -> Option<[u8; 4]> {
+    let b = slice.get(off..off + 4)?;
+    Some([b[0], b[1], b[2], b[3]])
+}
+
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6262,7 +6399,8 @@ mod wave2_hub_tests {
         .unwrap();
 
         let core = AppCore::new_in_memory(files_dir, cache_dir, Arc::new(NoopEventSink)).unwrap();
-        assert_eq!(crate::ecosystem::updater::CURRENT_APP_VERSION, "15.0.0");
+        assert_eq!(crate::ecosystem::updater::CURRENT_APP_VERSION, "16.0.0");
+        assert!(crate::SafeRegex::new(|| regex::Regex::new("^16\\.0\\.0$").ok()).is_compiled());
 
         let expanded: Vec<LocalTrack> = serde_json::from_value(
             core.dispatch_command(

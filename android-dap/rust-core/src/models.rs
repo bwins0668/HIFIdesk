@@ -500,6 +500,12 @@ pub struct OwnedAlbumDigest {
     pub bit_depth: u16,
     pub res_tier: String,
     pub spec_score: i64,
+    #[serde(default)]
+    pub folder_path: String,
+    #[serde(default)]
+    pub cover_path: Option<String>,
+    #[serde(default)]
+    pub track_count: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1880,6 +1886,9 @@ mod tests {
             bit_depth: 1,
             res_tier: "sacd_iso".to_string(),
             spec_score: 128_224_001,
+            folder_path: "/storage/SD/SACD".to_string(),
+            cover_path: None,
+            track_count: 5,
         };
         let digest_val = serde_json::to_value(&digest).unwrap();
         assert_eq!(digest_val["albumId"], "alb-v4");

@@ -2687,7 +2687,9 @@ fn analyze_via_symphonia(path: &Path) -> Option<UltrasonicSpectrumReport> {
                     reusable_sb =
                         Some((cap, spec.rate, ch, SampleBuffer::<f32>::new(cap as u64, spec)));
                 }
-                let sb = &mut reusable_sb.as_mut().unwrap().3;
+                let Some((_, _, _, ref mut sb)) = reusable_sb else {
+                    break;
+                };
                 sb.copy_interleaved_ref(decoded);
                 let interleaved = sb.samples();
                 let inv_ch = 1.0 / (ch as f64);

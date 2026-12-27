@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use md5::{Digest, Md5};
+use crate::SafeRegex;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -361,8 +362,8 @@ const LIVE_CJK_PHRASES: &[&str] = &[
     "现场", "现场版", "演唱会", "音乐会", "武道馆", "武道館", "红馆", "红館", "拉阔", "ライブ",
 ];
 
-static RE_LIVE_SEGMENT: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^live(?:\s*'?\d{2,4}(?:\s*-\s*\d{2,4})?)?$").expect("valid RE_LIVE_SEGMENT")
+static RE_LIVE_SEGMENT: SafeRegex = SafeRegex::new(|| {
+    Regex::new(r"^live(?:\s*'?\d{2,4}(?:\s*-\s*\d{2,4})?)?$").ok()
 });
 
 /// Returns `true` when a track title, album title or folder name denotes a live recording.
@@ -559,10 +560,10 @@ where
         message: "正在批量读取本地曲库索引与文件大小缓存...".to_string(),
     });
 
-    // Bulk SQLite reads (strictly zero N+1 SQLite queries)
+    // Bulk SQLite reads (strictly zero N+1 SQLite queries; 2-column probe size map skips 25 MB meta_json)
     let albums = db.list_local_albums(None, None, false)?;
     let tracks = db.list_all_local_tracks(None, None)?;
-    let raw_probe_cache = db.load_local_probe_cache_map().unwrap_or_default();
+    let raw_probe_sizes = db.load_probe_file_sizes_map().unwrap_or_default();
 
     let scanned_tracks = tracks.len().min(u32::MAX as usize) as u32;
     let scanned_albums = albums.len().min(u32::MAX as usize) as u32;
@@ -570,8 +571,8 @@ where
     check_cancel(cancel, &on_progress, 0, scanned_tracks)?;
 
     let mut probe_size_map: HashMap<String, u64> =
-        HashMap::with_capacity(raw_probe_cache.len().saturating_mul(2));
-    for (raw_path, (sz, _mtime, _json)) in raw_probe_cache {
+        HashMap::with_capacity(raw_probe_sizes.len().saturating_mul(2));
+    for (raw_path, sz) in raw_probe_sizes {
         if sz > 0 {
             let fast_key = fast_lexical_path_key(&raw_path);
             if !fast_key.is_empty() {
@@ -2863,61 +2864,58 @@ pub(crate) fn fold_cjk_and_fullwidth(raw: &str) -> String {
     out
 }
 
-static RE_LEADING_TRACK_NO: Lazy<Regex> = Lazy::new(|| {
+static RE_LEADING_TRACK_NO: SafeRegex = SafeRegex::new(|| {
     Regex::new(
         r"(?i)^\s*(?:(?:(?:cd|disc|disk)\s*\d{1,2}\s*[-_./\s]\s*\d{1,3}|[0-9]{1,2}\s*[-_]\s*[0-9]{2,3}|\[\s*\d{1,3}\s*\]|\(\s*\d{1,3}\s*\)|track\s*\d{1,3})\s*(?:[-_.:)\]\s]+)|[0-9]{1,3}\s*[._:]\s*|[0-9]{1,3}\s+-\s+|0[0-9]\s*-\s*|0[0-9]\s+)(.+)$",
     )
-    .expect("valid RE_LEADING_TRACK_NO")
+    .ok()
 });
 
-static RE_BRACKET_SEGMENT: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"\(([^()]*)\)|\[([^\[\]]*)\]|\{([^{}]*)\}")
-        .expect("valid RE_BRACKET_SEGMENT")
+static RE_BRACKET_SEGMENT: SafeRegex = SafeRegex::new(|| {
+    Regex::new(r"\(([^()]*)\)|\[([^\[\]]*)\]|\{([^{}]*)\}").ok()
 });
 
-static RE_FORMAT_OR_EDITION_NOISE: Lazy<Regex> = Lazy::new(|| {
+static RE_FORMAT_OR_EDITION_NOISE: SafeRegex = SafeRegex::new(|| {
     Regex::new(
         r"(?i)(?:\b(?:dsd\s*(?:1024|512|256|128|64)?|sacd|shm[-\s]?sacd|shm[-\s]?cd|xrcd(?:24|2)?|k2hd|uhqcd|hqcd|blu[-\s]?spec(?:\s*cd2?)?|mqa|flac|wav|wave|aiff|aif|alac|ape|wavpack|wv|mp3|aac|m4a|ogg|opus|wma|pcm|hi[-\s]?res|hires|lossless|remaster(?:ed)?(?:\s*\d{4})?|\d{4}\s*remaster(?:ed)?|deluxe\s+edition|expanded\s+edition|special\s+edition|anniversary\s+edition|collector'?s\s+edition|limited\s+edition|first\s+press|jp\s+press|\d{2}\s*[-/]\s*(?:44\.1|44|48|88\.2|88|96|176\.4|176|192|352\.8|352|384|705\.6|768)(?:\s*k(?:hz)?)?|(?:16|24|32)\s*[-]?\s*bit|(?:44\.1|44|48|88\.2|88|96|176\.4|176|192|352\.8|352|384|705\.6|768)\s*khz|(?:128|192|256|320)\s*k(?:bps)?)\b|(?:无损|高解析|母带版?|数字重制|数码重制|重制版|日首版|港首版|德首版|美首版|首版|日版|港版|台版|豪华版|典藏版))",
     )
-    .expect("valid RE_FORMAT_OR_EDITION_NOISE")
+    .ok()
 });
 
-static RE_TRAILING_QUALIFIER_SUFFIX: Lazy<Regex> = Lazy::new(|| {
+static RE_TRAILING_QUALIFIER_SUFFIX: SafeRegex = SafeRegex::new(|| {
     Regex::new(
         r"(?i)(?:(?:\s*[-/:|]\s*|\s+)(?:live(?:\s+(?:in|at|from)\b.*|\s*\d{2,4})?|in\s+concert|concert|unplugged|acoustic(?:\s+ver(?:sion)?\.?)?|instrumental|inst\.?|karaoke|off[-\s]?vocal|vocal\s+off|demo(?:\s+ver(?:sion)?\.?)?|remix|club\s+mix|radio\s+edit|japanese\s+ver(?:sion)?\.?|english\s+ver(?:sion)?\.?)|(?:\s*[-/:|]?\s*)(?:现场版|现场|演唱会版?|不插电版?|伴奏版?|纯音乐伴奏|卡拉ok版?|混音版|粤语版|粤语|国语版|国语|日语版|日文版|英语版|英文版))\s*$",
     )
-    .expect("valid RE_TRAILING_QUALIFIER_SUFFIX")
+    .ok()
 });
 
-static RE_ARTIST_SPLIT: Lazy<Regex> = Lazy::new(|| {
+static RE_ARTIST_SPLIT: SafeRegex = SafeRegex::new(|| {
     Regex::new(
         r"(?i)(?:\s+(?:feat\.?|featuring|ft\.?|with|vs\.?|x|×|and)\s+|\s*[/&,;×]\s*)",
     )
-    .expect("valid RE_ARTIST_SPLIT")
+    .ok()
 });
 
-static RE_KBPS_NUM: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(?:^|[^0-9])(\d{2,4})\s*k(?:bps)?(?:$|[^a-z0-9])")
-        .expect("valid RE_KBPS_NUM")
+static RE_KBPS_NUM: SafeRegex = SafeRegex::new(|| {
+    Regex::new(r"(?i)(?:^|[^0-9])(\d{2,4})\s*k(?:bps)?(?:$|[^a-z0-9])").ok()
 });
 
-static RE_BADGE_PAIR: Lazy<Regex> = Lazy::new(|| {
+static RE_BADGE_PAIR: SafeRegex = SafeRegex::new(|| {
     Regex::new(
         r"(?i)(?:^|[^0-9])(32|24|16)\s*(?:bit)?\s*[-_/]\s*(768|705\.6|384|352\.8|192|176\.4|96|88\.2|48|44\.1|44)",
     )
-    .expect("valid RE_BADGE_PAIR")
+    .ok()
 });
 
-static RE_BADGE_BITS: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(?:^|[^0-9])(32|24|16)\s*[-]?\s*bit(?:$|[^a-z0-9])")
-        .expect("valid RE_BADGE_BITS")
+static RE_BADGE_BITS: SafeRegex = SafeRegex::new(|| {
+    Regex::new(r"(?i)(?:^|[^0-9])(32|24|16)\s*[-]?\s*bit(?:$|[^a-z0-9])").ok()
 });
 
-static RE_BADGE_KHZ: Lazy<Regex> = Lazy::new(|| {
+static RE_BADGE_KHZ: SafeRegex = SafeRegex::new(|| {
     Regex::new(
         r"(?i)(?:^|[^0-9.])(768|705\.6|384|352\.8|192|176\.4|96|88\.2|48|44\.1)\s*k(?:hz)?(?:$|[^a-z0-9])",
     )
-    .expect("valid RE_BADGE_KHZ")
+    .ok()
 });
 
 fn extract_qualifiers_from_segment(seg: &str, tags: &mut BTreeMap<&'static str, ()>) {
@@ -3059,7 +3057,9 @@ pub(crate) fn normalize_title_and_qualifier(raw: &str) -> (String, String) {
     let mut had_brackets = false;
     for caps in RE_BRACKET_SEGMENT.captures_iter(&working) {
         had_brackets = true;
-        let m = caps.get(0).unwrap();
+        let Some(m) = caps.get(0) else {
+            continue;
+        };
         if let Some(before) = working.get(last_end..m.start()) {
             rebuilt.push_str(before);
         }

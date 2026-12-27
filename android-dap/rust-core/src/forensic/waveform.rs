@@ -1859,7 +1859,9 @@ fn sample_symphonia_subrange_peaks(
             if need_new {
                 reusable_sb = Some((cap, spec.rate, ch, SampleBuffer::<f32>::new(cap as u64, spec)));
             }
-            let sb = &mut reusable_sb.as_mut().unwrap().3;
+            let Some((_, _, _, ref mut sb)) = reusable_sb else {
+                return None;
+            };
             sb.copy_interleaved_ref(decoded);
             let mut max_abs = 0.0_f64;
             let mut sum_sq = 0.0_f64;
@@ -1960,7 +1962,9 @@ fn sample_symphonia_subrange_peaks(
             if need_new {
                 reusable_sb = Some((cap, spec.rate, ch, SampleBuffer::<f32>::new(cap as u64, spec)));
             }
-            let sb = &mut reusable_sb.as_mut().unwrap().3;
+            let Some((_, _, _, ref mut sb)) = reusable_sb else {
+                return None;
+            };
             sb.copy_interleaved_ref(decoded);
             let samples = sb.samples();
             let inv_sr = 1.0 / (sample_rate as f64);
@@ -2085,7 +2089,9 @@ fn sample_symphonia_subrange_peaks(
             if need_new {
                 reusable_sb = Some((cap, spec.rate, ch, SampleBuffer::<f32>::new(cap as u64, spec)));
             }
-            let sb = &mut reusable_sb.as_mut().unwrap().3;
+            let Some((_, _, _, ref mut sb)) = reusable_sb else {
+                return None;
+            };
             sb.copy_interleaved_ref(decoded);
             for &s in sb.samples() {
                 let v = if s.is_finite() {

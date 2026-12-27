@@ -380,6 +380,7 @@ pub struct Database {
     readers: Arc<Vec<Mutex<Connection>>>,
     reader_cursor: Arc<AtomicUsize>,
     library_gen: Arc<AtomicU64>,
+    probe_cache_rows_loaded: Arc<AtomicU64>,
 }
 
 impl Database {
@@ -425,6 +426,7 @@ impl Database {
             readers: Arc::new(Vec::new()),
             reader_cursor: Arc::new(AtomicUsize::new(0)),
             library_gen: Arc::new(AtomicU64::new(1)),
+            probe_cache_rows_loaded: Arc::new(AtomicU64::new(0)),
         };
         db.init_schema()?;
 
@@ -462,6 +464,7 @@ impl Database {
             readers: Arc::new(Vec::new()),
             reader_cursor: Arc::new(AtomicUsize::new(0)),
             library_gen: Arc::new(AtomicU64::new(1)),
+            probe_cache_rows_loaded: Arc::new(AtomicU64::new(0)),
         };
         db.init_schema()?;
         Ok(db)
@@ -514,6 +517,18 @@ impl Database {
     #[inline]
     pub fn wal_reader_count(&self) -> usize {
         self.readers.len()
+    }
+
+    /// Total rows loaded from `local_file_probe_cache` with full `meta_json` payload.
+    #[inline]
+    pub fn probe_cache_rows_loaded(&self) -> u64 {
+        self.probe_cache_rows_loaded.load(Ordering::Acquire)
+    }
+
+    /// Reset the diagnostic probe-cache row load counter (used by incremental scan benchmarks/tests).
+    #[inline]
+    pub fn reset_probe_cache_rows_loaded(&self) {
+        self.probe_cache_rows_loaded.store(0, Ordering::Release);
     }
 
     pub fn checkpoint_wal(&self) {
@@ -1591,7 +1606,151 @@ impl Database {
             conn.pragma_update(None, "user_version", 9)?;
         }
 
+        // Idempotent v16 composite covering index upgrade (keeps user_version == 9 intact
+        // while eliminating redundant single-column prefix indexes and temp B-tree sorts).
+        Self::ensure_v16_composite_indexes(&conn)?;
+
         Ok(())
+    }
+
+    fn ensure_v16_composite_indexes(conn: &Connection) -> AppResult<()> {
+        let existing_tables: HashSet<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table'",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.flatten().collect()
+        };
+
+        if existing_tables.contains("local_albums") {
+            let album_cols = Self::table_columns(conn, "local_albums")?;
+            let has_v3_cols = album_cols.contains("title_sort_key")
+                && album_cols.contains("title_alpha_bucket")
+                && album_cols.contains("artist_sort_key")
+                && album_cols.contains("artist_alpha_bucket")
+                && album_cols.contains("res_tier")
+                && album_cols.contains("container")
+                && album_cols.contains("album_artist");
+            if has_v3_cols {
+                conn.execute_batch(
+                    r#"
+                    DROP INDEX IF EXISTS idx_local_albums_added;
+                    DROP INDEX IF EXISTS idx_local_albums_fav;
+                    DROP INDEX IF EXISTS idx_local_albums_res_tier;
+                    DROP INDEX IF EXISTS idx_local_albums_container;
+                    DROP INDEX IF EXISTS idx_local_albums_title_bucket;
+                    DROP INDEX IF EXISTS idx_local_albums_artist_bucket;
+
+                    CREATE INDEX IF NOT EXISTS idx_local_albums_added_sort
+                        ON local_albums(added_at DESC, title_sort_key COLLATE NOCASE ASC, id ASC);
+                    CREATE INDEX IF NOT EXISTS idx_local_albums_title_bucket_sort
+                        ON local_albums(title_alpha_bucket ASC, title_sort_key COLLATE NOCASE ASC, id ASC);
+                    CREATE INDEX IF NOT EXISTS idx_local_albums_artist_bucket_sort
+                        ON local_albums(artist_alpha_bucket ASC, artist_sort_key COLLATE NOCASE ASC, title_sort_key COLLATE NOCASE ASC, id ASC);
+                    CREATE INDEX IF NOT EXISTS idx_local_albums_spec_sort
+                        ON local_albums(sample_rate DESC, bit_depth DESC, title_sort_key COLLATE NOCASE ASC, id ASC);
+                    CREATE INDEX IF NOT EXISTS idx_local_albums_fav_added_sort
+                        ON local_albums(is_favorite, added_at DESC, title_sort_key COLLATE NOCASE ASC, id ASC);
+                    CREATE INDEX IF NOT EXISTS idx_local_albums_res_tier_added
+                        ON local_albums(res_tier, added_at DESC, title_sort_key COLLATE NOCASE ASC, id ASC);
+                    CREATE INDEX IF NOT EXISTS idx_local_albums_res_tier_title
+                        ON local_albums(res_tier, title_alpha_bucket ASC, title_sort_key COLLATE NOCASE ASC, id ASC);
+                    CREATE INDEX IF NOT EXISTS idx_local_albums_res_tier_spec
+                        ON local_albums(res_tier, sample_rate DESC, bit_depth DESC, title_sort_key COLLATE NOCASE ASC, id ASC);
+                    CREATE INDEX IF NOT EXISTS idx_local_albums_container_added
+                        ON local_albums(container, added_at DESC, title_sort_key COLLATE NOCASE ASC, id ASC);
+                    CREATE INDEX IF NOT EXISTS idx_local_albums_container_title
+                        ON local_albums(container, title_alpha_bucket ASC, title_sort_key COLLATE NOCASE ASC, id ASC);
+                    CREATE INDEX IF NOT EXISTS idx_local_albums_container_spec
+                        ON local_albums(container, sample_rate DESC, bit_depth DESC, title_sort_key COLLATE NOCASE ASC, id ASC);
+                    CREATE INDEX IF NOT EXISTS idx_local_albums_eff_artist
+                        ON local_albums(TRIM(COALESCE(NULLIF(album_artist, ''), artist)));
+                    "#,
+                )?;
+            }
+        }
+
+        if existing_tables.contains("local_tracks") {
+            let track_cols = Self::table_columns(conn, "local_tracks")?;
+            let has_v3_track_cols = track_cols.contains("title_sort_key")
+                && track_cols.contains("title_alpha_bucket")
+                && track_cols.contains("artist_sort_key")
+                && track_cols.contains("artist_alpha_bucket")
+                && track_cols.contains("res_tier")
+                && track_cols.contains("container");
+            if has_v3_track_cols {
+                conn.execute_batch(
+                    r#"
+                    DROP INDEX IF EXISTS idx_local_tracks_album;
+                    DROP INDEX IF EXISTS idx_local_tracks_title_bucket;
+                    DROP INDEX IF EXISTS idx_local_tracks_artist_bucket;
+                    DROP INDEX IF EXISTS idx_local_tracks_res_tier;
+                    DROP INDEX IF EXISTS idx_local_tracks_container;
+
+                    CREATE INDEX IF NOT EXISTS idx_local_tracks_album_order
+                        ON local_tracks(album_id, disc_no ASC, track_no ASC, title COLLATE NOCASE ASC);
+                    CREATE INDEX IF NOT EXISTS idx_local_tracks_title_bucket_sort
+                        ON local_tracks(title_alpha_bucket ASC, title_sort_key COLLATE NOCASE ASC, disc_no ASC, track_no ASC, id ASC);
+                    CREATE INDEX IF NOT EXISTS idx_local_tracks_artist_bucket_sort
+                        ON local_tracks(artist_alpha_bucket ASC, artist_sort_key COLLATE NOCASE ASC, title_sort_key COLLATE NOCASE ASC, disc_no ASC, track_no ASC, id ASC);
+                    CREATE INDEX IF NOT EXISTS idx_local_tracks_spec_sort
+                        ON local_tracks(sample_rate DESC, bit_depth DESC, title_sort_key COLLATE NOCASE ASC, disc_no ASC, track_no ASC, id ASC);
+                    CREATE INDEX IF NOT EXISTS idx_local_tracks_res_tier_title
+                        ON local_tracks(res_tier, title_alpha_bucket ASC, title_sort_key COLLATE NOCASE ASC, disc_no ASC, track_no ASC, id ASC);
+                    CREATE INDEX IF NOT EXISTS idx_local_tracks_container_title
+                        ON local_tracks(container, title_alpha_bucket ASC, title_sort_key COLLATE NOCASE ASC, disc_no ASC, track_no ASC, id ASC);
+                    "#,
+                )?;
+            }
+        }
+
+        if existing_tables.contains("playlist_tracks") {
+            conn.execute_batch(
+                r#"
+                CREATE INDEX IF NOT EXISTS idx_playlist_tracks_order
+                    ON playlist_tracks(playlist_id, position ASC, added_at ASC);
+                "#,
+            )?;
+        }
+
+        if existing_tables.contains("album_play_stats") {
+            conn.execute_batch(
+                r#"
+                DROP INDEX IF EXISTS idx_album_play_stats_last_played;
+                CREATE INDEX IF NOT EXISTS idx_album_play_stats_last_played_v2
+                    ON album_play_stats(last_played_at DESC, play_count DESC, album_id ASC);
+                CREATE INDEX IF NOT EXISTS idx_album_play_stats_play_count
+                    ON album_play_stats(play_count DESC, last_played_at DESC, album_id ASC);
+                "#,
+            )?;
+        }
+
+        if existing_tables.contains("track_play_stats") {
+            conn.execute_batch(
+                r#"
+                DROP INDEX IF EXISTS idx_track_play_stats_play_count;
+                CREATE INDEX IF NOT EXISTS idx_track_play_stats_play_count_v2
+                    ON track_play_stats(play_count DESC, last_played_at DESC, track_key ASC);
+                "#,
+            )?;
+        }
+
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn explain_query_plan_lines(&self, sql: &str) -> Result<Vec<String>, String> {
+        let conn = self.read_lock().map_err(|e| e.to_string())?;
+        let eqp = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut stmt = conn.prepare(&eqp).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
     }
 
     // -------------------------------------------------------------------------
@@ -2404,11 +2563,24 @@ impl Database {
         Ok(out)
     }
 
+    /// O(1) leading-index probe checking whether any row has a blank classification column
+    /// (always `false` on normal migrated/upserted databases; only `true` on raw legacy rows).
+    fn table_has_blank_col(conn: &Connection, table: &'static str, col: &'static str) -> bool {
+        let sql = format!("SELECT 1 FROM {table} WHERE {col} = '' LIMIT 1");
+        conn.query_row(&sql, [], |_| Ok(1i64))
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
     fn append_spec_matrix_clauses(
         where_sql: &mut String,
         is_album_table: bool,
         res_tier: Option<&str>,
         container: Option<&str>,
+        allow_blank_res_tier_fallback: bool,
+        allow_blank_container_fallback: bool,
     ) {
         let (p, fmt_col, sr_col, bd_col, iso_expr, cue_expr) = if is_album_table {
             (
@@ -2436,50 +2608,88 @@ impl Database {
         {
             match tier.to_ascii_lowercase().as_str() {
                 "cd" => {
-                    where_sql.push_str(&format!(
-                        " AND ({p}res_tier = 'cd' OR ({p}res_tier = '' AND {sr_col} <= 48000 AND {bd_col} <= 16 AND UPPER({fmt_col}) NOT LIKE '%DSD%' AND UPPER({fmt_col}) NOT LIKE '%DSF%' AND UPPER({fmt_col}) NOT LIKE '%DFF%' AND UPPER({fmt_col}) NOT LIKE '%DST%' AND UPPER({fmt_col}) NOT LIKE '%SACD%'))"
-                    ));
+                    if !allow_blank_res_tier_fallback {
+                        where_sql.push_str(&format!(" AND {p}res_tier = 'cd'"));
+                    } else {
+                        where_sql.push_str(&format!(
+                            " AND ({p}res_tier = 'cd' OR ({p}res_tier = '' AND {sr_col} <= 48000 AND {bd_col} <= 16 AND UPPER({fmt_col}) NOT LIKE '%DSD%' AND UPPER({fmt_col}) NOT LIKE '%DSF%' AND UPPER({fmt_col}) NOT LIKE '%DFF%' AND UPPER({fmt_col}) NOT LIKE '%DST%' AND UPPER({fmt_col}) NOT LIKE '%SACD%'))"
+                        ));
+                    }
                 }
                 "hires" | "hi-res" => {
-                    where_sql.push_str(&format!(
-                        " AND ({p}res_tier = 'hires' OR ({p}res_tier = '' AND UPPER({fmt_col}) NOT LIKE '%DSD%' AND UPPER({fmt_col}) NOT LIKE '%DSF%' AND UPPER({fmt_col}) NOT LIKE '%DFF%' AND UPPER({fmt_col}) NOT LIKE '%SACD%' AND ({sr_col} >= 88200 OR {bd_col} >= 24) AND {sr_col} < 176400))"
-                    ));
+                    if !allow_blank_res_tier_fallback {
+                        where_sql.push_str(&format!(" AND {p}res_tier = 'hires'"));
+                    } else {
+                        where_sql.push_str(&format!(
+                            " AND ({p}res_tier = 'hires' OR ({p}res_tier = '' AND UPPER({fmt_col}) NOT LIKE '%DSD%' AND UPPER({fmt_col}) NOT LIKE '%DSF%' AND UPPER({fmt_col}) NOT LIKE '%DFF%' AND UPPER({fmt_col}) NOT LIKE '%SACD%' AND ({sr_col} >= 88200 OR {bd_col} >= 24) AND {sr_col} < 176400))"
+                        ));
+                    }
                 }
                 "ultra" => {
-                    where_sql.push_str(&format!(
-                        " AND ({p}res_tier = 'ultra' OR ({p}res_tier = '' AND UPPER({fmt_col}) NOT LIKE '%DSD%' AND {sr_col} >= 176400 AND {sr_col} < 352800))"
-                    ));
+                    if !allow_blank_res_tier_fallback {
+                        where_sql.push_str(&format!(" AND {p}res_tier = 'ultra'"));
+                    } else {
+                        where_sql.push_str(&format!(
+                            " AND ({p}res_tier = 'ultra' OR ({p}res_tier = '' AND UPPER({fmt_col}) NOT LIKE '%DSD%' AND {sr_col} >= 176400 AND {sr_col} < 352800))"
+                        ));
+                    }
                 }
                 "dxd" => {
-                    where_sql.push_str(&format!(
-                        " AND ({p}res_tier = 'dxd' OR ({p}res_tier = '' AND (UPPER({fmt_col}) LIKE '%DXD%' OR ({sr_col} >= 352800 AND {sr_col} < 2822400))))"
-                    ));
+                    if !allow_blank_res_tier_fallback {
+                        where_sql.push_str(&format!(" AND {p}res_tier = 'dxd'"));
+                    } else {
+                        where_sql.push_str(&format!(
+                            " AND ({p}res_tier = 'dxd' OR ({p}res_tier = '' AND (UPPER({fmt_col}) LIKE '%DXD%' OR ({sr_col} >= 352800 AND {sr_col} < 2822400))))"
+                        ));
+                    }
                 }
                 "dsd64" => {
-                    where_sql.push_str(&format!(
-                        " AND ({p}res_tier = 'dsd64' OR ({p}res_tier = '' AND UPPER({fmt_col}) LIKE '%DSD64%'))"
-                    ));
+                    if !allow_blank_res_tier_fallback {
+                        where_sql.push_str(&format!(" AND {p}res_tier = 'dsd64'"));
+                    } else {
+                        where_sql.push_str(&format!(
+                            " AND ({p}res_tier = 'dsd64' OR ({p}res_tier = '' AND UPPER({fmt_col}) LIKE '%DSD64%'))"
+                        ));
+                    }
                 }
                 "dsd128" => {
-                    where_sql.push_str(&format!(
-                        " AND ({p}res_tier = 'dsd128' OR ({p}res_tier = '' AND (UPPER({fmt_col}) LIKE '%DSD128%' OR {sr_col} = 5644800)))"
-                    ));
+                    if !allow_blank_res_tier_fallback {
+                        where_sql.push_str(&format!(" AND {p}res_tier = 'dsd128'"));
+                    } else {
+                        where_sql.push_str(&format!(
+                            " AND ({p}res_tier = 'dsd128' OR ({p}res_tier = '' AND (UPPER({fmt_col}) LIKE '%DSD128%' OR {sr_col} = 5644800)))"
+                        ));
+                    }
                 }
                 "dsd256_plus" | "dsd256+" | "dsd256" | "dsd512" => {
-                    where_sql.push_str(&format!(
-                        " AND ({p}res_tier = 'dsd256_plus' OR ({p}res_tier = '' AND ({sr_col} >= 11289600 OR UPPER({fmt_col}) LIKE '%DSD256%' OR UPPER({fmt_col}) LIKE '%DSD512%')))"
-                    ));
+                    if !allow_blank_res_tier_fallback {
+                        where_sql.push_str(&format!(" AND {p}res_tier = 'dsd256_plus'"));
+                    } else {
+                        where_sql.push_str(&format!(
+                            " AND ({p}res_tier = 'dsd256_plus' OR ({p}res_tier = '' AND ({sr_col} >= 11289600 OR UPPER({fmt_col}) LIKE '%DSD256%' OR UPPER({fmt_col}) LIKE '%DSD512%')))"
+                        ));
+                    }
                 }
                 "sacd_iso" | "sacd" | "iso" => {
-                    where_sql.push_str(&format!(" AND ({p}res_tier = 'sacd_iso' OR {iso_expr})"));
+                    if !allow_blank_res_tier_fallback {
+                        where_sql.push_str(&format!(" AND {p}res_tier = 'sacd_iso'"));
+                    } else {
+                        where_sql.push_str(&format!(" AND ({p}res_tier = 'sacd_iso' OR {iso_expr})"));
+                    }
                 }
                 "cue" => {
                     where_sql.push_str(&format!(" AND {cue_expr}"));
                 }
                 "dsd" | "dsd_native" => {
-                    where_sql.push_str(&format!(
-                        " AND ({p}res_tier IN ('dsd64', 'dsd128', 'dsd256_plus', 'sacd_iso') OR {p}container IN ('dsf_dff', 'sacd_dst') OR {sr_col} >= 2822400 OR UPPER({fmt_col}) LIKE '%DSD%' OR UPPER({fmt_col}) LIKE '%DSF%' OR UPPER({fmt_col}) LIKE '%DFF%' OR UPPER({fmt_col}) LIKE '%DST%' OR UPPER({fmt_col}) LIKE '%SACD%' OR {iso_expr})"
-                    ));
+                    if !allow_blank_res_tier_fallback {
+                        where_sql.push_str(&format!(
+                            " AND {p}res_tier IN ('dsd64', 'dsd128', 'dsd256_plus', 'sacd_iso')"
+                        ));
+                    } else {
+                        where_sql.push_str(&format!(
+                            " AND ({p}res_tier IN ('dsd64', 'dsd128', 'dsd256_plus', 'sacd_iso') OR {p}container IN ('dsf_dff', 'sacd_dst') OR {sr_col} >= 2822400 OR UPPER({fmt_col}) LIKE '%DSD%' OR UPPER({fmt_col}) LIKE '%DSF%' OR UPPER({fmt_col}) LIKE '%DFF%' OR UPPER({fmt_col}) LIKE '%DST%' OR UPPER({fmt_col}) LIKE '%SACD%' OR {iso_expr})"
+                        ));
+                    }
                 }
                 "hires_96_plus" | "96khz+" => {
                     where_sql.push_str(&format!(
@@ -2507,39 +2717,69 @@ impl Database {
         {
             match cont.to_ascii_lowercase().as_str() {
                 "flac" => {
-                    where_sql.push_str(&format!(
-                        " AND ({p}container = 'flac' OR UPPER({fmt_col}) LIKE '%FLAC%')"
-                    ));
+                    if !allow_blank_container_fallback {
+                        where_sql.push_str(&format!(" AND {p}container = 'flac'"));
+                    } else {
+                        where_sql.push_str(&format!(
+                            " AND ({p}container = 'flac' OR ({p}container = '' AND UPPER({fmt_col}) LIKE '%FLAC%'))"
+                        ));
+                    }
                 }
                 "wav_aiff" | "wav/aiff" | "wav" | "aiff" | "aif" => {
-                    where_sql.push_str(&format!(
-                        " AND ({p}container = 'wav_aiff' OR UPPER({fmt_col}) LIKE '%WAV%' OR UPPER({fmt_col}) LIKE '%AIFF%' OR UPPER({fmt_col}) LIKE '%AIF%' OR UPPER({fmt_col}) LIKE '%DXD%' OR UPPER({fmt_col}) LIKE '%RF64%' OR UPPER({fmt_col}) LIKE '%BW64%')"
-                    ));
+                    if !allow_blank_container_fallback {
+                        where_sql.push_str(&format!(" AND {p}container = 'wav_aiff'"));
+                    } else {
+                        where_sql.push_str(&format!(
+                            " AND ({p}container = 'wav_aiff' OR ({p}container = '' AND (UPPER({fmt_col}) LIKE '%WAV%' OR UPPER({fmt_col}) LIKE '%AIFF%' OR UPPER({fmt_col}) LIKE '%AIF%' OR UPPER({fmt_col}) LIKE '%DXD%' OR UPPER({fmt_col}) LIKE '%RF64%' OR UPPER({fmt_col}) LIKE '%BW64%')))"
+                        ));
+                    }
                 }
                 "dsf_dff" | "dsf/dff" | "dsf" | "dff" => {
-                    where_sql.push_str(&format!(
-                        " AND ({p}container = 'dsf_dff' OR UPPER({fmt_col}) LIKE '%DSF%' OR UPPER({fmt_col}) LIKE '%DFF%' OR (UPPER({fmt_col}) LIKE '%DSD%' AND UPPER({fmt_col}) NOT LIKE '%DST%' AND UPPER({fmt_col}) NOT LIKE '%SACD%'))"
-                    ));
+                    if !allow_blank_container_fallback {
+                        where_sql.push_str(&format!(" AND {p}container = 'dsf_dff'"));
+                    } else {
+                        where_sql.push_str(&format!(
+                            " AND ({p}container = 'dsf_dff' OR ({p}container = '' AND (UPPER({fmt_col}) LIKE '%DSF%' OR UPPER({fmt_col}) LIKE '%DFF%' OR (UPPER({fmt_col}) LIKE '%DSD%' AND UPPER({fmt_col}) NOT LIKE '%DST%' AND UPPER({fmt_col}) NOT LIKE '%SACD%'))))"
+                        ));
+                    }
                 }
                 "sacd_dst" | "dst" | "sacd" => {
-                    where_sql.push_str(&format!(
-                        " AND ({p}container = 'sacd_dst' OR UPPER({fmt_col}) LIKE '%DST%' OR UPPER({fmt_col}) LIKE '%SACD%' OR {iso_expr})"
-                    ));
+                    if !allow_blank_container_fallback {
+                        where_sql.push_str(&format!(" AND {p}container = 'sacd_dst'"));
+                    } else {
+                        where_sql.push_str(&format!(
+                            " AND ({p}container = 'sacd_dst' OR ({p}container = '' AND (UPPER({fmt_col}) LIKE '%DST%' OR UPPER({fmt_col}) LIKE '%SACD%' OR {iso_expr})))"
+                        ));
+                    }
                 }
                 "dsd" => {
-                    where_sql.push_str(&format!(
-                        " AND ({p}container IN ('dsf_dff', 'sacd_dst') OR {p}res_tier IN ('dsd64', 'dsd128', 'dsd256_plus', 'sacd_iso') OR UPPER({fmt_col}) LIKE '%DSD%' OR UPPER({fmt_col}) LIKE '%DSF%' OR UPPER({fmt_col}) LIKE '%DFF%' OR UPPER({fmt_col}) LIKE '%DST%' OR UPPER({fmt_col}) LIKE '%SACD%' OR {iso_expr})"
-                    ));
+                    if !allow_blank_container_fallback {
+                        where_sql.push_str(&format!(
+                            " AND {p}container IN ('dsf_dff', 'sacd_dst')"
+                        ));
+                    } else {
+                        where_sql.push_str(&format!(
+                            " AND ({p}container IN ('dsf_dff', 'sacd_dst') OR {p}res_tier IN ('dsd64', 'dsd128', 'dsd256_plus', 'sacd_iso') OR UPPER({fmt_col}) LIKE '%DSD%' OR UPPER({fmt_col}) LIKE '%DSF%' OR UPPER({fmt_col}) LIKE '%DFF%' OR UPPER({fmt_col}) LIKE '%DST%' OR UPPER({fmt_col}) LIKE '%SACD%' OR {iso_expr})"
+                        ));
+                    }
                 }
                 "alac_m4a" | "alac/m4a" | "alac" | "m4a" => {
-                    where_sql.push_str(&format!(
-                        " AND ({p}container = 'alac_m4a' OR UPPER({fmt_col}) LIKE '%ALAC%' OR UPPER({fmt_col}) LIKE '%M4A%')"
-                    ));
+                    if !allow_blank_container_fallback {
+                        where_sql.push_str(&format!(" AND {p}container = 'alac_m4a'"));
+                    } else {
+                        where_sql.push_str(&format!(
+                            " AND ({p}container = 'alac_m4a' OR ({p}container = '' AND (UPPER({fmt_col}) LIKE '%ALAC%' OR UPPER({fmt_col}) LIKE '%M4A%')))"
+                        ));
+                    }
                 }
                 "lossy" | "mp3" | "ogg" => {
-                    where_sql.push_str(&format!(
-                        " AND ({p}container = 'lossy' OR UPPER({fmt_col}) LIKE '%MP3%' OR UPPER({fmt_col}) LIKE '%OGG%' OR UPPER({fmt_col}) LIKE '%OPUS%' OR UPPER({fmt_col}) LIKE '%AAC%' OR UPPER({fmt_col}) LIKE '%WMA%')"
-                    ));
+                    if !allow_blank_container_fallback {
+                        where_sql.push_str(&format!(" AND {p}container = 'lossy'"));
+                    } else {
+                        where_sql.push_str(&format!(
+                            " AND ({p}container = 'lossy' OR ({p}container = '' AND (UPPER({fmt_col}) LIKE '%MP3%' OR UPPER({fmt_col}) LIKE '%OGG%' OR UPPER({fmt_col}) LIKE '%OPUS%' OR UPPER({fmt_col}) LIKE '%AAC%' OR UPPER({fmt_col}) LIKE '%WMA%')))"
+                        ));
+                    }
                 }
                 _ => {}
             }
@@ -2547,14 +2787,16 @@ impl Database {
     }
 
     fn build_album_where_clause(
+        conn: &Connection,
         format_filter: Option<&str>,
         query: Option<&str>,
         favorites_only: bool,
     ) -> (String, Vec<rusqlite::types::Value>) {
-        Self::build_album_where_clause_v3(None, None, format_filter, query, favorites_only)
+        Self::build_album_where_clause_v3(conn, None, None, format_filter, query, favorites_only)
     }
 
     fn build_album_where_clause_v3(
+        conn: &Connection,
         res_tier: Option<&str>,
         container: Option<&str>,
         format_filter: Option<&str>,
@@ -2563,11 +2805,23 @@ impl Database {
     ) -> (String, Vec<rusqlite::types::Value>) {
         let mut where_sql = String::from(" WHERE 1=1");
         let mut bind_params: Vec<rusqlite::types::Value> = Vec::new();
+        let needs_tier_check = res_tier.is_some() || format_filter.is_some();
+        let needs_cont_check = container.is_some() || format_filter.is_some();
+        let blank_res = needs_tier_check && Self::table_has_blank_col(conn, "local_albums", "res_tier");
+        let blank_cont =
+            needs_cont_check && Self::table_has_blank_col(conn, "local_albums", "container");
 
         if favorites_only {
             where_sql.push_str(" AND la.is_favorite = 1");
         }
-        Self::append_spec_matrix_clauses(&mut where_sql, true, res_tier, container);
+        Self::append_spec_matrix_clauses(
+            &mut where_sql,
+            true,
+            res_tier,
+            container,
+            blank_res,
+            blank_cont,
+        );
 
         if let Some(fmt) = format_filter
             .map(str::trim)
@@ -2577,26 +2831,53 @@ impl Database {
             match lower.as_str() {
                 "dsd" => {
                     // SACD DST & ISO match cleanly inside DSD.
-                    Self::append_spec_matrix_clauses(&mut where_sql, true, Some("dsd"), None);
+                    Self::append_spec_matrix_clauses(
+                        &mut where_sql,
+                        true,
+                        Some("dsd"),
+                        None,
+                        blank_res,
+                        blank_cont,
+                    );
                 }
                 "hires" | "hi-res" => {
-                    where_sql.push_str(
-                        " AND (la.res_tier IN ('hires', 'ultra', 'dxd', 'dsd64', 'dsd128', 'dsd256_plus', 'sacd_iso')
+                    if !blank_res {
+                        where_sql.push_str(
+                            " AND la.res_tier IN ('hires', 'ultra', 'dxd', 'dsd64', 'dsd128', 'dsd256_plus', 'sacd_iso')",
+                        );
+                    } else {
+                        where_sql.push_str(
+                            " AND (la.res_tier IN ('hires', 'ultra', 'dxd', 'dsd64', 'dsd128', 'dsd256_plus', 'sacd_iso')
                                 OR UPPER(la.format_badge) LIKE '%DSD%'
                                 OR UPPER(la.format_badge) LIKE '%DSF%'
                                 OR UPPER(la.format_badge) LIKE '%DFF%'
                                 OR UPPER(la.format_badge) LIKE '%SACD%'
                                 OR la.sample_rate >= 88200
                                 OR la.bit_depth >= 24)",
-                    );
+                        );
+                    }
                 }
                 "cd" | "ultra" | "dxd" | "dsd64" | "dsd128" | "dsd256_plus" | "dsd256+"
                 | "sacd_iso" | "cue" | "dsd_native" | "hires_96_plus" | "unplayed" => {
-                    Self::append_spec_matrix_clauses(&mut where_sql, true, Some(&lower), None);
+                    Self::append_spec_matrix_clauses(
+                        &mut where_sql,
+                        true,
+                        Some(&lower),
+                        None,
+                        blank_res,
+                        blank_cont,
+                    );
                 }
                 "flac" | "wav_aiff" | "wav/aiff" | "wav" | "aiff" | "dsf_dff" | "dsf/dff"
                 | "sacd_dst" | "dst" | "alac_m4a" | "alac/m4a" | "lossy" => {
-                    Self::append_spec_matrix_clauses(&mut where_sql, true, None, Some(&lower));
+                    Self::append_spec_matrix_clauses(
+                        &mut where_sql,
+                        true,
+                        None,
+                        Some(&lower),
+                        blank_res,
+                        blank_cont,
+                    );
                 }
                 "favorites" | "favorite" => {
                     where_sql.push_str(" AND la.is_favorite = 1");
@@ -2664,6 +2945,9 @@ impl Database {
     }
 
     fn album_order_by_clause(sort_mode: Option<&str>) -> &'static str {
+        // ASCII '#' (0x23) sorts strictly before 'A'..'Z' (0x41..0x5A) natively in BINARY collation,
+        // so direct column ordering preserves '#' -> 'A'..'Z' while using composite B-tree indexes
+        // with ZERO `USE TEMP B-TREE FOR ORDER BY`.
         match sort_mode
             .map(str::trim)
             .unwrap_or("added")
@@ -2671,10 +2955,10 @@ impl Database {
             .as_str()
         {
             "title" | "alpha" => {
-                "CASE WHEN la.title_alpha_bucket = '#' THEN 0 ELSE 1 END ASC, la.title_alpha_bucket ASC, la.title_sort_key COLLATE NOCASE ASC, la.id ASC"
+                "la.title_alpha_bucket ASC, la.title_sort_key COLLATE NOCASE ASC, la.id ASC"
             }
             "artist" => {
-                "CASE WHEN la.artist_alpha_bucket = '#' THEN 0 ELSE 1 END ASC, la.artist_alpha_bucket ASC, la.artist_sort_key COLLATE NOCASE ASC, la.title_sort_key COLLATE NOCASE ASC, la.id ASC"
+                "la.artist_alpha_bucket ASC, la.artist_sort_key COLLATE NOCASE ASC, la.title_sort_key COLLATE NOCASE ASC, la.id ASC"
             }
             "recent_played" => {
                 "COALESCE(aps.last_played_at, 0) DESC, la.added_at DESC, la.title_sort_key COLLATE NOCASE ASC, la.id ASC"
@@ -2697,7 +2981,7 @@ impl Database {
     ) -> AppResult<Vec<LocalAlbum>> {
         let conn = self.read_lock()?;
         let (where_sql, bind_params) =
-            Self::build_album_where_clause(format_filter, query, favorites_only);
+            Self::build_album_where_clause(&conn, format_filter, query, favorites_only);
         let sql = format!(
             "SELECT {ALBUM_SELECT_COLUMNS}
              FROM local_albums la{where_sql}
@@ -2759,6 +3043,7 @@ impl Database {
 
         let conn = self.read_lock()?;
         let (where_sql, mut bind_params) = Self::build_album_where_clause_v3(
+            &conn,
             res_tier,
             container,
             format_filter,
@@ -2766,6 +3051,11 @@ impl Database {
             favorites_only,
         );
         let order_sql = Self::album_order_by_clause(sort_mode);
+        let stats_join = if Self::album_needs_play_stats_join(sort_mode) {
+            " LEFT JOIN album_play_stats aps ON aps.album_id = la.id"
+        } else {
+            ""
+        };
 
         let count_sql = format!("SELECT COUNT(1) FROM local_albums la{where_sql}");
         let count_refs: Vec<&dyn rusqlite::ToSql> = bind_params
@@ -2781,8 +3071,7 @@ impl Database {
 
         let page_sql = format!(
             "SELECT {ALBUM_SELECT_COLUMNS}
-             FROM local_albums la
-             LEFT JOIN album_play_stats aps ON aps.album_id = la.id{where_sql}
+             FROM local_albums la{stats_join}{where_sql}
              ORDER BY {order_sql}
              LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
         );
@@ -2823,6 +3112,7 @@ impl Database {
 
         let conn = self.read_lock().map_err(|e| e.to_string())?;
         let (where_sql, mut bind_params) = Self::build_album_where_clause_v3(
+            &conn,
             res_tier,
             container,
             format_filter,
@@ -2873,14 +3163,16 @@ impl Database {
         Ok((albums, total.max(0) as u32))
     }
 
-    /// Lightweight single-SELECT digest of every owned local album for O(1) online catalog ownership matching.
+    /// Lightweight single-SELECT digest of every owned local album for O(1) online catalog
+    /// ownership and DownloadsScreen completed-album matching (zero full-library load on cold start).
     pub fn list_owned_album_digests(&self) -> Result<Vec<OwnedAlbumDigest>, String> {
         let conn = self.read_lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, title, artist, work_key, format_badge, sample_rate, bit_depth, res_tier
+                "SELECT id, title, artist, work_key, format_badge, sample_rate, bit_depth, res_tier,
+                        folder_path, cover_path, track_count
                  FROM local_albums
-                 ORDER BY added_at DESC, id ASC",
+                 ORDER BY added_at DESC, title_sort_key COLLATE NOCASE ASC, id ASC",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -2893,8 +3185,12 @@ impl Database {
                 let sr_raw: i64 = row.get(5)?;
                 let bd_raw: i64 = row.get(6)?;
                 let res_tier: String = row.get(7)?;
+                let folder_path: String = row.get(8)?;
+                let cover_path: Option<String> = row.get(9)?;
+                let tc_raw: i64 = row.get(10)?;
                 let sample_rate = sr_raw.max(0) as u32;
                 let bit_depth = bd_raw.max(0) as u16;
+                let track_count = tc_raw.max(0) as u32;
                 let is_dsd = matches!(
                     res_tier.as_str(),
                     "dsd64" | "dsd128" | "dsd256_plus" | "sacd_iso"
@@ -2920,6 +3216,9 @@ impl Database {
                     bit_depth,
                     res_tier,
                     spec_score,
+                    folder_path,
+                    cover_path,
+                    track_count,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -2949,8 +3248,9 @@ impl Database {
             "la.title_alpha_bucket"
         };
 
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let (where_sql, bind_params) = Self::build_album_where_clause_v3(
+            &conn,
             res_tier,
             container,
             format_filter,
@@ -3089,7 +3389,7 @@ impl Database {
              LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
         );
 
-        let conn = self.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_lock().map_err(|e| e.to_string())?;
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
         let params_refs: Vec<&dyn rusqlite::ToSql> = bind_params
             .iter()
@@ -4494,6 +4794,7 @@ impl Database {
         };
 
         tx.commit()?;
+        self.bump_library_generation();
         Ok(Some((album_id, album_removed)))
     }
 
@@ -4698,6 +4999,7 @@ impl Database {
         }
 
         tx.commit()?;
+        self.bump_library_generation();
         Ok(delta)
     }
 
@@ -5415,13 +5717,15 @@ impl Database {
     }
 
     fn build_track_where_clause(
+        conn: &Connection,
         query: Option<&str>,
         format_filter: Option<&str>,
     ) -> (String, Vec<rusqlite::types::Value>) {
-        Self::build_track_where_clause_v3(None, None, query, format_filter)
+        Self::build_track_where_clause_v3(conn, None, None, query, format_filter)
     }
 
     fn build_track_where_clause_v3(
+        conn: &Connection,
         res_tier: Option<&str>,
         container: Option<&str>,
         query: Option<&str>,
@@ -5429,8 +5733,20 @@ impl Database {
     ) -> (String, Vec<rusqlite::types::Value>) {
         let mut where_sql = String::from(" WHERE 1=1");
         let mut bind_params: Vec<rusqlite::types::Value> = Vec::new();
+        let needs_tier_check = res_tier.is_some() || format_filter.is_some();
+        let needs_cont_check = container.is_some() || format_filter.is_some();
+        let blank_res = needs_tier_check && Self::table_has_blank_col(conn, "local_tracks", "res_tier");
+        let blank_cont =
+            needs_cont_check && Self::table_has_blank_col(conn, "local_tracks", "container");
 
-        Self::append_spec_matrix_clauses(&mut where_sql, false, res_tier, container);
+        Self::append_spec_matrix_clauses(
+            &mut where_sql,
+            false,
+            res_tier,
+            container,
+            blank_res,
+            blank_cont,
+        );
 
         if let Some(fmt) = format_filter
             .map(str::trim)
@@ -5439,24 +5755,51 @@ impl Database {
             let lower = fmt.to_ascii_lowercase();
             match lower.as_str() {
                 "dsd" => {
-                    Self::append_spec_matrix_clauses(&mut where_sql, false, Some("dsd"), None);
+                    Self::append_spec_matrix_clauses(
+                        &mut where_sql,
+                        false,
+                        Some("dsd"),
+                        None,
+                        blank_res,
+                        blank_cont,
+                    );
                 }
                 "hires" | "hi-res" => {
-                    where_sql.push_str(
-                        " AND (lt.res_tier IN ('hires', 'ultra', 'dxd', 'dsd64', 'dsd128', 'dsd256_plus', 'sacd_iso')
+                    if !blank_res {
+                        where_sql.push_str(
+                            " AND lt.res_tier IN ('hires', 'ultra', 'dxd', 'dsd64', 'dsd128', 'dsd256_plus', 'sacd_iso')",
+                        );
+                    } else {
+                        where_sql.push_str(
+                            " AND (lt.res_tier IN ('hires', 'ultra', 'dxd', 'dsd64', 'dsd128', 'dsd256_plus', 'sacd_iso')
                                 OR UPPER(lt.format) LIKE '%DSD%'
                                 OR UPPER(lt.format) IN ('DSF', 'DFF', 'DST', 'SACD')
                                 OR lt.sample_rate >= 88200
                                 OR lt.bit_depth >= 24)",
-                    );
+                        );
+                    }
                 }
                 "cd" | "ultra" | "dxd" | "dsd64" | "dsd128" | "dsd256_plus" | "dsd256+"
                 | "sacd_iso" | "cue" => {
-                    Self::append_spec_matrix_clauses(&mut where_sql, false, Some(&lower), None);
+                    Self::append_spec_matrix_clauses(
+                        &mut where_sql,
+                        false,
+                        Some(&lower),
+                        None,
+                        blank_res,
+                        blank_cont,
+                    );
                 }
                 "flac" | "wav_aiff" | "wav/aiff" | "wav" | "aiff" | "dsf_dff" | "dsf/dff"
                 | "sacd_dst" | "dst" | "alac_m4a" | "alac/m4a" | "lossy" => {
-                    Self::append_spec_matrix_clauses(&mut where_sql, false, None, Some(&lower));
+                    Self::append_spec_matrix_clauses(
+                        &mut where_sql,
+                        false,
+                        None,
+                        Some(&lower),
+                        blank_res,
+                        blank_cont,
+                    );
                 }
                 "favorites" | "favorite" => {
                     where_sql.push_str(" AND lt.is_favorite = 1");
@@ -5542,10 +5885,10 @@ impl Database {
                 "lt.sample_rate DESC, lt.bit_depth DESC, lt.title_sort_key COLLATE NOCASE ASC, lt.disc_no ASC, lt.track_no ASC, lt.id ASC"
             }
             "artist" => {
-                "CASE WHEN lt.artist_alpha_bucket = '#' THEN 0 ELSE 1 END ASC, lt.artist_alpha_bucket ASC, lt.artist_sort_key COLLATE NOCASE ASC, lt.title_sort_key COLLATE NOCASE ASC, lt.disc_no ASC, lt.track_no ASC, lt.id ASC"
+                "lt.artist_alpha_bucket ASC, lt.artist_sort_key COLLATE NOCASE ASC, lt.title_sort_key COLLATE NOCASE ASC, lt.disc_no ASC, lt.track_no ASC, lt.id ASC"
             }
             _ => {
-                "CASE WHEN lt.title_alpha_bucket = '#' THEN 0 ELSE 1 END ASC, lt.title_alpha_bucket ASC, lt.title_sort_key COLLATE NOCASE ASC, lt.disc_no ASC, lt.track_no ASC, lt.id ASC"
+                "lt.title_alpha_bucket ASC, lt.title_sort_key COLLATE NOCASE ASC, lt.disc_no ASC, lt.track_no ASC, lt.id ASC"
             }
         }
     }
@@ -5597,18 +5940,23 @@ impl Database {
 
         let conn = self.read_lock()?;
         let (where_sql, mut bind_params) =
-            Self::build_track_where_clause_v3(res_tier, container, query, format_filter);
+            Self::build_track_where_clause_v3(&conn, res_tier, container, query, format_filter);
         let order_sql = Self::track_order_by_clause(sort_mode);
         let stats_join = if Self::track_needs_play_stats_join(sort_mode) {
             " LEFT JOIN track_play_stats tps ON tps.track_key = lt.id"
         } else {
             ""
         };
+        let count_needs_album_join = query.map(str::trim).is_some_and(|s| !s.is_empty());
+        let count_album_join = if count_needs_album_join {
+            " LEFT JOIN local_albums la ON la.id = lt.album_id"
+        } else {
+            ""
+        };
 
         let count_sql = format!(
             "SELECT COUNT(1)
-             FROM local_tracks lt
-             LEFT JOIN local_albums la ON la.id = lt.album_id{where_sql}"
+             FROM local_tracks lt{count_album_join}{where_sql}"
         );
         let count_refs: Vec<&dyn rusqlite::ToSql> = bind_params
             .iter()
@@ -5669,9 +6017,9 @@ impl Database {
         format_filter: Option<&str>,
         sort_mode: Option<&str>,
     ) -> AppResult<Vec<LocalTrack>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let (where_sql, bind_params) =
-            Self::build_track_where_clause_v3(res_tier, container, query, format_filter);
+            Self::build_track_where_clause_v3(&conn, res_tier, container, query, format_filter);
         let order_sql = Self::track_order_by_clause(sort_mode);
         let stats_join = if Self::track_needs_play_stats_join(sort_mode) {
             " LEFT JOIN track_play_stats tps ON tps.track_key = lt.id"
@@ -5914,9 +6262,9 @@ impl Database {
             "lt.title_alpha_bucket"
         };
 
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let (where_sql, bind_params) =
-            Self::build_track_where_clause_v3(res_tier, container, query, format_filter);
+            Self::build_track_where_clause_v3(&conn, res_tier, container, query, format_filter);
 
         let sql = format!(
             "SELECT bucket, cnt
@@ -5973,7 +6321,7 @@ impl Database {
         limit: Option<u32>,
     ) -> AppResult<Vec<LocalTrack>> {
         let conn = self.read_lock()?;
-        let (where_sql, mut bind_params) = Self::build_track_where_clause(query, None);
+        let (where_sql, mut bind_params) = Self::build_track_where_clause(&conn, query, None);
         let order_sql = Self::track_order_by_clause(Some("alpha"));
         let mut sql = format!(
             "SELECT {TRACK_SELECT_COLUMNS}
@@ -6251,6 +6599,9 @@ impl Database {
         }
 
         tx.commit()?;
+        if added > 0 {
+            self.bump_library_generation();
+        }
         Ok(added)
     }
 
@@ -6309,6 +6660,7 @@ impl Database {
         }
 
         tx.commit()?;
+        self.bump_library_generation();
         Ok(inserted)
     }
 
@@ -7369,6 +7721,9 @@ impl Database {
         }
 
         tx.commit()?;
+        if removed > 0 {
+            self.bump_library_generation();
+        }
         Ok(removed)
     }
 
@@ -7376,8 +7731,8 @@ impl Database {
         let conn = self.read_lock()?;
         let sql = format!(
             "SELECT {TRACK_SELECT_COLUMNS}
-             FROM local_tracks lt
-             INNER JOIN playlist_tracks pt ON pt.track_id = lt.id
+             FROM playlist_tracks pt
+             INNER JOIN local_tracks lt ON lt.id = pt.track_id
              LEFT JOIN local_albums la ON la.id = lt.album_id
              WHERE pt.playlist_id = ?1
              ORDER BY pt.position ASC, pt.added_at ASC"
@@ -7389,6 +7744,31 @@ impl Database {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// Single-query WAL read-pool fetch grouping every playlist's ordered tracks by `playlist_id`
+    /// (eliminating N+1 `get_playlist_tracks` queries during `GET /api/playlists`).
+    pub fn list_all_playlist_tracks_by_playlist(&self) -> AppResult<HashMap<String, Vec<LocalTrack>>> {
+        let conn = self.read_lock()?;
+        let sql = format!(
+            "SELECT {TRACK_SELECT_COLUMNS}, pt.playlist_id
+             FROM playlist_tracks pt
+             INNER JOIN local_tracks lt ON lt.id = pt.track_id
+             LEFT JOIN local_albums la ON la.id = lt.album_id
+             ORDER BY pt.playlist_id ASC, pt.position ASC, pt.added_at ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |row| {
+            let track = Self::row_to_track(row)?;
+            let playlist_id: String = row.get(18)?;
+            Ok((playlist_id, track))
+        })?;
+        let mut grouped: HashMap<String, Vec<LocalTrack>> = HashMap::new();
+        for row in rows {
+            let (pid, tr) = row?;
+            grouped.entry(pid).or_default().push(tr);
+        }
+        Ok(grouped)
     }
 
     // -------------------------------------------------------------------------
@@ -7464,12 +7844,150 @@ impl Database {
             let (file_path, entry) = row?;
             map.insert(file_path, entry);
         }
+        self.probe_cache_rows_loaded
+            .fetch_add(map.len() as u64, Ordering::AcqRel);
+        Ok(map)
+    }
+
+    /// Targeted WAL read-pool probe-size lookup for a bounded set of file paths
+    /// (`< 2 KB` RAM & `< 0.5 ms` for single-album `/api/album` or playlist catalog queries;
+    /// reads ZERO `meta_json` columns).
+    pub fn load_probe_file_sizes_for_paths(&self, paths: &[String]) -> AppResult<HashMap<String, u64>> {
+        if paths.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut unique: Vec<String> = Vec::with_capacity(paths.len() * 2);
+        let mut seen: HashSet<String> = HashSet::with_capacity(paths.len() * 2);
+        for raw in paths {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if seen.insert(trimmed.to_string()) {
+                unique.push(trimmed.to_string());
+            }
+            let norm = Self::normalize_probe_cache_key_str(trimmed);
+            if !norm.is_empty() && seen.insert(norm.clone()) {
+                unique.push(norm);
+            }
+            let slash_low = trimmed.replace('\\', "/").to_ascii_lowercase();
+            if !slash_low.is_empty() && seen.insert(slash_low.clone()) {
+                unique.push(slash_low);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let conn = self.read_lock()?;
+        let mut map = HashMap::with_capacity(unique.len() * 2);
+        for chunk in unique.chunks(TRACK_ID_BATCH_CHUNK) {
+            let mut placeholders = String::with_capacity(chunk.len() * 5);
+            for idx in 1..=chunk.len() {
+                if idx > 1 {
+                    placeholders.push_str(", ");
+                }
+                placeholders.push('?');
+                placeholders.push_str(&idx.to_string());
+            }
+            let sql = format!(
+                "SELECT file_path, size_bytes
+                 FROM local_file_probe_cache
+                 WHERE file_path IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let param_refs: Vec<&dyn rusqlite::ToSql> = chunk
+                .iter()
+                .map(|p| p as &dyn rusqlite::ToSql)
+                .collect();
+            let rows = stmt.query_map(param_refs.as_slice(), |row| {
+                let fp: String = row.get(0)?;
+                let sz: i64 = row.get(1)?;
+                Ok((fp, sz.max(0) as u64))
+            })?;
+            for row in rows {
+                let (fp, sz) = row?;
+                let norm = fp.replace('\\', "/").to_ascii_lowercase();
+                map.insert(fp, sz);
+                map.entry(norm).or_insert(sz);
+            }
+        }
+        Ok(map)
+    }
+
+    /// Targeted WAL read-pool probe-cache lookup loading full `(size_bytes, modified_at, meta_json)`
+    /// strictly for the specified file paths (used by incremental scanner ONLY for cache-miss dirs).
+    pub fn load_local_probe_cache_for_paths(
+        &self,
+        paths: &[String],
+    ) -> AppResult<HashMap<String, (u64, i64, String)>> {
+        if paths.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut unique: Vec<String> = Vec::with_capacity(paths.len() * 2);
+        let mut seen: HashSet<String> = HashSet::with_capacity(paths.len() * 2);
+        for raw in paths {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if seen.insert(trimmed.to_string()) {
+                unique.push(trimmed.to_string());
+            }
+            let norm = Self::normalize_probe_cache_key_str(trimmed);
+            if !norm.is_empty() && seen.insert(norm.clone()) {
+                unique.push(norm);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let conn = self.read_lock()?;
+        let mut map = HashMap::with_capacity(unique.len());
+        let mut loaded_rows: u64 = 0;
+        for chunk in unique.chunks(TRACK_ID_BATCH_CHUNK) {
+            let mut placeholders = String::with_capacity(chunk.len() * 5);
+            for idx in 1..=chunk.len() {
+                if idx > 1 {
+                    placeholders.push_str(", ");
+                }
+                placeholders.push('?');
+                placeholders.push_str(&idx.to_string());
+            }
+            let sql = format!(
+                "SELECT file_path, size_bytes, modified_at, meta_json
+                 FROM local_file_probe_cache
+                 WHERE file_path IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let param_refs: Vec<&dyn rusqlite::ToSql> = chunk
+                .iter()
+                .map(|p| p as &dyn rusqlite::ToSql)
+                .collect();
+            let rows = stmt.query_map(param_refs.as_slice(), |row| {
+                let file_path: String = row.get(0)?;
+                let size_bytes: i64 = row.get(1)?;
+                let modified_at: i64 = row.get(2)?;
+                let meta_json: String = row.get(3)?;
+                Ok((file_path, (size_bytes.max(0) as u64, modified_at, meta_json)))
+            })?;
+            for row in rows {
+                let (file_path, entry) = row?;
+                loaded_rows = loaded_rows.saturating_add(1);
+                map.insert(file_path, entry);
+            }
+        }
+        if loaded_rows > 0 {
+            self.probe_cache_rows_loaded
+                .fetch_add(loaded_rows, Ordering::AcqRel);
+        }
         Ok(map)
     }
 
     /// Lightweight two-column probe-size map (`file_path -> size_bytes`) skipping 20,000+ bulky
-    /// `meta_json` allocations during LAN manifest generation. Inserts both exact and normalized
-    /// forward-slash lowercase lookup keys so Windows/Android paths resolve in O(1) without `stat()`.
+    /// `meta_json` allocations during LAN manifest & full-dedup scans. Inserts both exact and
+    /// normalized forward-slash lowercase lookup keys so Windows/Android paths resolve in O(1).
     pub fn load_probe_file_sizes_map(&self) -> AppResult<HashMap<String, u64>> {
         let conn = self.read_lock()?;
         let mut stmt = conn.prepare(
@@ -7507,7 +8025,7 @@ impl Database {
         let mut clauses: Vec<String> = Vec::with_capacity(specs.len());
         Self::append_prefix_range_predicates("file_path", &specs, &mut bind_params, &mut clauses);
 
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let sql = format!(
             "SELECT file_path, size_bytes, modified_at, meta_json
              FROM local_file_probe_cache
@@ -7536,6 +8054,10 @@ impl Database {
         for row in rows {
             let probe = row?;
             map.insert(probe.file_path.clone(), probe);
+        }
+        if !map.is_empty() {
+            self.probe_cache_rows_loaded
+                .fetch_add(map.len() as u64, Ordering::AcqRel);
         }
         Ok(map)
     }
@@ -8339,7 +8861,7 @@ impl Database {
         } else {
             limit.min(MAX_PAGE_LIMIT as usize)
         };
-        let conn = self.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, track_key, file_path, cue_path, title, artist, album_title,
@@ -8386,7 +8908,7 @@ impl Database {
         } else {
             limit.min(MAX_PAGE_LIMIT as usize)
         };
-        let conn = self.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
                 "SELECT track_key, file_path, cue_path, title, artist, album_title,

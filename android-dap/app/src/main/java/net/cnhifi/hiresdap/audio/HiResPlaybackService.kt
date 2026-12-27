@@ -208,6 +208,10 @@ class HiResPlaybackService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
 
     private val transferLockStateLock = Any()
+    private val commandWakeLockGuard = Any()
+    private var activeCommandWakeCount: Int = 0
+    private val playbackStateMutex = Mutex()
+    private val playbackStateSeq = AtomicLong(0L)
     private val activeDownloadTaskIds = ConcurrentHashMap.newKeySet<String>()
     private val manualDownloadRefCount = AtomicInteger(0)
     private val manualLanSyncRefCount = AtomicInteger(0)
@@ -752,7 +756,7 @@ class HiResPlaybackService : Service() {
         unregisterAudioRouteCallback()
         unregisterNoisyReceiver()
         releaseWakeLock()
-        releaseCommandWakeLock()
+        forceReleaseCommandWakeLock()
         releaseTransferLocks()
 
         serviceScope.cancel()
@@ -952,8 +956,12 @@ class HiResPlaybackService : Service() {
 
         playbackStateUnsubscribe = NativeBridge.subscribeTopic("playback:state") { payloadJson ->
             val snap = parsePlaybackStateSnapshot(payloadJson) ?: return@subscribeTopic
+            val seq = playbackStateSeq.incrementAndGet()
             serviceScope.launch {
-                handleAutonomousPlaybackState(snap)
+                playbackStateMutex.withLock {
+                    if (seq != playbackStateSeq.get()) return@withLock
+                    handleAutonomousPlaybackState(snap, seq)
+                }
             }
         }
 
@@ -1075,7 +1083,7 @@ class HiResPlaybackService : Service() {
         lastNativeIsPlaying = false
         mainHandler.removeCallbacks(pauseIdleStandbyRunnable)
         releaseWakeLock()
-        releaseCommandWakeLock()
+        forceReleaseCommandWakeLock()
         savePlaybackSessionAsync()
 
         if (::directAudioEngine.isInitialized) {
@@ -1279,7 +1287,12 @@ class HiResPlaybackService : Service() {
                 if (stateObj != null) {
                     val snap = parsePlaybackStateObject(stateObj)
                     if (snap.hasActiveTrack || snap.isPlaying) {
-                        handleAutonomousPlaybackState(snap)
+                        val seq = playbackStateSeq.incrementAndGet()
+                        playbackStateMutex.withLock {
+                            if (seq == playbackStateSeq.get()) {
+                                handleAutonomousPlaybackState(snap, seq)
+                            }
+                        }
                     }
                 }
             }
@@ -1352,7 +1365,10 @@ class HiResPlaybackService : Service() {
         }
     }
 
-    private suspend fun handleAutonomousPlaybackState(snap: ServicePlaybackStateSnapshot) {
+    private suspend fun handleAutonomousPlaybackState(
+        snap: ServicePlaybackStateSnapshot,
+        seq: Long,
+    ) {
         if (snap.isPlaying && isWithinUnplugSafetyFreezeWindow()) {
             Log.i(TAG, "Ignoring stale in-flight isPlaying=true state during unplug safety freeze window")
             if (::directAudioEngine.isInitialized) {
@@ -1473,6 +1489,7 @@ class HiResPlaybackService : Service() {
             mediaSessionStateGen.incrementAndGet()
             pendingProgressReanchor.set(null)
             runOnMainThread {
+                if (seq != playbackStateSeq.get()) return@runOnMainThread
                 mainHandler.removeCallbacks(pauseIdleStandbyRunnable)
                 updateWakeLock(false)
                 if (::directAudioEngine.isInitialized) {
@@ -1509,6 +1526,7 @@ class HiResPlaybackService : Service() {
         lastResolvedRealAlbum = realAlbum
 
         val artwork = resolveNotificationArtwork(snap.coverKey)
+        if (seq != playbackStateSeq.get()) return
         val rawPosMs = (snap.positionSecs * 1000.0).roundToLong().coerceAtLeast(0L)
         val durationMs = (snap.durationSecs * 1000.0).roundToLong().coerceAtLeast(0L)
         val effectivePosMs = reconcilePositionWithRecentSeek(rawPosMs, snap.isPlaying)
@@ -1528,6 +1546,7 @@ class HiResPlaybackService : Service() {
         )
         pendingMeta = builtMeta
         runOnMainThread {
+            if (seq != playbackStateSeq.get()) return@runOnMainThread
             applyMetaAndNotification(builtMeta, promoteForeground = builtMeta.isPlaying)
         }
     }
@@ -2264,12 +2283,12 @@ class HiResPlaybackService : Service() {
     }
 
     private fun executeNativeCommandWithWakeGuard(block: () -> Unit) {
-        acquireTransientCommandWakeLock()
+        acquireCommandExecutorWakeLock()
         commandExecutor.execute {
             try {
                 block()
             } finally {
-                releaseCommandWakeLock()
+                releaseCommandExecutorWakeLock()
             }
         }
     }
@@ -2652,16 +2671,45 @@ class HiResPlaybackService : Service() {
 
     private fun acquireTransientCommandWakeLock() {
         val lock = commandWakeLock ?: return
-        runCatching {
-            lock.acquire(COMMAND_WAKELOCK_TIMEOUT_MS)
+        synchronized(commandWakeLockGuard) {
+            runCatching {
+                lock.acquire(COMMAND_WAKELOCK_TIMEOUT_MS)
+            }
         }
     }
 
-    private fun releaseCommandWakeLock() {
+    private fun acquireCommandExecutorWakeLock() {
         val lock = commandWakeLock ?: return
-        runCatching {
-            if (lock.isHeld) {
-                lock.release()
+        synchronized(commandWakeLockGuard) {
+            activeCommandWakeCount += 1
+            runCatching {
+                lock.acquire(COMMAND_WAKELOCK_TIMEOUT_MS)
+            }
+        }
+    }
+
+    private fun releaseCommandExecutorWakeLock() {
+        val lock = commandWakeLock ?: return
+        synchronized(commandWakeLockGuard) {
+            activeCommandWakeCount = (activeCommandWakeCount - 1).coerceAtLeast(0)
+            if (activeCommandWakeCount == 0) {
+                runCatching {
+                    if (lock.isHeld) {
+                        lock.release()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun forceReleaseCommandWakeLock() {
+        val lock = commandWakeLock ?: return
+        synchronized(commandWakeLockGuard) {
+            activeCommandWakeCount = 0
+            runCatching {
+                if (lock.isHeld) {
+                    lock.release()
+                }
             }
         }
     }
@@ -2685,12 +2733,12 @@ class HiResPlaybackService : Service() {
             // Keep WakeLocks released (0% CPU drain), but preserve AudioFocusRequest registration
             // so Android delivers AUDIOFOCUS_GAIN when the interruption ends, and re-check later.
             releaseWakeLock()
-            releaseCommandWakeLock()
+            forceReleaseCommandWakeLock()
             schedulePauseIdleStandby()
             return
         }
         releaseWakeLock()
-        releaseCommandWakeLock()
+        forceReleaseCommandWakeLock()
         savePlaybackSessionAsync()
 
         if (::directAudioEngine.isInitialized) {
@@ -2884,7 +2932,7 @@ class HiResPlaybackService : Service() {
         mainHandler.removeCallbacks(coldMediaButtonGuardRunnable)
         resumeOnTransientFocusGain.set(false)
         releaseWakeLock()
-        releaseCommandWakeLock()
+        forceReleaseCommandWakeLock()
         if (::directAudioEngine.isInitialized) {
             directAudioEngine.stopStream()
         }

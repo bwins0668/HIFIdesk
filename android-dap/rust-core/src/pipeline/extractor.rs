@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use encoding_rs::{GB18030, SHIFT_JIS};
-use once_cell::sync::Lazy;
+use crate::SafeRegex;
 use regex::Regex;
 use tracing::{debug, info, warn};
 use walkdir::WalkDir;
@@ -254,16 +254,16 @@ pub const AUDIO_EXTENSIONS: &[&str] = &[
 /// as disguised music archives when scanning magic bytes.
 const IGNORED_ZIP_CONTAINER_EXTS: &[&str] = &["docx", "xlsx", "pptx", "epub", "odt", "jar", "apk"];
 
-static PART_RAR_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)^(?P<stem>.+)\.part(?P<num>\d+)\.rar$").unwrap());
-static LEGACY_RAR_PART_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)^(?P<stem>.+)\.r(?P<num>\d{2,3})$").unwrap());
-static NUMBERED_SPLIT_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)^(?P<stem>.+)\.(?P<num>\d{3})$").unwrap());
-static ZIP_SPLIT_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)^(?P<stem>.+)\.z(?P<num>\d{2,3})$").unwrap());
-static PROGRESS_PCT_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:^|\s)(\d{1,3})%").unwrap());
-static DRIVE_PREFIX_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[A-Za-z]:").unwrap());
+static PART_RAR_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?i)^(?P<stem>.+)\.part(?P<num>\d+)\.rar$").ok());
+static LEGACY_RAR_PART_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?i)^(?P<stem>.+)\.r(?P<num>\d{2,3})$").ok());
+static NUMBERED_SPLIT_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?i)^(?P<stem>.+)\.(?P<num>\d{3})$").ok());
+static ZIP_SPLIT_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?i)^(?P<stem>.+)\.z(?P<num>\d{2,3})$").ok());
+static PROGRESS_PCT_RE: SafeRegex = SafeRegex::new(|| Regex::new(r"(?:^|\s)(\d{1,3})%").ok());
+static DRIVE_PREFIX_RE: SafeRegex = SafeRegex::new(|| Regex::new(r"^[A-Za-z]:").ok());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveKind {
@@ -2590,9 +2590,9 @@ const FILTERABLE_TRACK_EXTENSIONS: &[&str] = &[
     "aac",
 ];
 
-static LEADING_TRACK_NO_RE: Lazy<Regex> = Lazy::new(|| {
+static LEADING_TRACK_NO_RE: SafeRegex = SafeRegex::new(|| {
     Regex::new(r"(?i)^\s*(?:(?:cd|disc)\s*\d+\s*[-_.\s]*)?(?:track\s*)?(\d{1,3})\s*[-_.、)）\s]+")
-        .unwrap()
+        .ok()
 });
 
 fn is_filterable_track_file(path: &Path) -> bool {

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
-use once_cell::sync::Lazy;
+use crate::SafeRegex;
 use regex::Regex;
 use scraper::{CaseSensitivity, ElementRef, Html, Node, Selector};
 use url::Url;
@@ -17,52 +17,52 @@ use crate::site::SiteRules;
 pub const FALLBACK_NEXT_CURSOR_SELECTOR: &str =
     "p.more > a, div.nextbutton.more > a, div.nextbutton > a, .more > a[href*='nextid='], a[href*='nextid='][href*='sig=']";
 
-static MATCH_SQUARE_BRACKET_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)[\[【][^\]】]*[\]】]").unwrap());
-static MATCH_PAREN_NOISE_RE: Lazy<Regex> = Lazy::new(|| {
+static MATCH_SQUARE_BRACKET_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?i)[\[【][^\]】]*[\]】]").ok());
+static MATCH_PAREN_NOISE_RE: SafeRegex = SafeRegex::new(|| {
     Regex::new(
         r"(?i)[\(（][^)）]*(?:flac|wav|dsd\d*|dsf|dff|mqa|mqcd|sacd|iso|xrcd\d*|uhqcd|hqcd|shm-?(?:cd|sacd)|blu-?spec|bscd\d*|k2hd|hi-?res|hires|alac|ape|aiff|wv|wavpack|mp3|aac|ogg|opus|bit|khz|mhz|(?:16|24|32)\s*[/\-]\s*(?:44(?:\.1)?|48|88(?:\.2)?|96|176(?:\.4)?|192|352(?:\.8)?|384)|remaster\w*|deluxe|edition|version|limited|anniversary|mono|stereo|vinyl|5\.1\s*ch|dolby|atmos|(?:cd|disc|lp)\s*\d+|[1-9]cd|母带|无损|分轨|整轨|抓轨|自抓|原盘|镜像|头版|首版|日版|港版|台版|德版|欧版|美版|韩版|引进版|黑胶|杜比|\b(?:19|20)\d{2}\b)[^)）]*[\)）]",
     )
-    .unwrap()
+    .ok()
 });
-static MATCH_FORMAT_TOKENS_RE: Lazy<Regex> = Lazy::new(|| {
+static MATCH_FORMAT_TOKENS_RE: SafeRegex = SafeRegex::new(|| {
     Regex::new(
         r"(?i)(?:^|[\s_\-/|·])(?:flac|wav|alac|ape|aiff|wv|wavpack|mqa|mqcd|sacd|iso|dsf|dff|xrcd\d*|uhqcd|hqcd|shm-?(?:cd|sacd)|bscd\d*|k2hd|hi-?res|hires|5\.1\s*ch|dolby\s*atmos|dsd\s*(?:64|128|256|512|1024)?|(?:16|24|32)\s*bit(?:\s*[/\-_]\s*\d+(?:\.\d+)?\s*k?hz)?|\d+(?:\.\d+)?\s*(?:khz|mhz)(?:\s*[/\-_]\s*(?:16|24|32)\s*bit)?|(?:16|24|32)\s*[/\-]\s*(?:44(?:\.1)?|48|88(?:\.2)?|96|176(?:\.4)?|192|352(?:\.8)?|384)(?:\s*k?hz)?|(?:super\s+)?deluxe\s*(?:edition|version)?|(?:special|limited|anniversary|expanded|collector'?s?)\s*(?:edition|version)|remastered|remaster|reissue)(?:$|[\s_\-/|·])",
     )
-    .unwrap()
+    .ok()
 });
-static SPEC_DSD_MULT_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)dsd\s*(64|128|256|512|1024)").unwrap());
-static SPEC_DSD_MHZ_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*mhz").unwrap());
-static SPEC_BIT_DEPTH_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(?:^|[^\d])(16|24|32)\s*bit(?:$|[^a-zA-Z])").unwrap());
-static SPEC_KHZ_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(?:^|[^\d.])(\d+(?:\.\d+)?)\s*khz(?:$|[^a-zA-Z])").unwrap());
-static SPEC_SLASH_PCM_RE: Lazy<Regex> = Lazy::new(|| {
+static SPEC_DSD_MULT_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?i)dsd\s*(64|128|256|512|1024)").ok());
+static SPEC_DSD_MHZ_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*mhz").ok());
+static SPEC_BIT_DEPTH_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?i)(?:^|[^\d])(16|24|32)\s*bit(?:$|[^a-zA-Z])").ok());
+static SPEC_KHZ_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?i)(?:^|[^\d.])(\d+(?:\.\d+)?)\s*khz(?:$|[^a-zA-Z])").ok());
+static SPEC_SLASH_PCM_RE: SafeRegex = SafeRegex::new(|| {
     Regex::new(
         r"(?i)(?:^|[^\d.])(16|24|32)\s*[/\-]\s*(44(?:\.1)?|48|88(?:\.2)?|96|176(?:\.4)?|192|352(?:\.8)?|384|705(?:\.6)?|768)(?:$|[^\d.])",
     )
-    .unwrap()
+    .ok()
 });
-static SPEC_REV_SLASH_PCM_RE: Lazy<Regex> = Lazy::new(|| {
+static SPEC_REV_SLASH_PCM_RE: SafeRegex = SafeRegex::new(|| {
     Regex::new(
         r"(?i)(?:^|[^\d.])(44(?:\.1)?|48|88(?:\.2)?|96|176(?:\.4)?|192|352(?:\.8)?|384|705(?:\.6)?|768)\s*[/\-]\s*(16|24|32)(?:$|[^\d.])",
     )
-    .unwrap()
+    .ok()
 });
-static BOOK_TITLE_WITH_PREFIX_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^([^《「『]{1,40}?)\s*(?:[-–—:：/|]\s*)?[《「『]([^》」』]+)[》」』]$").unwrap()
+static BOOK_TITLE_WITH_PREFIX_RE: SafeRegex = SafeRegex::new(|| {
+    Regex::new(r"^([^《「『]{1,40}?)\s*(?:[-–—:：/|]\s*)?[《「『]([^》」』]+)[》」』]$").ok()
 });
-static BOOK_TITLE_INNER_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"[《「『]([^》」』]+)[》」』]").unwrap());
-static TRAILING_COMMA_JSON_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r",\s*([\]}])").unwrap());
-static UNZIP_PASSWORD_ENHANCED_RE: Lazy<Regex> = Lazy::new(|| {
+static BOOK_TITLE_INNER_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"[《「『]([^》」』]+)[》」』]").ok());
+static TRAILING_COMMA_JSON_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r",\s*([\]}])").ok());
+static UNZIP_PASSWORD_ENHANCED_RE: SafeRegex = SafeRegex::new(|| {
     Regex::new(
         r"(?i)(?:解压缩?密码|解压码|压缩包?密码|archive\s*password)(?:\s*(?:为|是))?\s*[：:=】\]]*\s*([^\s<。，,；;）)】\]》]+)",
     )
-    .unwrap()
+    .ok()
 });
 
 /// Returns true if the final URL or HTML clearly represents a login redirect / auth gate.
@@ -2387,15 +2387,131 @@ fn infer_title_from_audio_url(url: &str) -> Option<String> {
     Some(stem.to_string())
 }
 
-fn unescape_js_str(raw: &str) -> String {
-    raw.replace(r"\/", "/")
-        .replace(r"\u002f", "/")
-        .replace(r"\u002F", "/")
-        .replace(r"\u0026", "&")
-        .replace(r#"\""#, "\"")
-        .replace(r"\'", "'")
-        .trim()
-        .to_string()
+fn parse_hex_u16(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() != 4 {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in bytes {
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as u16,
+            b'a'..=b'f' => (b - b'a' + 10) as u16,
+            b'A'..=b'F' => (b - b'A' + 10) as u16,
+            _ => return None,
+        };
+        val = (val << 4) | digit;
+    }
+    Some(val)
+}
+
+fn parse_hex_u8(bytes: &[u8]) -> Option<u8> {
+    if bytes.len() != 2 {
+        return None;
+    }
+    let mut val = 0u8;
+    for &b in bytes {
+        let digit = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        val = (val << 4) | digit;
+    }
+    Some(val)
+}
+
+/// Spec-compliant single-pass JS string unescaper supporting general `\uXXXX` (including CJK,
+/// signed URL punctuation `\u003f`/`\u003d`, and UTF-16 high+low surrogate pairs), `\xHH`,
+/// and standard escapes (`\/`, `\"`, `\'`, `\\`, `\n`, `\r`, `\t`).
+pub(crate) fn unescape_js_str(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'/' => {
+                    out.push('/');
+                    i += 2;
+                    continue;
+                }
+                b'"' => {
+                    out.push('"');
+                    i += 2;
+                    continue;
+                }
+                b'\'' => {
+                    out.push('\'');
+                    i += 2;
+                    continue;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    i += 2;
+                    continue;
+                }
+                b'n' => {
+                    out.push('\n');
+                    i += 2;
+                    continue;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 2;
+                    continue;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 2;
+                    continue;
+                }
+                b'x' if i + 4 <= bytes.len() => {
+                    if let Some(code) = parse_hex_u8(&bytes[i + 2..i + 4]) {
+                        out.push(code as char);
+                        i += 4;
+                        continue;
+                    }
+                }
+                b'u' if i + 6 <= bytes.len() => {
+                    if let Some(u1) = parse_hex_u16(&bytes[i + 2..i + 6]) {
+                        // Combine UTF-16 high + low surrogate pair (`\uD800..\uDBFF` + `\uDC00..\uDFFF`)
+                        if (0xD800..=0xDBFF).contains(&u1)
+                            && i + 12 <= bytes.len()
+                            && bytes[i + 6] == b'\\'
+                            && bytes[i + 7] == b'u'
+                        {
+                            if let Some(u2) = parse_hex_u16(&bytes[i + 8..i + 12]) {
+                                if (0xDC00..=0xDFFF).contains(&u2) {
+                                    let cp = 0x10000u32
+                                        + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                                    if let Some(ch) = char::from_u32(cp) {
+                                        out.push(ch);
+                                        i += 12;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(ch) = char::from_u32(u1 as u32) {
+                            out.push(ch);
+                            i += 6;
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Advance cleanly by one UTF-8 scalar value from `raw[i..]`
+        if let Some(ch) = raw[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out.trim().to_string()
 }
 
 /// Resilient parser for `script#album-audio` supporting APlayer JSON arrays, single objects,
@@ -2423,28 +2539,28 @@ fn parse_lenient_js_audition_objects(
     resolved_default_cover: Option<&str>,
     rules: &SiteRules,
 ) -> Vec<AuditionTrack> {
-    static OBJ_BLOCK_RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?is)\{[^{}]{1,1200}\}").unwrap());
-    static FIELD_URL_RE: Lazy<Regex> = Lazy::new(|| {
+    static OBJ_BLOCK_RE: SafeRegex =
+        SafeRegex::new(|| Regex::new(r"(?is)\{[^{}]{1,1200}\}").ok());
+    static FIELD_URL_RE: SafeRegex = SafeRegex::new(|| {
         Regex::new(r#"(?is)(?:^|[,{\s])['"]?(?:url|src|audio|mp3|file)['"]?\s*:\s*(?:"([^"]+)"|'([^']+)')"#)
-            .unwrap()
+            .ok()
     });
-    static FIELD_TITLE_RE: Lazy<Regex> = Lazy::new(|| {
+    static FIELD_TITLE_RE: SafeRegex = SafeRegex::new(|| {
         Regex::new(r#"(?is)(?:^|[,{\s])['"]?(?:title|name|song)['"]?\s*:\s*(?:"([^"]+)"|'([^']+)')"#)
-            .unwrap()
+            .ok()
     });
-    static FIELD_ARTIST_RE: Lazy<Regex> = Lazy::new(|| {
+    static FIELD_ARTIST_RE: SafeRegex = SafeRegex::new(|| {
         Regex::new(r#"(?is)(?:^|[,{\s])['"]?(?:artist|author|singer)['"]?\s*:\s*(?:"([^"]+)"|'([^']+)')"#)
-            .unwrap()
+            .ok()
     });
-    static FIELD_COVER_RE: Lazy<Regex> = Lazy::new(|| {
+    static FIELD_COVER_RE: SafeRegex = SafeRegex::new(|| {
         Regex::new(
             r#"(?is)(?:^|[,{\s])['"]?(?:cover|pic|coverUrl|cover_url|poster)['"]?\s*:\s*(?:"([^"]+)"|'([^']+)')"#,
         )
-        .unwrap()
+        .ok()
     });
 
-    let pick_cap = |re: &Regex, block: &str| -> Option<String> {
+    let pick_cap = |re: &SafeRegex, block: &str| -> Option<String> {
         let caps = re.captures(block)?;
         caps.get(1)
             .or_else(|| caps.get(2))

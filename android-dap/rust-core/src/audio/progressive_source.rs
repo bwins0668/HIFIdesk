@@ -1045,7 +1045,9 @@ impl ProgressiveFileReader {
         if self.file.is_none() {
             self.file = Some(self.state.open_readable_file()?);
         }
-        Ok(self.file.as_ref().unwrap())
+        self.file
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "staging file handle unavailable"))
     }
 
     fn wait_for_available_bytes(&mut self, offset: u64) -> io::Result<u64> {

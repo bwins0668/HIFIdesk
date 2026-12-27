@@ -2176,29 +2176,60 @@ class AppViewModel(
         }
     }
 
+    fun openPasswordPromptById(taskId: String) {
+        val task = _downloadsState.value.tasks.firstOrNull { it.id == taskId } ?: return
+        openPasswordPrompt(task)
+    }
+
+    fun viewCompletedDownloadById(taskId: String) {
+        val task = _downloadsState.value.tasks.firstOrNull { it.id == taskId } ?: return
+        viewCompletedDownloadInLibrary(task)
+    }
+
+    private suspend fun resolveMatchedDigestsForTask(task: DownloadTask): List<OwnedAlbumDigest> {
+        var matched = withContext(Dispatchers.Default) {
+            OwnedAlbumLookupIndex.fromDigests(_ownedAlbumDigests.value).matchDigestsForTask(task)
+        }
+        if (matched.isEmpty()) {
+            refreshOwnedAlbumDigestsSuspend()
+            matched = withContext(Dispatchers.Default) {
+                OwnedAlbumLookupIndex.fromDigests(_ownedAlbumDigests.value).matchDigestsForTask(task)
+            }
+        }
+        return matched
+    }
+
+    private suspend fun fetchAlbumBriefOrFallback(digest: OwnedAlbumDigest): LocalAlbum {
+        val lib = _libraryState.value
+        lib.pagedAlbums.firstOrNull { it.id == digest.albumId }?.let { return it }
+        lib.albums.firstOrNull { it.id == digest.albumId }?.let { return it }
+        lib.folderAlbums.firstOrNull { it.id == digest.albumId }?.let { return it }
+
+        val brief = invokeParsed(
+            NativeCommands.LIBRARY_GET_ALBUM_BRIEF,
+            JSONObject().put("albumId", digest.albumId),
+        ) { elem ->
+            val obj = DapJson.asJsonObject(elem)
+            if (obj.optString("id", "").isNotBlank()) DapJson.parseLocalAlbum(obj) else null
+        }.getOrNull()
+        return brief ?: digest.toFallbackLocalAlbum()
+    }
+
     fun playCompletedDownloadTask(task: DownloadTask) {
         scope.launch {
-            var matched = withContext(Dispatchers.Default) {
-                val pool = (_libraryState.value.pagedAlbums + _libraryState.value.albums).distinctBy { it.id }
-                resolveMatchedAlbumsForTask(task, pool)
-            }
-            if (matched.isEmpty()) {
-                refreshAlbumsSuspend()
-                matched = withContext(Dispatchers.Default) {
-                    resolveMatchedAlbumsForTask(task, _libraryState.value.albums)
-                }
-            }
+            val matchedDigests = resolveMatchedDigestsForTask(task)
 
-            if (matched.size == 1) {
-                playAlbum(matched.first().id)
-                pushToast("正在源码直通播放: ${matched.first().title}", ToastTone.SUCCESS)
+            if (matchedDigests.size == 1) {
+                val first = matchedDigests.first()
+                playAlbum(first.albumId)
+                pushToast("正在源码直通播放: ${first.title}", ToastTone.SUCCESS)
                 return@launch
             }
 
-            if (matched.size > 1) {
+            if (matchedDigests.size > 1) {
                 val allTracks = ArrayList<LocalTrack>()
-                for (alb in matched) {
-                    invokeParsed(NativeCommands.LIBRARY_LIST_ALBUM_TRACKS, JSONObject().put("albumId", alb.id)) { elem ->
+                for (digest in matchedDigests) {
+                    invokeParsed(NativeCommands.LIBRARY_LIST_ALBUM_TRACKS, JSONObject().put("albumId", digest.albumId)) { elem ->
                         DapJson.parseLocalTrackListElement(elem)
                     }.onSuccess { tracks ->
                         allTracks.addAll(tracks)
@@ -2206,7 +2237,7 @@ class AppViewModel(
                 }
                 if (allTracks.isNotEmpty()) {
                     playTrack(allTracks.first(), allTracks)
-                    pushToast("正在连播多碟专辑 (${matched.size}CD · ${allTracks.size} 首)", ToastTone.SUCCESS)
+                    pushToast("正在连播多碟专辑 (${matchedDigests.size}CD · ${allTracks.size} 首)", ToastTone.SUCCESS)
                     return@launch
                 }
             }
@@ -2217,7 +2248,7 @@ class AppViewModel(
                     DapJson.parsePlaybackMeta(DapJson.asJsonObject(elem))
                 }.onSuccess { meta ->
                     applyPlaybackMeta(meta)
-                    refreshAlbums()
+                    refreshOwnedAlbumDigests()
                     pushToast("正在源码直通播放: ${task.albumTitle}", ToastTone.SUCCESS)
                 }.onFailure { err ->
                     pushToast(err.message ?: "未找到已落盘的音频文件", ToastTone.ERROR)
@@ -2230,17 +2261,8 @@ class AppViewModel(
 
     fun viewCompletedDownloadInLibrary(task: DownloadTask) {
         scope.launch {
-            var matched = withContext(Dispatchers.Default) {
-                val pool = (_libraryState.value.pagedAlbums + _libraryState.value.albums).distinctBy { it.id }
-                resolveMatchedAlbumsForTask(task, pool)
-            }
-            if (matched.isEmpty()) {
-                refreshAlbumsSuspend()
-                matched = withContext(Dispatchers.Default) {
-                    resolveMatchedAlbumsForTask(task, _libraryState.value.albums)
-                }
-            }
-            val targetAlbum = matched.firstOrNull()
+            val matchedDigests = resolveMatchedDigestsForTask(task)
+            val targetAlbum = matchedDigests.firstOrNull()?.let { fetchAlbumBriefOrFallback(it) }
             val originTab = _activeTab.value
             val prevLibSubTab = _libraryState.value.subTab
             val prevLibAlbum = _libraryState.value.selectedAlbum
@@ -9571,16 +9593,7 @@ class AppViewModel(
         albums.firstOrNull { matches(it.title, it.artist) }?.let { return it }
         folderAlbums.firstOrNull { matches(it.title, it.artist) }?.let { return it }
         val digestMatch = digests.firstOrNull { matches(it.title, it.artist) } ?: return null
-        return LocalAlbum(
-            id = digestMatch.albumId,
-            title = digestMatch.title,
-            artist = digestMatch.artist,
-            formatBadge = digestMatch.formatBadge,
-            sampleRate = digestMatch.sampleRate,
-            bitDepth = digestMatch.bitDepth,
-            workKey = digestMatch.workKey,
-            resTier = digestMatch.resTier,
-        )
+        return digestMatch.toFallbackLocalAlbum()
     }
 
     private fun toOwnedAlbumDigest(
@@ -9588,8 +9601,7 @@ class AppViewModel(
         fallbackSpecScore: Long = 0L,
     ): OwnedAlbumDigest {
         val computedScore = if (album.sampleRate > 0 || album.bitDepth > 0) {
-            val tierRank = computeAlbumSpecRank(album).toLong()
-            tierRank * 1_000_000L + album.sampleRate.toLong() + album.bitDepth.toLong()
+            computeAlignedAlbumSpecScore(album.formatBadge, album.sampleRate, album.bitDepth)
         } else {
             fallbackSpecScore
         }
@@ -9602,7 +9614,10 @@ class AppViewModel(
             sampleRate = album.sampleRate,
             bitDepth = album.bitDepth,
             resTier = album.resTier,
-            specScore = fallbackSpecScore.takeIf { it > 0L } ?: computedScore,
+            specScore = computedScore,
+            folderPath = album.folderPath,
+            coverPath = album.coverPath,
+            trackCount = album.trackCount,
         )
     }
 

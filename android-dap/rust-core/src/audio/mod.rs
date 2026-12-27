@@ -2251,17 +2251,19 @@ impl AudioEngineCoordinator {
                                 .store(DRAIN_CODE_NONE, Ordering::Release);
 
                             let cue_end = slot.cue_end_secs;
-                            let prefill_res = prefill_ring_clamped_to_cue_end(
-                                dec,
-                                &self.inner.ring,
-                                cue_end,
-                                INITIAL_PREFILL_TARGET_BYTES,
-                            );
-                            if let Err(err) = prefill_res {
-                                self.inner.seek_barrier.store(false, Ordering::Release);
-                                return Err(err);
-                            }
-                            let (_prefilled, hit_file_eof, _hit_cue_end) = prefill_res.unwrap();
+                            let (_prefilled, hit_file_eof, _hit_cue_end) =
+                                match prefill_ring_clamped_to_cue_end(
+                                    dec,
+                                    &self.inner.ring,
+                                    cue_end,
+                                    INITIAL_PREFILL_TARGET_BYTES,
+                                ) {
+                                    Ok(tuple) => tuple,
+                                    Err(err) => {
+                                        self.inner.seek_barrier.store(false, Ordering::Release);
+                                        return Err(err);
+                                    }
+                                };
                             if hit_file_eof && cue_end.is_none() {
                                 slot.eos_reached = true;
                                 self.inner.feeder_eos.store(true, Ordering::Release);

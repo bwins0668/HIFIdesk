@@ -1009,9 +1009,11 @@ fn parse_file_directive(rest: &str) -> Option<String> {
     }
     let mut tokens: Vec<&str> = trimmed.split_whitespace().collect();
     if tokens.len() >= 2 {
-        let last = tokens.last().unwrap().to_ascii_uppercase();
-        if matches!(last.as_str(), "WAVE" | "BINARY" | "MP3" | "AIFF" | "MOTOROLA") {
-            tokens.pop();
+        if let Some(last_tok) = tokens.last() {
+            let last = last_tok.to_ascii_uppercase();
+            if matches!(last.as_str(), "WAVE" | "BINARY" | "MP3" | "AIFF" | "MOTOROLA") {
+                tokens.pop();
+            }
         }
     }
     let joined = tokens.join(" ");

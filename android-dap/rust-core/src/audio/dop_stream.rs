@@ -451,7 +451,8 @@ fn parse_dsf_source<R: Read + Seek>(path: &Path, file: &mut R, file_len: u64) ->
     if &dsd_chunk[0..4] != b"DSD " {
         return Err(AppError::InvalidInput("Invalid DSF 'DSD ' magic".into()));
     }
-    let dsd_chunk_size = u64::from_le_bytes(dsd_chunk[4..12].try_into().unwrap());
+    let dsd_chunk_size = crate::read_u64_le(&dsd_chunk, 4)
+        .ok_or_else(|| AppError::InvalidInput("Invalid DSF header length".into()))?;
     if dsd_chunk_size < 28 || dsd_chunk_size >= file_len {
         return Err(AppError::InvalidInput(format!(
             "Invalid DSF chunk size: {}",
@@ -467,7 +468,8 @@ fn parse_dsf_source<R: Read + Seek>(path: &Path, file: &mut R, file_len: u64) ->
             "DSF missing 'fmt ' chunk at expected offset".into(),
         ));
     }
-    let fmt_chunk_size = u64::from_le_bytes(fmt_chunk[4..12].try_into().unwrap());
+    let fmt_chunk_size = crate::read_u64_le(&fmt_chunk, 4)
+        .ok_or_else(|| AppError::InvalidInput("Invalid DSF 'fmt ' header".into()))?;
     if fmt_chunk_size < 52 {
         return Err(AppError::InvalidInput(format!(
             "Invalid DSF 'fmt ' chunk size: {}",
@@ -475,7 +477,8 @@ fn parse_dsf_source<R: Read + Seek>(path: &Path, file: &mut R, file_len: u64) ->
         )));
     }
 
-    let format_id = u32::from_le_bytes(fmt_chunk[16..20].try_into().unwrap());
+    let format_id = crate::read_u32_le(&fmt_chunk, 16)
+        .ok_or_else(|| AppError::InvalidInput("Invalid DSF format_id field".into()))?;
     if format_id != 0 {
         return Err(AppError::InvalidInput(format!(
             "Unsupported DSF format_id {} (only raw DSD format_id 0 is supported)",
@@ -483,7 +486,8 @@ fn parse_dsf_source<R: Read + Seek>(path: &Path, file: &mut R, file_len: u64) ->
         )));
     }
 
-    let channels_u32 = u32::from_le_bytes(fmt_chunk[24..28].try_into().unwrap());
+    let channels_u32 = crate::read_u32_le(&fmt_chunk, 24)
+        .ok_or_else(|| AppError::InvalidInput("Invalid DSF channel count field".into()))?;
     if channels_u32 == 0 || channels_u32 > MAX_CHANNELS as u32 {
         return Err(AppError::InvalidInput(format!(
             "Invalid DSF channel count: {}",
@@ -492,7 +496,8 @@ fn parse_dsf_source<R: Read + Seek>(path: &Path, file: &mut R, file_len: u64) ->
     }
     let channels = channels_u32 as u16;
 
-    let dsd_sample_rate = u32::from_le_bytes(fmt_chunk[28..32].try_into().unwrap());
+    let dsd_sample_rate = crate::read_u32_le(&fmt_chunk, 28)
+        .ok_or_else(|| AppError::InvalidInput("Invalid DSF sample rate field".into()))?;
     if !is_supported_dsd_source_rate(dsd_sample_rate) {
         return Err(AppError::InvalidInput(format!(
             "Unsupported DSD sample rate: {} Hz (supported: DSD64/DSD128/DSD256/DSD512)",
@@ -501,7 +506,8 @@ fn parse_dsf_source<R: Read + Seek>(path: &Path, file: &mut R, file_len: u64) ->
     }
     let dop_rate = dop_pcm_sample_rate(dsd_sample_rate).unwrap_or(dsd_sample_rate / 16);
 
-    let bits_per_sample_u32 = u32::from_le_bytes(fmt_chunk[32..36].try_into().unwrap());
+    let bits_per_sample_u32 = crate::read_u32_le(&fmt_chunk, 32)
+        .ok_or_else(|| AppError::InvalidInput("Invalid DSF bits_per_sample field".into()))?;
     let lsb_first = match bits_per_sample_u32 {
         1 => true,
         8 => false,
@@ -513,8 +519,10 @@ fn parse_dsf_source<R: Read + Seek>(path: &Path, file: &mut R, file_len: u64) ->
         }
     };
 
-    let sample_count = u64::from_le_bytes(fmt_chunk[36..44].try_into().unwrap());
-    let block_size_per_channel = u32::from_le_bytes(fmt_chunk[44..48].try_into().unwrap());
+    let sample_count = crate::read_u64_le(&fmt_chunk, 36)
+        .ok_or_else(|| AppError::InvalidInput("Invalid DSF sample_count field".into()))?;
+    let block_size_per_channel = crate::read_u32_le(&fmt_chunk, 44)
+        .ok_or_else(|| AppError::InvalidInput("Invalid DSF block_size field".into()))?;
     if block_size_per_channel == 0 || block_size_per_channel > MAX_DSF_BLOCK_SIZE {
         return Err(AppError::InvalidInput(format!(
             "Invalid DSF block_size_per_channel: {}",
@@ -542,7 +550,8 @@ fn parse_dsf_source<R: Read + Seek>(path: &Path, file: &mut R, file_len: u64) ->
             "DSF missing 'data' chunk after 'fmt '".into(),
         ));
     }
-    let data_chunk_size = u64::from_le_bytes(data_hdr[4..12].try_into().unwrap());
+    let data_chunk_size = crate::read_u64_le(&data_hdr, 4)
+        .ok_or_else(|| AppError::InvalidInput("Invalid DSF 'data' chunk header".into()))?;
     if data_chunk_size < 12 {
         return Err(AppError::InvalidInput(format!(
             "Invalid DSF 'data' chunk size: {}",
@@ -650,7 +659,8 @@ fn parse_dff_source<R: Read + Seek>(path: &Path, file: &mut R, file_len: u64) ->
         )));
     }
 
-    let frm8_size = u64::from_be_bytes(top[4..12].try_into().unwrap());
+    let frm8_size = crate::read_u64_be(&top, 4)
+        .ok_or_else(|| AppError::InvalidInput("Invalid DSDIFF FRM8 header".into()))?;
     let frm8_end = 12u64.saturating_add(frm8_size).min(file_len);
 
     let mut sample_rate: Option<u32> = None;
@@ -665,8 +675,9 @@ fn parse_dff_source<R: Read + Seek>(path: &Path, file: &mut R, file_len: u64) ->
         if read_exact_at(file, pos, &mut ck).is_err() {
             break;
         }
-        let id: [u8; 4] = ck[0..4].try_into().unwrap();
-        let size = u64::from_be_bytes(ck[4..12].try_into().unwrap());
+        let (Some(id), Some(size)) = (crate::read_arr4(&ck, 0), crate::read_u64_be(&ck, 4)) else {
+            break;
+        };
         let data_start = pos + 12;
         let data_end = data_start.saturating_add(size).min(frm8_end);
 
@@ -681,8 +692,11 @@ fn parse_dff_source<R: Read + Seek>(path: &Path, file: &mut R, file_len: u64) ->
                             if read_exact_at(file, sub_pos, &mut sub_ck).is_err() {
                                 break;
                             }
-                            let sub_id: [u8; 4] = sub_ck[0..4].try_into().unwrap();
-                            let sub_sz = u64::from_be_bytes(sub_ck[4..12].try_into().unwrap());
+                            let (Some(sub_id), Some(sub_sz)) =
+                                (crate::read_arr4(&sub_ck, 0), crate::read_u64_be(&sub_ck, 4))
+                            else {
+                                break;
+                            };
                             let sub_data = sub_pos + 12;
 
                             match &sub_id {

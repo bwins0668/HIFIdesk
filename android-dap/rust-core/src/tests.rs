@@ -3483,8 +3483,8 @@ fn v4_enriched_albums_owned_digests_filtered_play_and_semver_updater() {
     assert!(q_ids.contains(&"tr-v4-wav-2".to_string()));
     core.audio.stop();
 
-    // 4. `updater` full 3-part SemVer "3.0.0" .. "15.0.0" formatting & CURRENT_APP_VERSION
-    assert_eq!(CURRENT_APP_VERSION, "15.0.0");
+    // 4. `updater` full 3-part SemVer "3.0.0" .. "16.0.0" formatting & CURRENT_APP_VERSION
+    assert_eq!(CURRENT_APP_VERSION, "16.0.0");
     assert_eq!(format_display_version("3.0.0"), "3.0.0");
     assert_eq!(format_display_version("v3.0"), "3.0.0");
     assert_eq!(format_display_version("dap-v3.0.0"), "3.0.0");
@@ -5742,17 +5742,17 @@ fn v7_static_redline_gate_across_android_dap() {
         "rust-core/Cargo.toml must remain locked at exactly 47 lines"
     );
 
-    // 2. `CURRENT_APP_VERSION == "15.0.0"` & `app/build.gradle.kts` `versionCode == 21` + `versionName == "15.0.0"`
-    assert_eq!(crate::ecosystem::CURRENT_APP_VERSION, "15.0.0");
+    // 2. `CURRENT_APP_VERSION == "16.0.0"` & `app/build.gradle.kts` `versionCode == 22` + `versionName == "16.0.0"`
+    assert_eq!(crate::ecosystem::CURRENT_APP_VERSION, "16.0.0");
     let gradle_kts =
         fs::read_to_string(android_dap_root.join("app").join("build.gradle.kts")).unwrap();
     assert!(
-        gradle_kts.contains("versionCode = 21"),
-        "app/build.gradle.kts must set versionCode = 21"
+        gradle_kts.contains("versionCode = 22"),
+        "app/build.gradle.kts must set versionCode = 22"
     );
     assert!(
-        gradle_kts.contains("versionName = \"15.0.0\""),
-        "app/build.gradle.kts must set versionName = \"15.0.0\""
+        gradle_kts.contains("versionName = \"16.0.0\""),
+        "app/build.gradle.kts must set versionName = \"16.0.0\""
     );
 
     // Helper: strip `//` line comments and `/* ... */` block comments before token scanning
@@ -5891,6 +5891,68 @@ fn v7_static_redline_gate_across_android_dap() {
                     assert!(
                         content.contains(required_endpoint),
                         "lan_web_ui.html must preserve JS endpoint/header `{required_endpoint}`"
+                    );
+                }
+            }
+
+            // 3d. Zero non-test production Rust `.unwrap()` / `.expect(` panic sites across `rust-core/src`
+            if ext == "rs" && path.starts_with(&rust_src_root) && file_name != "tests.rs" {
+                let mut in_test_block = false;
+                let mut test_brace_depth: i32 = 0;
+                let mut pending_cfg_test = false;
+                for (line_idx, raw_line) in content.lines().enumerate() {
+                    let trimmed = raw_line.trim();
+                    if trimmed.starts_with("#[cfg(test)]") {
+                        pending_cfg_test = true;
+                        continue;
+                    }
+                    if pending_cfg_test && !in_test_block {
+                        let opens = raw_line.matches('{').count() as i32;
+                        let closes = raw_line.matches('}').count() as i32;
+                        if trimmed.starts_with("mod ")
+                            || trimmed.starts_with("fn ")
+                            || trimmed.starts_with("pub ")
+                            || trimmed.starts_with("impl ")
+                            || trimmed.starts_with("struct ")
+                            || opens > 0
+                        {
+                            in_test_block = true;
+                            pending_cfg_test = false;
+                            test_brace_depth = opens - closes;
+                            if test_brace_depth <= 0 && opens > 0 {
+                                in_test_block = false;
+                                test_brace_depth = 0;
+                            }
+                            continue;
+                        } else if trimmed.is_empty()
+                            || trimmed.starts_with("#[")
+                            || trimmed.starts_with("//")
+                        {
+                            continue;
+                        } else {
+                            pending_cfg_test = false;
+                        }
+                    }
+                    if in_test_block {
+                        let opens = raw_line.matches('{').count() as i32;
+                        let closes = raw_line.matches('}').count() as i32;
+                        test_brace_depth += opens - closes;
+                        if test_brace_depth <= 0 {
+                            in_test_block = false;
+                            test_brace_depth = 0;
+                        }
+                        continue;
+                    }
+                    if trimmed.starts_with("//") {
+                        continue;
+                    }
+                    let code_part = raw_line.split("//").next().unwrap_or("");
+                    assert!(
+                        !code_part.contains(".unwrap()") && !code_part.contains(".expect("),
+                        "Redline violation (v16.0 zero-panic production Rust): found `.unwrap()`/`.expect(` at {}:{} -> {}",
+                        path.display(),
+                        line_idx + 1,
+                        trimmed
                     );
                 }
             }
@@ -9928,7 +9990,6 @@ fn v15_telemetry_zero_wakeup_idle_screen_off_and_atomic_sleep_timer_gate() {
 fn v15_incremental_scan_batch_dir_cache_zero_audio_open_and_orphan_tmp_sweep() {
     use crate::audio::scanner::{
         is_ignorable_junk_file, may_have_appledouble_header, sweep_stale_orphan_temp_file,
-        LibraryService,
     };
 
     let tmp = tempdir().unwrap();
@@ -9970,7 +10031,7 @@ fn v15_incremental_scan_batch_dir_cache_zero_audio_open_and_orphan_tmp_sweep() {
 
     // Batch scan_dir_cache + hot incremental rescan preserves album cleanly
     let db = crate::db::Database::new_in_memory().unwrap();
-    let svc = LibraryService::with_covers_dir(db.clone(), tmp.path().join("covers"));
+    let svc = crate::audio::LibraryService::with_covers_dir(db.clone(), tmp.path().join("covers"));
     let first = svc.scan_roots(&[music_root.clone()]).unwrap();
     assert_eq!(first.albums_count, 1);
     let albums1 = db.list_local_albums(None, None, false).unwrap();
@@ -10038,4 +10099,481 @@ fn v15_uac2_urb_reap_eintr_eagain_bounded_http_text_and_cleanup_guards() {
         guard.disarm();
     }
     assert!(kept.exists(), "disarmed TempPartFileGuard must keep file");
+}
+
+// ============================================================================
+// v16.0.0 Hardening Regression Suite (5 Pillars + 6 Deep Hidden Bug Fixes)
+// ============================================================================
+
+#[test]
+fn v16_sqlite_explain_query_plan_zero_temp_btree() {
+    use crate::models::{LocalAlbum, LocalTrack};
+
+    let db = crate::db::Database::new_in_memory().unwrap();
+    let now = 1_760_000_000i64;
+    let alb = LocalAlbum {
+        id: "alb-eqp-1".to_string(),
+        title: "Kind of Blue".to_string(),
+        artist: "Miles Davis".to_string(),
+        format_badge: "FLAC 24/96".to_string(),
+        sample_rate: 96_000,
+        bit_depth: 24,
+        cover_path: Some("/storage/SD/KoB/cover.jpg".to_string()),
+        cover_updated_at: now,
+        folder_path: "/storage/SD/KoB".to_string(),
+        track_count: 1,
+        total_duration_secs: 540.0,
+        is_favorite: true,
+        added_at: now,
+    };
+    let tr = LocalTrack {
+        id: "trk-eqp-1".to_string(),
+        album_id: "alb-eqp-1".to_string(),
+        disc_no: 1,
+        track_no: 1,
+        title: "So What".to_string(),
+        artist: "Miles Davis".to_string(),
+        file_path: "/storage/SD/KoB/01.flac".to_string(),
+        cue_path: None,
+        start_secs: 0.0,
+        end_secs: None,
+        duration_secs: 540.0,
+        format: "FLAC".to_string(),
+        sample_rate: 96_000,
+        bit_depth: 24,
+        channels: 2,
+        bitrate_kbps: 2800,
+        is_favorite: true,
+        cover_path: Some("/storage/SD/KoB/cover.jpg".to_string()),
+    };
+    db.upsert_local_album(&alb).unwrap();
+    db.replace_album_tracks(&alb.id, &[tr]).unwrap();
+    let pl = db.create_playlist("EQP Playlist").unwrap();
+    db.replace_playlist_tracks(&pl.id, &["trk-eqp-1".to_string()])
+        .unwrap();
+
+    let queries: &[(&str, &str)] = &[
+        (
+            "albums_added",
+            "SELECT id FROM local_albums ORDER BY added_at DESC, title_sort_key COLLATE NOCASE ASC, id ASC LIMIT 60",
+        ),
+        (
+            "albums_title",
+            "SELECT id FROM local_albums ORDER BY title_alpha_bucket ASC, title_sort_key COLLATE NOCASE ASC, id ASC LIMIT 60",
+        ),
+        (
+            "albums_artist",
+            "SELECT id FROM local_albums ORDER BY artist_alpha_bucket ASC, artist_sort_key COLLATE NOCASE ASC, title_sort_key COLLATE NOCASE ASC, id ASC LIMIT 60",
+        ),
+        (
+            "albums_spec_desc",
+            "SELECT id FROM local_albums ORDER BY sample_rate DESC, bit_depth DESC, title_sort_key COLLATE NOCASE ASC, id ASC LIMIT 60",
+        ),
+        (
+            "albums_favorites_added",
+            "SELECT id FROM local_albums WHERE is_favorite = 1 ORDER BY added_at DESC, title_sort_key COLLATE NOCASE ASC, id ASC LIMIT 60",
+        ),
+        (
+            "albums_res_tier_added",
+            "SELECT id FROM local_albums WHERE res_tier = 'hires' ORDER BY added_at DESC, title_sort_key COLLATE NOCASE ASC, id ASC LIMIT 60",
+        ),
+        (
+            "albums_container_title",
+            "SELECT id FROM local_albums WHERE container = 'flac' ORDER BY title_alpha_bucket ASC, title_sort_key COLLATE NOCASE ASC, id ASC LIMIT 60",
+        ),
+        (
+            "tracks_title",
+            "SELECT id FROM local_tracks ORDER BY title_alpha_bucket ASC, title_sort_key COLLATE NOCASE ASC, disc_no ASC, track_no ASC, id ASC LIMIT 80",
+        ),
+        (
+            "tracks_artist",
+            "SELECT id FROM local_tracks ORDER BY artist_alpha_bucket ASC, artist_sort_key COLLATE NOCASE ASC, title_sort_key COLLATE NOCASE ASC, disc_no ASC, track_no ASC, id ASC LIMIT 80",
+        ),
+        (
+            "tracks_spec_desc",
+            "SELECT id FROM local_tracks ORDER BY sample_rate DESC, bit_depth DESC, title_sort_key COLLATE NOCASE ASC, disc_no ASC, track_no ASC, id ASC LIMIT 80",
+        ),
+        (
+            "tracks_res_tier_title",
+            "SELECT id FROM local_tracks WHERE res_tier = 'hires' ORDER BY title_alpha_bucket ASC, title_sort_key COLLATE NOCASE ASC, disc_no ASC, track_no ASC, id ASC LIMIT 80",
+        ),
+        (
+            "album_tracks",
+            "SELECT id FROM local_tracks WHERE album_id = 'alb-eqp-1' ORDER BY disc_no ASC, track_no ASC, title COLLATE NOCASE ASC",
+        ),
+        (
+            "playlist_tracks",
+            "SELECT track_id FROM playlist_tracks WHERE playlist_id = 'pl-1' ORDER BY position ASC, added_at ASC",
+        ),
+        (
+            "play_history",
+            "SELECT id FROM play_history_log ORDER BY played_at DESC, id DESC LIMIT 50",
+        ),
+        (
+            "most_played_tracks",
+            "SELECT track_key FROM track_play_stats WHERE play_count > 0 ORDER BY play_count DESC, last_played_at DESC, track_key ASC LIMIT 50",
+        ),
+        (
+            "artists_group_by",
+            "SELECT TRIM(COALESCE(NULLIF(album_artist, ''), artist)) AS eff_artist, COUNT(1) FROM local_albums GROUP BY eff_artist",
+        ),
+    ];
+
+    for &(label, sql) in queries {
+        let plan = db.explain_query_plan_lines(sql).unwrap();
+        let joined = plan.join(" | ");
+        assert!(
+            !joined.to_ascii_uppercase().contains("USE TEMP B-TREE FOR ORDER BY"),
+            "SQLite EXPLAIN QUERY PLAN for `{label}` must NOT use TEMP B-TREE FOR ORDER BY; got: {joined}"
+        );
+        assert!(
+            !joined.to_ascii_uppercase().contains("USE TEMP B-TREE FOR GROUP BY"),
+            "SQLite EXPLAIN QUERY PLAN for `{label}` must NOT use TEMP B-TREE FOR GROUP BY; got: {joined}"
+        );
+    }
+
+    // Verify enriched OwnedAlbumDigest includes folder_path, cover_path, track_count & aligned spec_score
+    let digests = db.list_owned_album_digests().unwrap();
+    assert_eq!(digests.len(), 1);
+    assert_eq!(digests[0].folder_path, "/storage/SD/KoB");
+    assert_eq!(digests[0].cover_path.as_deref(), Some("/storage/SD/KoB/cover.jpg"));
+    assert_eq!(digests[0].track_count, 1);
+    assert_eq!(digests[0].spec_score, 96_000 * 10 + 24);
+}
+
+#[test]
+fn v16_hot_incremental_scan_loads_zero_probe_cache_rows() {
+    let tmp = tempdir().unwrap();
+    let music_root = tmp.path().join("Music");
+    let album_dir = music_root.join("Miles Davis - Kind of Blue");
+    fs::create_dir_all(&album_dir).unwrap();
+    write_v3_pcm16_wav(&album_dir.join("01 So What.wav"), 44_100, 4_410, 6_000);
+    write_v3_pcm16_wav(&album_dir.join("02 Freddie Freeloader.wav"), 44_100, 4_410, 6_000);
+
+    let db = crate::db::Database::new_in_memory().unwrap();
+    let svc = crate::audio::LibraryService::with_covers_dir(db.clone(), tmp.path().join("covers"));
+
+    // Cold scan populates scan_dir_cache + local_file_probe_cache
+    let first = svc.scan_roots(&[music_root.clone()]).unwrap();
+    assert_eq!(first.albums_count, 1);
+    assert_eq!(first.tracks_count, 2);
+
+    // Hot 0-change incremental rescan MUST load 0 rows from local_file_probe_cache
+    db.reset_probe_cache_rows_loaded();
+    let second = svc.scan_roots(&[music_root.clone()]).unwrap();
+    assert_eq!(second.albums_count, 1);
+    assert_eq!(second.tracks_count, 2);
+    assert_eq!(
+        db.probe_cache_rows_loaded(),
+        0,
+        "0-change hot incremental rescan must read 0 rows from local_file_probe_cache (zero 25MB meta_json RAM bomb)"
+    );
+}
+
+#[test]
+fn v16_lan_scoped_album_cached_playlists_and_http_half_open_guardrails() {
+    use crate::ecosystem::lan_sync::{
+        read_request_head_with_budget, LanSyncServer, LAN_PIN_HEADER,
+    };
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let tmp = tempdir().unwrap();
+    let music_root = tmp.path().join("Music");
+    let alb1_dir = music_root.join("Album One");
+    let alb2_dir = music_root.join("Album Two");
+    fs::create_dir_all(&alb1_dir).unwrap();
+    fs::create_dir_all(&alb2_dir).unwrap();
+    write_v3_pcm16_wav(&alb1_dir.join("01 Track A.wav"), 44_100, 4_410, 5_000);
+    write_v3_pcm16_wav(&alb2_dir.join("01 Track B.wav"), 44_100, 4_410, 5_000);
+
+    let db = crate::db::Database::new_in_memory().unwrap();
+    let svc = crate::audio::LibraryService::with_covers_dir(db.clone(), tmp.path().join("covers"));
+    let summary = svc.scan_roots(&[music_root.clone()]).unwrap();
+    assert_eq!(summary.albums_count, 2);
+    let albums = db.list_local_albums(None, None, false).unwrap();
+    let alb1_id = albums[0].id.clone();
+    let alb1_tracks = db.get_album_tracks(&alb1_id).unwrap();
+    let pl = db.create_playlist("V16 LAN Cached Playlist").unwrap();
+    db.replace_playlist_tracks(&pl.id, &[alb1_tracks[0].id.clone()])
+        .unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let server = LanSyncServer::new(Arc::new(NoopEventSink));
+        server.set_database(db.clone());
+        let st = server.start(music_root.clone(), 0, None).await.unwrap();
+        let port = st.listen_port;
+        let pin = server.pairing_pin();
+        let client = reqwest::Client::new();
+
+        // 1. GET /api/album must load ONLY scoped track paths (<= 1 row), NOT all 2+ albums in DB
+        db.reset_probe_cache_rows_loaded();
+        let resp = client
+            .get(format!("http://127.0.0.1:{port}/api/album?id={alb1_id}"))
+            .header(LAN_PIN_HEADER, &pin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(
+            db.probe_cache_rows_loaded() <= 1,
+            "GET /api/album must query only that album's track paths, loaded={}",
+            db.probe_cache_rows_loaded()
+        );
+
+        // 2. GET /api/playlists: first call populates generation cache, second hits cache (0 rows)
+        db.reset_probe_cache_rows_loaded();
+        let pl_resp1 = client
+            .get(format!("http://127.0.0.1:{port}/api/playlists"))
+            .header(LAN_PIN_HEADER, &pin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pl_resp1.status(), 200);
+        let first_rows = db.probe_cache_rows_loaded();
+        assert!(first_rows <= 1);
+
+        db.reset_probe_cache_rows_loaded();
+        let pl_resp2 = client
+            .get(format!("http://127.0.0.1:{port}/api/playlists"))
+            .header(LAN_PIN_HEADER, &pin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pl_resp2.status(), 200);
+        assert_eq!(
+            db.probe_cache_rows_loaded(),
+            0,
+            "second GET /api/playlists at same library_generation must hit generation cache"
+        );
+
+        // Mutating playlist bumps library_generation -> invalidates cache
+        let gen_before = db.library_generation();
+        let alb2_tracks = db.get_album_tracks(&albums[1].id).unwrap();
+        db.add_tracks_to_playlist_batch(&pl.id, &[alb2_tracks[0].id.clone()])
+            .unwrap();
+        assert!(db.library_generation() > gen_before);
+        let pl_resp3: serde_json::Value = client
+            .get(format!("http://127.0.0.1:{port}/api/playlists"))
+            .header(LAN_PIN_HEADER, &pin)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pl_resp3["playlists"][0]["trackCount"], json!(2));
+
+        // 3. Oversized request line (>16 KiB without '\n') rejected deterministically (400)
+        {
+            let mut sock = TcpStream::connect(format!("127.0.0.1:{port}")).await.unwrap();
+            let oversized = vec![b'A'; 20 * 1024];
+            let _ = sock.write_all(&oversized).await;
+            let mut reply = vec![0u8; 512];
+            let n = tokio::time::timeout(Duration::from_secs(3), sock.read(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+            let text = String::from_utf8_lossy(&reply[..n]);
+            assert!(
+                text.contains("400 Bad Request") || text.contains("431"),
+                "oversized line without newline must return 400/431, got: {text}"
+            );
+        }
+
+        // 4. Excessive header count (>128 headers) rejected with 431
+        {
+            let mut sock = TcpStream::connect(format!("127.0.0.1:{port}")).await.unwrap();
+            let mut req = String::from("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+            for idx in 0..135 {
+                req.push_str(&format!("X-H-{idx}: v\r\n"));
+            }
+            req.push_str("\r\n");
+            let _ = sock.write_all(req.as_bytes()).await;
+            let mut reply = vec![0u8; 512];
+            let n = tokio::time::timeout(Duration::from_secs(3), sock.read(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+            let text = String::from_utf8_lossy(&reply[..n]);
+            assert!(
+                text.contains("431"),
+                ">128 HTTP headers must return 431, got: {text}"
+            );
+        }
+
+        // 5. Slowloris header-trickle attack bounded by total head budget
+        {
+            let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = ln.local_addr().unwrap();
+            let trickle = tokio::spawn(async move {
+                let mut cli = TcpStream::connect(addr).await.unwrap();
+                let _ = cli.write_all(b"GET /api/status HTTP/1.1\r\n").await;
+                for i in 0..10 {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    if cli
+                        .write_all(format!("X-Slow-{i}: a\r\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let (srv_stream, _) = ln.accept().await.unwrap();
+            let mut reader = BufReader::new(srv_stream);
+            let res = read_request_head_with_budget(&mut reader, Duration::from_millis(200)).await;
+            assert!(
+                res.is_err(),
+                "Slowloris trickle exceeding total head budget must error deterministically"
+            );
+            let _ = trickle.await;
+        }
+
+        server.stop();
+    });
+}
+
+#[test]
+fn v16_hidden_bugs_uac_mute_atomic_lrc_and_js_unescape() {
+    use crate::forensic::media_assets::write_file_atomic_unique;
+    use crate::site::parser::unescape_js_str;
+    use crate::uac2_usb::{
+        build_playback_feature_unit_unmute_packets, resolve_playback_mute_channels,
+        UacDeviceTopology, UacFeatureUnit, UacInputTerminal, UacOutputTerminal, UacVersion,
+    };
+
+    // 1 & 2. UAC2 multi-hop playback FU unmute excludes capture/mic FU and resolves Ch0 master mute
+    let topo = UacDeviceTopology {
+        uac_version: UacVersion::Uac2,
+        is_high_speed: true,
+        configuration_value: 1,
+        has_control_interface: true,
+        control_interface: 0,
+        streaming_interfaces: vec![1],
+        clock_sources: Vec::new(),
+        clock_selectors: Vec::new(),
+        clock_multipliers: Vec::new(),
+        input_terminals: vec![
+            UacInputTerminal {
+                terminal_id: 1,
+                terminal_type: 0x0101, // USB Streaming (playback in)
+                clock_source_id: 0,
+                assoc_terminal: 0,
+            },
+            UacInputTerminal {
+                terminal_id: 10,
+                terminal_type: 0x0201, // Microphone (capture in)
+                clock_source_id: 0,
+                assoc_terminal: 0,
+            },
+        ],
+        output_terminals: vec![
+            UacOutputTerminal {
+                terminal_id: 4,
+                terminal_type: 0x0302, // Headphones (playback out)
+                source_id: 3,          // Multi-hop: IT(1) -> FU(2) -> FU(3) -> OT(4)
+                clock_source_id: 0,
+            },
+            UacOutputTerminal {
+                terminal_id: 12,
+                terminal_type: 0x0101, // USB Streaming (capture out)
+                source_id: 11,
+                clock_source_id: 0,
+            },
+        ],
+        feature_units: vec![
+            UacFeatureUnit {
+                unit_id: 2,
+                source_id: 1,
+                has_master_mute: true,
+                channel_mute_mask: 0,
+                has_master_volume: false,
+                channel_volume_mask: 0b11, // Per-channel L/R volume [1, 2], Master mute [0]
+            },
+            UacFeatureUnit {
+                unit_id: 3,
+                source_id: 2,
+                has_master_mute: true,
+                channel_mute_mask: 0,
+                has_master_volume: false,
+                channel_volume_mask: 0,
+            },
+            UacFeatureUnit {
+                unit_id: 11,
+                source_id: 10, // Capture mic FU — MUST NEVER be unmuted!
+                has_master_mute: true,
+                channel_mute_mask: 0,
+                has_master_volume: true,
+                channel_volume_mask: 0,
+            },
+        ],
+        alt_settings: Vec::new(),
+        supported_sample_rates: vec![44_100, 96_000],
+        supports_dop: true,
+        supports_native_dsd: false,
+        max_bit_depth: 32,
+        max_sample_rate: 96_000,
+    };
+
+    // Per-channel volume [1, 2] with Master mute [0] must resolve mute channel [0], NOT [1, 2]
+    let mute_chs = resolve_playback_mute_channels(&topo, &[1, 2]);
+    assert_eq!(mute_chs, vec![0]);
+
+    // Multi-hop unmute packets must include FU(2) & FU(3), NEVER capture mic FU(11)
+    let unmute_pkts = build_playback_feature_unit_unmute_packets(&topo);
+    let unit_ids: Vec<u8> = unmute_pkts.iter().map(|p| (p.w_index >> 8) as u8).collect();
+    assert!(unit_ids.contains(&2), "must unmute upstream playback FU 2");
+    assert!(unit_ids.contains(&3), "must unmute downstream playback FU 3");
+    assert!(
+        !unit_ids.contains(&11),
+        "must NEVER unmute microphone/capture FU 11"
+    );
+
+    // 3. Atomic unique temp file writer leaves 0 leftover `.tmp` files under concurrent writers
+    let tmp = tempdir().unwrap();
+    let target_lrc = tmp.path().join("01 Track.lrc");
+    let mut handles = Vec::new();
+    for idx in 0..8 {
+        let p = target_lrc.clone();
+        handles.push(std::thread::spawn(move || {
+            for round in 0..4 {
+                let body = format!("[00:0{round}.00]Line from worker {idx}\n");
+                let _ = write_file_atomic_unique(&p, body.as_bytes());
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert!(target_lrc.is_file());
+    let leftover_tmps: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "atomic writer must leave 0 orphan .tmp files, found: {leftover_tmps:?}"
+    );
+
+    // 4. Full JS unescaper handles general `\uXXXX` CJK, UTF-16 surrogates, `\u003f`/`\u003d`
+    assert_eq!(unescape_js_str(r"\u6d4b\u8bd5\u6b4c\u66f2"), "测试歌曲");
+    assert_eq!(
+        unescape_js_str(r"https:\/\/cdn.example.com\/a.mp3\u003fsig\u003d123\u0026exp\u003d9"),
+        "https://cdn.example.com/a.mp3?sig=123&exp=9"
+    );
+    assert_eq!(unescape_js_str(r"\uD83C\uDFB5"), "\u{1F3B5}");
+
+    // 5. Embedded default SiteRules JSON must parse cleanly without fallback
+    let parsed_rules: crate::site::SiteRules =
+        serde_json::from_str(crate::site::DEFAULT_SITE_RULES_JSON).unwrap();
+    assert!(!parsed_rules.base_url.is_empty());
 }

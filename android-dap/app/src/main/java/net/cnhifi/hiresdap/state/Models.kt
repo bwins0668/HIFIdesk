@@ -466,7 +466,256 @@ data class OwnedAlbumDigest(
     val bitDepth: Int = 0,
     val resTier: String = "",
     val specScore: Long = 0L,
+    val folderPath: String = "",
+    val coverPath: String? = null,
+    val trackCount: Int = 0,
+) {
+    fun toFallbackLocalAlbum(): LocalAlbum = LocalAlbum(
+        id = albumId,
+        title = title,
+        artist = artist,
+        formatBadge = formatBadge,
+        sampleRate = sampleRate,
+        bitDepth = bitDepth,
+        coverPath = coverPath,
+        folderPath = folderPath,
+        trackCount = trackCount,
+        workKey = workKey,
+        resTier = resTier,
+    )
+}
+
+/**
+ * Rust-aligned album spec ranking score (`db.rs:list_owned_album_digests`):
+ * `dsdBonus(100_000_000L) + sampleRate * 10L + bitDepth`.
+ */
+fun computeAlignedAlbumSpecScore(
+    formatBadge: String,
+    sampleRate: Int,
+    bitDepth: Int,
+): Long {
+    val upper = formatBadge.uppercase(java.util.Locale.ROOT)
+    val isDsd = upper.contains("DSD") ||
+        upper.contains("SACD") ||
+        upper.contains("DSF") ||
+        upper.contains("DFF") ||
+        upper.contains("DST") ||
+        sampleRate >= 2_822_400
+    val dsdBonus = if (isDsd) 100_000_000L else 0L
+    return dsdBonus + sampleRate.toLong().coerceAtLeast(0L) * 10L + bitDepth.toLong().coerceAtLeast(0L)
+}
+
+private val LOOKUP_LEADING_BRACKET_TAG_RE = Regex("^(?:\\s*【[^】]*】\\s*)+")
+private val LOOKUP_TRAILING_DATE_RE = Regex("\\s+\\d{4}[-./]\\d{1,2}[-./]\\d{1,2}$")
+private val LOOKUP_TRAILING_SPEC_OR_DISC_TAG_RE = Regex(
+    "(?i)\\s*(?:\\[[^]]*]|\\((?:cd\\s*\\d+|disc\\s*\\d+|disk\\s*\\d+|flac[^)]*|wav[^)]*|dsd[^)]*|sacd[^)]*|hi-?res[^)]*|24[-/ ]?\\d+[^)]*|16[-/ ]?\\d+[^)]*)\\)|（(?:cd\\s*\\d+|disc\\s*\\d+|flac[^）]*|wav[^）]*|dsd[^）]*|sacd[^）]*)）|\\b(?:cd|disc|disk)\\s*\\d+)\\s*$",
 )
+private val LOOKUP_TITLE_PUNCT_NORMALIZE_RE = Regex("[\\s·•._\\-—–/\\\\:：]+")
+
+internal fun canonicalizeAndroidStoragePathPreservingCase(path: String?): String {
+    val raw = path.orEmpty().trim().replace('\\', '/').trimEnd('/')
+    if (raw.isEmpty()) return ""
+    return when {
+        raw.equals("/sdcard", ignoreCase = true) -> "/storage/emulated/0"
+        raw.stripPrefixIgnoreCaseSafe("/sdcard/") != null ->
+            "/storage/emulated/0/" + raw.stripPrefixIgnoreCaseSafe("/sdcard/")!!
+        raw.equals("/mnt/sdcard", ignoreCase = true) -> "/storage/emulated/0"
+        raw.stripPrefixIgnoreCaseSafe("/mnt/sdcard/") != null ->
+            "/storage/emulated/0/" + raw.stripPrefixIgnoreCaseSafe("/mnt/sdcard/")!!
+        raw.equals("/storage/self/primary", ignoreCase = true) -> "/storage/emulated/0"
+        raw.stripPrefixIgnoreCaseSafe("/storage/self/primary/") != null ->
+            "/storage/emulated/0/" + raw.stripPrefixIgnoreCaseSafe("/storage/self/primary/")!!
+        else -> raw
+    }
+}
+
+internal fun normalizeStorageDirKey(path: String?): String =
+    canonicalizeAndroidStoragePathPreservingCase(path).lowercase(java.util.Locale.US)
+
+internal fun stripAlbumTitleForLookup(rawTitle: String?, artistHint: String? = null): String {
+    var cur = rawTitle.orEmpty().trim()
+    if (cur.isEmpty()) return ""
+    cur = cur.replace(LOOKUP_LEADING_BRACKET_TAG_RE, "").trim()
+
+    val artist = artistHint.orEmpty().trim()
+    if (artist.isNotEmpty()) {
+        val afterArtist = cur.stripPrefixIgnoreCaseSafe(artist)?.trimStart()
+        if (afterArtist != null &&
+            (afterArtist.startsWith("-") || afterArtist.startsWith("—") || afterArtist.startsWith("–") || afterArtist.startsWith(":"))
+        ) {
+            cur = afterArtist.drop(1).trim()
+        }
+    }
+
+    var prev: String
+    do {
+        prev = cur
+        cur = cur.replace(LOOKUP_TRAILING_SPEC_OR_DISC_TAG_RE, "").trim()
+        cur = cur.replace(LOOKUP_TRAILING_DATE_RE, "").trim()
+    } while (cur != prev && cur.isNotEmpty())
+
+    return cur
+        .lowercase(java.util.Locale.US)
+        .replace("《", "")
+        .replace("》", "")
+        .replace(LOOKUP_TITLE_PUNCT_NORMALIZE_RE, " ")
+        .trim()
+}
+
+private fun isVolumeRootPathKey(normDir: String): Boolean {
+    if (normDir.isEmpty() || normDir == "/" || normDir == "/storage" || normDir == "/storage/emulated" || normDir == "/storage/emulated/0") {
+        return true
+    }
+    // Reject bare `/storage/<uuid>` or `/mnt/<vol>` roots as parent buckets
+    val parts = normDir.trimStart('/').split('/')
+    return (parts.size <= 2 && (parts.firstOrNull() == "storage" || parts.firstOrNull() == "mnt"))
+}
+
+/**
+ * O(1) hash lookup index over the full owned-album catalog (`OwnedAlbumDigest`) so
+ * `DownloadsScreen` and `AppViewModel` resolve completed downloads (including multi-disc
+ * subfolders and cold-start paginated libraries where `libraryState.albums` is empty)
+ * without ever loading or scanning unpaged `LocalAlbum` lists.
+ */
+@Immutable
+class OwnedAlbumLookupIndex private constructor(
+    val size: Int,
+    private val byId: Map<String, OwnedAlbumDigest>,
+    private val byExactDir: Map<String, List<OwnedAlbumDigest>>,
+    private val byParentDir: Map<String, List<OwnedAlbumDigest>>,
+    private val byExactRawTitle: Map<String, List<OwnedAlbumDigest>>,
+    private val byStrippedTitle: Map<String, List<OwnedAlbumDigest>>,
+) {
+    fun matchDigestsForTask(task: DownloadTask): List<OwnedAlbumDigest> {
+        if (size == 0) return emptyList()
+
+        // 1. Explicit imported album IDs recorded by the download pipeline (single or multi-disc)
+        if (task.importedAlbumIds.isNotEmpty()) {
+            val matchedById = task.importedAlbumIds
+                .mapNotNull { byId[it] }
+                .distinctBy { it.albumId }
+                .sortedBy { it.folderPath.lowercase(java.util.Locale.US) }
+            if (matchedById.isNotEmpty()) return matchedById
+        }
+
+        // 2. Exact outputDir match or multi-disc subfolder match (`$outDir/CD1`, `$outDir/CD2`, ...)
+        val outDir = normalizeStorageDirKey(task.outputDir)
+        if (outDir.isNotEmpty()) {
+            val exact = byExactDir[outDir].orEmpty()
+            val sub = byParentDir[outDir].orEmpty()
+            if (exact.isNotEmpty() || sub.isNotEmpty()) {
+                return if (exact.isEmpty()) {
+                    sub
+                } else if (sub.isEmpty()) {
+                    exact
+                } else {
+                    (exact + sub).distinctBy { it.albumId }
+                }
+            }
+        }
+
+        // 3. Exact case-insensitive title + artist match
+        val rawTitle = task.albumTitle.trim().lowercase(java.util.Locale.US)
+        val rawArtist = task.artist.trim().lowercase(java.util.Locale.US)
+        if (rawTitle.isNotEmpty()) {
+            val candidates = byExactRawTitle[rawTitle].orEmpty()
+            if (candidates.isNotEmpty()) {
+                val exactTitle = candidates.filter { d ->
+                    rawArtist.isEmpty() || d.artist.trim().lowercase(java.util.Locale.US) == rawArtist
+                }
+                if (exactTitle.isNotEmpty()) return exactTitle
+            }
+        }
+
+        // 4. Stripped title matching (`[FLAC 24-48]`, `(CD1)`, `Artist - Album`)
+        val strippedTaskTitle = stripAlbumTitleForLookup(task.albumTitle, task.artist)
+        if (strippedTaskTitle.isEmpty()) return emptyList()
+        val strippedCandidates = byStrippedTitle[strippedTaskTitle].orEmpty()
+        if (strippedCandidates.isEmpty()) return emptyList()
+
+        val strippedArtist = stripAlbumTitleForLookup(task.artist)
+        if (strippedArtist.isNotEmpty()) {
+            val withArtistMatches = strippedCandidates.filter { d ->
+                val dArtist = stripAlbumTitleForLookup(d.artist)
+                dArtist.isEmpty() ||
+                    dArtist == strippedArtist ||
+                    dArtist.contains(strippedArtist) ||
+                    strippedArtist.contains(dArtist)
+            }
+            if (withArtistMatches.isNotEmpty()) return withArtistMatches
+        }
+
+        return strippedCandidates
+    }
+
+    companion object {
+        val EMPTY = OwnedAlbumLookupIndex(
+            size = 0,
+            byId = emptyMap(),
+            byExactDir = emptyMap(),
+            byParentDir = emptyMap(),
+            byExactRawTitle = emptyMap(),
+            byStrippedTitle = emptyMap(),
+        )
+
+        fun fromDigests(digests: List<OwnedAlbumDigest>): OwnedAlbumLookupIndex {
+            if (digests.isEmpty()) return EMPTY
+            val byId = HashMap<String, OwnedAlbumDigest>(digests.size * 2)
+            val byExactDir = HashMap<String, MutableList<OwnedAlbumDigest>>(digests.size * 2)
+            val byParentDir = HashMap<String, MutableList<OwnedAlbumDigest>>(digests.size * 2)
+            val byExactRawTitle = HashMap<String, MutableList<OwnedAlbumDigest>>(digests.size * 2)
+            val byStrippedTitle = HashMap<String, MutableList<OwnedAlbumDigest>>(digests.size * 2)
+
+            for (d in digests) {
+                if (d.albumId.isNotEmpty()) {
+                    byId[d.albumId] = d
+                }
+                val normDir = normalizeStorageDirKey(d.folderPath)
+                if (normDir.isNotEmpty()) {
+                    byExactDir.getOrPut(normDir) { ArrayList(1) }.add(d)
+                    var cur = normDir
+                    var depth = 0
+                    while (depth < 4) {
+                        val slash = cur.lastIndexOf('/')
+                        if (slash <= 0) break
+                        val parent = cur.substring(0, slash)
+                        if (isVolumeRootPathKey(parent)) break
+                        byParentDir.getOrPut(parent) { ArrayList(2) }.add(d)
+                        cur = parent
+                        depth++
+                    }
+                }
+                val rawTitle = d.title.trim().lowercase(java.util.Locale.US)
+                if (rawTitle.isNotEmpty()) {
+                    byExactRawTitle.getOrPut(rawTitle) { ArrayList(1) }.add(d)
+                }
+                val stripped = stripAlbumTitleForLookup(d.title, d.artist)
+                if (stripped.isNotEmpty()) {
+                    byStrippedTitle.getOrPut(stripped) { ArrayList(1) }.add(d)
+                }
+            }
+
+            // Ensure deterministic multi-disc subfolder order (`CD1`, `CD2`, ...) once at build time
+            val sortedParentDir = HashMap<String, List<OwnedAlbumDigest>>(byParentDir.size * 2)
+            for ((k, v) in byParentDir) {
+                sortedParentDir[k] = if (v.size > 1) {
+                    v.distinctBy { it.albumId }.sortedBy { normalizeStorageDirKey(it.folderPath) }
+                } else {
+                    v
+                }
+            }
+
+            return OwnedAlbumLookupIndex(
+                size = digests.size,
+                byId = byId,
+                byExactDir = byExactDir,
+                byParentDir = sortedParentDir,
+                byExactRawTitle = byExactRawTitle,
+                byStrippedTitle = byStrippedTitle,
+            )
+        }
+    }
+}
 
 @Immutable
 data class NowPlayingDeleteResult(
@@ -2837,6 +3086,9 @@ object DapJson {
         bitDepth = obj.optInt("bitDepth", 0),
         resTier = obj.optString("resTier", ""),
         specScore = obj.optLong("specScore", 0L),
+        folderPath = obj.optString("folderPath", ""),
+        coverPath = obj.optStringOrNull("coverPath"),
+        trackCount = obj.optInt("trackCount", 0),
     )
 
     fun parseOwnedAlbumDigestListElement(elem: Any?): List<OwnedAlbumDigest> {

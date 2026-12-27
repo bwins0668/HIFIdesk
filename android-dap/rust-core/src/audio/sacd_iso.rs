@@ -591,12 +591,12 @@ fn parse_sacd_iso_from_open_file_inner(
         disc_catalog
     };
 
-    let area_1_toc_1_start = u32::from_be_bytes(mtoc[64..68].try_into().unwrap());
-    let area_1_toc_2_start = u32::from_be_bytes(mtoc[68..72].try_into().unwrap());
-    let area_2_toc_1_start = u32::from_be_bytes(mtoc[72..76].try_into().unwrap());
-    let area_1_toc_size = u16::from_be_bytes(mtoc[82..84].try_into().unwrap());
+    let area_1_toc_1_start = crate::read_u32_be(&mtoc, 64).unwrap_or(0);
+    let area_1_toc_2_start = crate::read_u32_be(&mtoc, 68).unwrap_or(0);
+    let area_2_toc_1_start = crate::read_u32_be(&mtoc, 72).unwrap_or(0);
+    let area_1_toc_size = crate::read_u16_be(&mtoc, 82).unwrap_or(0);
 
-    let raw_year = u16::from_be_bytes(mtoc[118..120].try_into().unwrap());
+    let raw_year = crate::read_u16_be(&mtoc, 118).unwrap_or(0);
     let year = (1900..=2100).contains(&raw_year).then_some(raw_year);
 
     let mut master_charsets = [0u8; 8];
@@ -667,15 +667,15 @@ fn parse_sacd_iso_from_open_file_inner(
         ));
     }
 
-    let twoch_declared_size = u16::from_be_bytes(twoch_sec[10..12].try_into().unwrap());
-    let raw_rate_field = u32::from_be_bytes(twoch_sec[16..20].try_into().unwrap());
+    let twoch_declared_size = crate::read_u16_be(&twoch_sec, 10).unwrap_or(0);
+    let raw_rate_field = crate::read_u32_be(&twoch_sec, 16).unwrap_or(0);
     let sample_rate = resolve_sacd_sample_rate(raw_rate_field);
     let is_dst_compressed = detect_dst_compression(twoch_sec[20], twoch_sec[21]);
-    let area_track_start = u32::from_be_bytes(twoch_sec[48..52].try_into().unwrap());
-    let area_track_end = u32::from_be_bytes(twoch_sec[52..56].try_into().unwrap());
+    let area_track_start = crate::read_u32_be(&twoch_sec, 48).unwrap_or(0);
+    let area_track_end = crate::read_u32_be(&twoch_sec, 52).unwrap_or(0);
     let declared_track_count = twoch_sec[69] as usize;
     let area_charset = twoch_sec[88 + 2];
-    let track_text_offset = u16::from_be_bytes(twoch_sec[128..130].try_into().unwrap());
+    let track_text_offset = crate::read_u16_be(&twoch_sec, 128).unwrap_or(0);
 
     let available_from_twoch = total_sectors.saturating_sub(twoch_lsn as u64) as usize;
     let mut toc_sector_count = (area_1_toc_size.max(twoch_declared_size)) as usize;
@@ -764,8 +764,8 @@ fn parse_sacd_iso_from_open_file_inner(
     let first_non_empty_raw_start = (0..track_count).find_map(|t| {
         let s_off = 8 + t * 4;
         let l_off = 8 + MAX_SACD_TRACKS * 4 + t * 4;
-        let s = u32::from_be_bytes(trl1[s_off..s_off + 4].try_into().unwrap());
-        let l = u32::from_be_bytes(trl1[l_off..l_off + 4].try_into().unwrap());
+        let s = crate::read_u32_be(trl1, s_off)?;
+        let l = crate::read_u32_be(trl1, l_off)?;
         (l > 0).then_some(s)
     });
     let trl1_is_area_relative = area_track_start > twoch_lsn
@@ -776,8 +776,12 @@ fn parse_sacd_iso_from_open_file_inner(
     for t in 0..track_count {
         let start_off = 8 + t * 4;
         let len_off = 8 + MAX_SACD_TRACKS * 4 + t * 4;
-        let raw_start_lsn = u32::from_be_bytes(trl1[start_off..start_off + 4].try_into().unwrap());
-        let mut length_lsn = u32::from_be_bytes(trl1[len_off..len_off + 4].try_into().unwrap());
+        let (Some(raw_start_lsn), Some(mut length_lsn)) = (
+            crate::read_u32_be(trl1, start_off),
+            crate::read_u32_be(trl1, len_off),
+        ) else {
+            break;
+        };
         if length_lsn == 0 {
             continue;
         }
@@ -896,8 +900,12 @@ fn infer_track_count_from_trl1(trl1: &[u8; SECTOR_PAYLOAD_BYTES]) -> usize {
     for t in 0..MAX_SACD_TRACKS {
         let start_off = 8 + t * 4;
         let len_off = 8 + MAX_SACD_TRACKS * 4 + t * 4;
-        let start_lsn = u32::from_be_bytes(trl1[start_off..start_off + 4].try_into().unwrap());
-        let length_lsn = u32::from_be_bytes(trl1[len_off..len_off + 4].try_into().unwrap());
+        let (Some(start_lsn), Some(length_lsn)) = (
+            crate::read_u32_be(trl1, start_off),
+            crate::read_u32_be(trl1, len_off),
+        ) else {
+            break;
+        };
         if start_lsn == 0 && length_lsn == 0 {
             break;
         }
@@ -1961,7 +1969,11 @@ impl SacdDirectTrackStream {
                     }
 
                     let (sl, sr) = {
-                        let fir = self.fir.as_mut().unwrap();
+                        let Some(fir) = self.fir.as_mut() else {
+                            return Err(AppError::Internal(
+                                "SACD ISO DSD-to-PCM FIR decimator not initialized".into(),
+                            ));
+                        };
                         (
                             fir.decimate_channel_sample_i32(0, &l_bytes[..step]),
                             fir.decimate_channel_sample_i32(1, &r_bytes[..step]),

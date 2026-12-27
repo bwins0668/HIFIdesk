@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use md5::{Digest, Md5};
+use crate::SafeRegex;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use reqwest::header::{
@@ -40,36 +41,36 @@ const STREAM_CLEANUP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const MAX_SHARE_LIST_DEPTH: usize = 3;
 const MAX_SHARE_PREVIEW_FILES: usize = 1000;
 
-static SHAREID_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r#""shareid"\s*:\s*"?(\d+)"?"#).unwrap());
-static SHARE_UK_ONLY_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r#""(?:share_uk|SHARE_UK)"\s*:\s*"?([1-9]\d*)"?"#).unwrap());
-static LEGACY_UK_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r#""uk"\s*:\s*"?([1-9]\d*)"?"#).unwrap());
-static BDSTOKEN_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r#""bdstoken"\s*:\s*"([a-fA-F0-9]{16,64})""#).unwrap());
-static LOCALS_DATA_SCRIPT_OPEN_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"(?is)<script\b[^>]*\sid\s*=\s*(?:"locals-data"|'locals-data')[^>]*>"#).unwrap()
+static SHAREID_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r#""shareid"\s*:\s*"?(\d+)"?"#).ok());
+static SHARE_UK_ONLY_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r#""(?:share_uk|SHARE_UK)"\s*:\s*"?([1-9]\d*)"?"#).ok());
+static LEGACY_UK_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r#""uk"\s*:\s*"?([1-9]\d*)"?"#).ok());
+static BDSTOKEN_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r#""bdstoken"\s*:\s*"([a-fA-F0-9]{16,64})""#).ok());
+static LOCALS_DATA_SCRIPT_OPEN_RE: SafeRegex = SafeRegex::new(|| {
+    Regex::new(r#"(?is)<script\b[^>]*\sid\s*=\s*(?:"locals-data"|'locals-data')[^>]*>"#).ok()
 });
-static SCRIPT_CLOSE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)</script\s*>").unwrap());
-static SPLIT_ARCHIVE_RE: Lazy<Regex> = Lazy::new(|| {
+static SCRIPT_CLOSE_RE: SafeRegex = SafeRegex::new(|| Regex::new(r"(?i)</script\s*>").ok());
+static SPLIT_ARCHIVE_RE: SafeRegex = SafeRegex::new(|| {
     Regex::new(
         r"(?i)(?:\.part\d+\.(?:rar|7z|zip)|\.(?:7z|zip|rar)\.\d{3}|\.z\d{2,3}|\.r\d{2,3})$",
     )
-    .unwrap()
+    .ok()
 });
-static MULTIVOL_PART_ARCH_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)^(?P<stem>.+)\.part(?P<num>\d+)\.(?P<arch>rar|7z|zip)$").unwrap()
+static MULTIVOL_PART_ARCH_RE: SafeRegex = SafeRegex::new(|| {
+    Regex::new(r"(?i)^(?P<stem>.+)\.part(?P<num>\d+)\.(?P<arch>rar|7z|zip)$").ok()
 });
-static MULTIVOL_EXT_NUM_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)^(?P<stem>.+)\.(?P<arch>7z|zip|rar)\.(?P<num>\d{3})$").unwrap()
+static MULTIVOL_EXT_NUM_RE: SafeRegex = SafeRegex::new(|| {
+    Regex::new(r"(?i)^(?P<stem>.+)\.(?P<arch>7z|zip|rar)\.(?P<num>\d{3})$").ok()
 });
-static MULTIVOL_Z_SPLIT_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)^(?P<stem>.+)\.z(?P<num>\d{2,3})$").unwrap());
-static MULTIVOL_R_SPLIT_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)^(?P<stem>.+)\.r(?P<num>\d{2,3})$").unwrap());
-static MULTIVOL_GENERIC_NUM_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)^(?P<stem>.+)\.(?P<num>\d{3})$").unwrap());
+static MULTIVOL_Z_SPLIT_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?i)^(?P<stem>.+)\.z(?P<num>\d{2,3})$").ok());
+static MULTIVOL_R_SPLIT_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?i)^(?P<stem>.+)\.r(?P<num>\d{2,3})$").ok());
+static MULTIVOL_GENERIC_NUM_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?i)^(?P<stem>.+)\.(?P<num>\d{3})$").ok());
 
 /// Dedicated pure-Rust HTTP client for `pan.baidu.com` web share APIs.
 /// Does NOT attach a global cookie jar so concurrent share previews/transfers never
@@ -85,7 +86,7 @@ static PAN_WEB_HTTP: Lazy<Client> = Lazy::new(|| {
         .deflate(true)
         .redirect(reqwest::redirect::Policy::limited(6))
         .build()
-        .expect("failed to build pan.baidu.com HTTP client")
+        .unwrap_or_else(|_| Client::new())
 });
 
 /// Non-redirecting HTTP client for resolving `dlink` / PCS 302 redirects step-by-step,
@@ -100,7 +101,7 @@ static PAN_NO_REDIRECT_HTTP: Lazy<Client> = Lazy::new(|| {
         .pool_max_idle_per_host(4)
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .expect("failed to build non-redirecting Baidu dlink HTTP client")
+        .unwrap_or_else(|_| Client::new())
 });
 
 #[derive(Debug, Clone)]
@@ -2820,8 +2821,9 @@ pub fn natural_cmp_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
                 }
             }
             (Some(_), Some(_)) => {
-                let ca = ia.next().unwrap();
-                let cb = ib.next().unwrap();
+                let (Some(ca), Some(cb)) = (ia.next(), ib.next()) else {
+                    break first_pad_tiebreak;
+                };
                 let mut la = ca.to_lowercase();
                 let mut lb = cb.to_lowercase();
                 loop {
@@ -3634,16 +3636,15 @@ pub async fn resolve_cloud_stream_url_http(
     // Fallback path via OAuth `xpan/multimedia?method=filemetas` `dlink` when available:
     if resolved_url.is_none() {
         let metas = oauth.get_file_metas(&[target_entry.fs_id]).await?;
-        let meta = metas
+        let (meta_filename, dlink) = metas
             .into_iter()
-            .find(|m| m.dlink.is_some())
+            .find_map(|m| m.dlink.map(|dl| (m.filename, dl)))
             .ok_or_else(|| {
                 AppError::NotFound("百度接口未返回该音频文件的播放直链 (dlink)".to_string())
             })?;
-        if !meta.filename.is_empty() {
-            filename = meta.filename;
+        if !meta_filename.is_empty() {
+            filename = meta_filename;
         }
-        let dlink = meta.dlink.unwrap();
         resolved_url = Some(resolve_dlink_final_cdn_url(download_http, oauth, &dlink).await?);
     }
 

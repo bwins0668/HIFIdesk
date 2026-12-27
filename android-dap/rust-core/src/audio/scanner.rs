@@ -23,7 +23,7 @@ use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, ItemKey, Tag, TagExt, TagType};
 use md5::{Digest, Md5};
-use once_cell::sync::Lazy;
+use crate::SafeRegex;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -508,7 +508,9 @@ fn decode_html_entities_once(s: &str) -> String {
                 }
             }
         }
-        let ch = s[i..].chars().next().unwrap();
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -1080,7 +1082,7 @@ fn compute_dsf_min_audio_end(file: &mut File, dsd_chunk_size: u64, file_len: u64
         if file.seek(SeekFrom::Start(dsd_chunk_size)).is_ok() {
             let mut fmt_hdr = [0u8; 12];
             if file.read_exact(&mut fmt_hdr).is_ok() && &fmt_hdr[0..4] == b"fmt " {
-                let fmt_size = u64::from_le_bytes(fmt_hdr[4..12].try_into().unwrap());
+                let fmt_size = crate::read_u64_le(&fmt_hdr, 4).unwrap_or(0);
                 let data_offset = dsd_chunk_size.saturating_add(fmt_size);
                 min_audio_end = data_offset.min(file_len);
                 if data_offset.saturating_add(12) <= file_len
@@ -1088,7 +1090,7 @@ fn compute_dsf_min_audio_end(file: &mut File, dsd_chunk_size: u64, file_len: u64
                 {
                     let mut data_hdr = [0u8; 12];
                     if file.read_exact(&mut data_hdr).is_ok() && &data_hdr[0..4] == b"data" {
-                        let data_size = u64::from_le_bytes(data_hdr[4..12].try_into().unwrap());
+                        let data_size = crate::read_u64_le(&data_hdr, 4).unwrap_or(0);
                         let computed_end = data_offset.saturating_add(data_size);
                         if computed_end <= file_len {
                             min_audio_end = computed_end;
@@ -1116,8 +1118,10 @@ fn write_dsf_id3_tags(path: &Path, patch: &AudioTagPatch) -> AppResult<bool> {
     if &header[0..4] != b"DSD " {
         return Err(AppError::Parse(format!("文件不是 Sony DSF 格式: {}", path.display())));
     }
-    let dsd_chunk_size = u64::from_le_bytes(header[4..12].try_into().unwrap());
-    let metadata_pointer = u64::from_le_bytes(header[20..28].try_into().unwrap());
+    let dsd_chunk_size = crate::read_u64_le(&header, 4)
+        .ok_or_else(|| AppError::Parse(format!("无效的 DSF 文件头: {}", path.display())))?;
+    let metadata_pointer = crate::read_u64_le(&header, 20)
+        .ok_or_else(|| AppError::Parse(format!("无效的 DSF 文件头: {}", path.display())))?;
     if dsd_chunk_size < 28 || dsd_chunk_size >= file_len {
         return Err(AppError::Parse(format!("无效的 DSF 头块长度: {}", path.display())));
     }
@@ -1198,8 +1202,10 @@ fn write_dsf_cover(path: &Path, image_bytes: &[u8], mime: &str) -> AppResult<boo
     if &header[0..4] != b"DSD " {
         return Err(AppError::Parse(format!("文件不是 Sony DSF 格式: {}", path.display())));
     }
-    let dsd_chunk_size = u64::from_le_bytes(header[4..12].try_into().unwrap());
-    let metadata_pointer = u64::from_le_bytes(header[20..28].try_into().unwrap());
+    let dsd_chunk_size = crate::read_u64_le(&header, 4)
+        .ok_or_else(|| AppError::Parse(format!("无效的 DSF 文件头: {}", path.display())))?;
+    let metadata_pointer = crate::read_u64_le(&header, 20)
+        .ok_or_else(|| AppError::Parse(format!("无效的 DSF 文件头: {}", path.display())))?;
     if dsd_chunk_size < 28 || dsd_chunk_size >= file_len {
         return Err(AppError::Parse(format!("无效的 DSF 头块长度: {}", path.display())));
     }
@@ -2083,21 +2089,9 @@ impl LibraryService {
         let scan_generation = Utc::now().timestamp_millis().max(1);
         let mut progress_guard = ScanProgressGuard::new(self, emit_events);
 
-        // Use targeted prefix query for single-folder imports instead of loading the entire table.
-        let mut persistent_cache: HashMap<String, (u64, i64, String)> =
-            if single_folder_prefix && roots.len() == 1 {
-                let prefix_str = roots[0].to_string_lossy().into_owned();
-                self.db
-                    .load_local_probe_cache_for_prefix(&prefix_str)
-                    .map(|m| {
-                        m.into_iter()
-                            .map(|(k, entry)| (k, entry.into_tuple()))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            } else {
-                self.db.load_local_probe_cache_map().unwrap_or_default()
-            };
+        // Defer `local_file_probe_cache` loading strictly until after `scan_dir_cache` filtering:
+        // a 0-change hot incremental rescan reads 0 rows and allocates 0 B of `meta_json`.
+        let mut persistent_cache: HashMap<String, (u64, i64, String)> = HashMap::new();
         let mut pending_cache_upserts: HashMap<String, (u64, i64, String)> = HashMap::new();
 
         // Track canonicalized + lexical root keys ONCE (zero per-file canonicalize in hot loops).
@@ -2753,6 +2747,52 @@ impl LibraryService {
                 }
             }
             folder_cache_hits.push(false);
+        }
+
+        // Load `local_file_probe_cache` strictly on demand ONLY for cache-miss folder groups
+        // (0 rows read / 0 B meta_json allocated when every directory hits `scan_dir_cache`).
+        let miss_group_count = folder_cache_hits.iter().filter(|&&hit| !hit).count();
+        if miss_group_count > 0 {
+            if single_folder_prefix && roots.len() == 1 {
+                let prefix_str = roots[0].to_string_lossy().into_owned();
+                if let Ok(scoped) = self.db.load_local_probe_cache_for_prefix(&prefix_str) {
+                    persistent_cache.reserve(scoped.len());
+                    for (k, entry) in scoped {
+                        persistent_cache.insert(k, entry.into_tuple());
+                    }
+                }
+            } else {
+                let mut miss_paths: Vec<String> = Vec::new();
+                let mut seen_miss: HashSet<String> = HashSet::new();
+                for (grp_idx, group) in ordered_folder_groups.iter().enumerate() {
+                    if folder_cache_hits[grp_idx] {
+                        continue;
+                    }
+                    for bucket in &group.buckets {
+                        for p in &bucket.audio_files {
+                            let norm = normalize_path_key_lexical(p);
+                            if seen_miss.insert(norm.clone()) {
+                                miss_paths.push(norm);
+                            }
+                            let raw = p.to_string_lossy().into_owned();
+                            if seen_miss.insert(raw.clone()) {
+                                miss_paths.push(raw);
+                            }
+                        }
+                        for (p, _, _) in &bucket.file_sigs {
+                            let norm = normalize_path_key_lexical(p);
+                            if seen_miss.insert(norm.clone()) {
+                                miss_paths.push(norm);
+                            }
+                        }
+                    }
+                }
+                if !miss_paths.is_empty() {
+                    if let Ok(scoped) = self.db.load_local_probe_cache_for_paths(&miss_paths) {
+                        persistent_cache = scoped;
+                    }
+                }
+            }
         }
 
         for grp_idx in 0..ordered_folder_groups.len() {
@@ -3457,7 +3497,7 @@ impl LibraryService {
                     .iter()
                     .all(|t| t.norm_album_key.as_deref() == Some(cue_key))
         } else if all_sheets.is_empty() && distinct_standalone_keys.len() == 1 {
-            let the_key = *distinct_standalone_keys.iter().next().unwrap();
+            let the_key = distinct_standalone_keys.iter().next().copied().unwrap_or("");
             let tagged_count = all_standalone
                 .iter()
                 .filter(|t| t.norm_album_key.is_some())
@@ -7412,10 +7452,10 @@ fn pick_canonical_display(
         .map(|(s, _)| s.clone())
 }
 
-static ARTIST_COLLAB_DELIM_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"[&/、,;×＆／，；]").unwrap());
-static ARTIST_COLLAB_WORD_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(?:featuring|feat\.?|ft\.?|with)").unwrap());
+static ARTIST_COLLAB_DELIM_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"[&/、,;×＆／，；]").ok());
+static ARTIST_COLLAB_WORD_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?i)(?:featuring|feat\.?|ft\.?|with)").ok());
 
 fn trim_unbalanced_edge_parens(raw: &str) -> &str {
     let mut s = raw.trim();
@@ -7646,11 +7686,11 @@ pub fn resolve_album_artist(
     "Unknown Artist".to_string()
 }
 
-static DISC_NUMBER_EXTRACT_RE: Lazy<Regex> = Lazy::new(|| {
+static DISC_NUMBER_EXTRACT_RE: SafeRegex = SafeRegex::new(|| {
     Regex::new(
         r"(?i)^[\[\(【（\{]?\s*(?:(?:cd|disc|disk|lp|dvd|bd|sacd|vol(?:ume)?\.?)\s*[-_.#]?\s*(\d{1,3})|碟\s*(\d{1,3})|第\s*(\d{1,3}|[一二两兩三四五六七八九十]+)\s*[碟盘辑]|side\s*[-_]?\s*([a-h]|\d+))(?:$|[^A-Za-z0-9])",
     )
-    .unwrap()
+    .ok()
 });
 
 fn parse_cn_numeral(s: &str) -> Option<u32> {
@@ -7709,20 +7749,20 @@ pub fn parse_disc_number_from_folder(dir: &Path) -> Option<u32> {
     None
 }
 
-static RELEASE_YEAR_BRACKET_RE: Lazy<Regex> = Lazy::new(|| {
+static RELEASE_YEAR_BRACKET_RE: SafeRegex = SafeRegex::new(|| {
     Regex::new(
         r"[\(\[【（\{]\s*((?:19|20)\d{2})(?:[.\-/](?:0?[1-9]|1[0-2])(?:[.\-/](?:0?[1-9]|[12]\d|3[01]))?)?\s*[\)\]】）\}]",
     )
-    .unwrap()
+    .ok()
 });
-static RELEASE_YEAR_MONTH_RE: Lazy<Regex> = Lazy::new(|| {
+static RELEASE_YEAR_MONTH_RE: SafeRegex = SafeRegex::new(|| {
     Regex::new(
         r"(?:^|[^0-9])((?:19|20)\d{2})[.\-/](?:0?[1-9]|1[0-2])(?:[.\-/](?:0?[1-9]|[12]\d|3[01]))?(?:$|[^0-9])",
     )
-    .unwrap()
+    .ok()
 });
-static RELEASE_YEAR_WORD_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?:^|[^0-9])((?:19|20)\d{2})(?:$|[^0-9])").unwrap());
+static RELEASE_YEAR_WORD_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?:^|[^0-9])((?:19|20)\d{2})(?:$|[^0-9])").ok());
 
 /// Extract a valid release year (`1900..=2099`) from tags, SACD disc info, CUE `REM DATE`, or folder name
 /// (supporting `YYYY`, `(YYYY)`, `(YYYY.MM)`, and `YYYY.MM` / `YYYY-MM`).
@@ -7772,13 +7812,13 @@ pub fn extract_release_year(
         .filter(|&y| (1900..=2099).contains(&y))
 }
 
-static WORK_KEY_BRACKET_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"[\(\[【（\{][^\)\]】）\}]*[\)\]】）\}]").unwrap());
-static WORK_KEY_EDITION_TOKENS_RE: Lazy<Regex> = Lazy::new(|| {
+static WORK_KEY_BRACKET_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"[\(\[【（\{][^\)\]】）\}]*[\)\]】）\}]").ok());
+static WORK_KEY_EDITION_TOKENS_RE: SafeRegex = SafeRegex::new(|| {
     Regex::new(
         r"(?i)(?:^|[\s_\-]+)(?:flac|wav|aiff|dsd\d*|dsf|dff|alac|m4a|mp3|ogg|sacd|shm[\s_-]*sacd|shm[\s_-]*cd|uhqcd|hqcd|xrcd\d*|k2[\s_-]*hd|mqa|24k\s*gold|lp|hi[\s_-]*res|dxd|remaster(?:ed)?|deluxe|boxset|limited|first[\s_-]*press(?:ing)?|1st[\s_-]*press(?:ing)?|jp[\s_-]*(?:1st|first)[\s_-]*press(?:ing)?|\d+cd|(?:cd|disc|disk|dvd|lp|碟)\s*\d+|\d+bit|\d+(?:\.\d+)?khz|日首版|日本首版|首版|头版|日版|日本版|港版|台版|美版|欧版|母带版|复刻版?|典藏版?|黑胶|黑膠|现场|現場|精选|精選)+(?:$|[\s_\-]+)",
     )
-    .unwrap()
+    .ok()
 });
 
 fn normalize_work_key_part(raw: &str) -> String {
@@ -9155,11 +9195,11 @@ fn split_untagged_artist_title(stem: &str) -> Option<(String, String)> {
     Some((left.to_string(), right.to_string()))
 }
 
-static DISC_SUBFOLDER_RE: Lazy<Regex> = Lazy::new(|| {
+static DISC_SUBFOLDER_RE: SafeRegex = SafeRegex::new(|| {
     Regex::new(
         r"(?i)^[\[\(【（\{]?\s*(?:(?:(?:cd|disc|disk|lp|dvd|bd|sacd)\s*[-_.#]?\s*\d+|vol(?:ume)?\.?\s*[-_#]?\s*\d+|碟\s*\d+|第\s*[0-9一二两兩三四五六七八九十]+\s*[碟盘辑]|side\s*[-_]?\s*(?:[a-h]|\d+))(?:$|[^A-Za-z0-9])|(?:cd|disc|disk|sacd)\s*[\]\)】）\}]?$)",
     )
-    .unwrap()
+    .ok()
 });
 
 pub fn is_disc_subfolder(dir: &Path) -> bool {
@@ -9170,62 +9210,58 @@ pub fn is_disc_subfolder(dir: &Path) -> bool {
     !trimmed.is_empty() && DISC_SUBFOLDER_RE.is_match(trimmed)
 }
 
-static STRIP_DISC_EXACT_LATIN_99_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)^(?:cd|disc|disk)\s*[-_.#]?\s*0?([1-9]\d?)(?:\s*(?:of|/)\s*\d{1,2})?$")
-        .unwrap()
+static STRIP_DISC_EXACT_LATIN_99_RE: SafeRegex = SafeRegex::new(|| {
+    Regex::new(r"(?i)^(?:cd|disc|disk)\s*[-_.#]?\s*0?([1-9]\d?)(?:\s*(?:of|/)\s*\d{1,2})?$").ok()
 });
-static STRIP_DISC_EXACT_LATIN_9_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)^(?:dvd|lp|part|pt\.?)\s*[-_.#]?\s*0?([1-9])(?:\s*(?:of|/)\s*\d{1,2})?$")
-        .unwrap()
+static STRIP_DISC_EXACT_LATIN_9_RE: SafeRegex = SafeRegex::new(|| {
+    Regex::new(r"(?i)^(?:dvd|lp|part|pt\.?)\s*[-_.#]?\s*0?([1-9])(?:\s*(?:of|/)\s*\d{1,2})?$").ok()
 });
-static STRIP_DISC_EXACT_CJK_DIE_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^碟\s*[-_.#]?\s*0?([1-9]\d?)$").unwrap());
-static STRIP_DISC_EXACT_CJK_DI_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^第\s*([0-9]{1,2}|[一二两兩三四五六七八九十]+)\s*[碟盘辑张張盤輯]$").unwrap()
+static STRIP_DISC_EXACT_CJK_DIE_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"^碟\s*[-_.#]?\s*0?([1-9]\d?)$").ok());
+static STRIP_DISC_EXACT_CJK_DI_RE: SafeRegex = SafeRegex::new(|| {
+    Regex::new(r"^第\s*([0-9]{1,2}|[一二两兩三四五六七八九十]+)\s*[碟盘辑张張盤輯]$").ok()
 });
-static STRIP_DISC_EXACT_CJK_PIAN_BRACKETED_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^([上中下])(?:篇|册|卷|集|碟)?$").unwrap());
+static STRIP_DISC_EXACT_CJK_PIAN_BRACKETED_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"^([上中下])(?:篇|册|卷|集|碟)?$").ok());
 
-static STRIP_DISC_TAIL_LATIN_99_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(?:cd|disc|disk)\s*[-_.#]?\s*0?([1-9]\d?)(?:\s*(?:of|/)\s*\d{1,2})?$")
-        .unwrap()
+static STRIP_DISC_TAIL_LATIN_99_RE: SafeRegex = SafeRegex::new(|| {
+    Regex::new(r"(?i)(?:cd|disc|disk)\s*[-_.#]?\s*0?([1-9]\d?)(?:\s*(?:of|/)\s*\d{1,2})?$").ok()
 });
-static STRIP_DISC_TAIL_LATIN_9_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(?:dvd|lp|part|pt\.?)\s*[-_.#]?\s*0?([1-9])(?:\s*(?:of|/)\s*\d{1,2})?$")
-        .unwrap()
+static STRIP_DISC_TAIL_LATIN_9_RE: SafeRegex = SafeRegex::new(|| {
+    Regex::new(r"(?i)(?:dvd|lp|part|pt\.?)\s*[-_.#]?\s*0?([1-9])(?:\s*(?:of|/)\s*\d{1,2})?$").ok()
 });
-static STRIP_DISC_TAIL_CJK_DIE_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"碟\s*[-_.#]?\s*0?([1-9]\d?)$").unwrap());
-static STRIP_DISC_TAIL_CJK_DI_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"第\s*([0-9]{1,2}|[一二两兩三四五六七八九十]+)\s*[碟盘辑张張盤輯]$").unwrap()
+static STRIP_DISC_TAIL_CJK_DIE_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"碟\s*[-_.#]?\s*0?([1-9]\d?)$").ok());
+static STRIP_DISC_TAIL_CJK_DI_RE: SafeRegex = SafeRegex::new(|| {
+    Regex::new(r"第\s*([0-9]{1,2}|[一二两兩三四五六七八九十]+)\s*[碟盘辑张張盤輯]$").ok()
 });
-static STRIP_DISC_TAIL_CJK_PIAN_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"([上中下])篇$").unwrap());
+static STRIP_DISC_TAIL_CJK_PIAN_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"([上中下])篇$").ok());
 
-static STRIP_DISC_TRAILING_BRACKET_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(\([^()]*\)|\[[^\[\]]*\]|【[^【】]*】|（[^（）]*）|\{[^{}]*\})$").unwrap()
+static STRIP_DISC_TRAILING_BRACKET_RE: SafeRegex = SafeRegex::new(|| {
+    Regex::new(r"(\([^()]*\)|\[[^\[\]]*\]|【[^【】]*】|（[^（）]*）|\{[^{}]*\})$").ok()
 });
-static STRIP_DISC_RANGE_PREFIX_RE: Lazy<Regex> = Lazy::new(|| {
+static STRIP_DISC_RANGE_PREFIX_RE: SafeRegex = SafeRegex::new(|| {
     Regex::new(
         r"(?i)(?:(?:cd|disc|disk|dvd|lp|part|pt\.?)\s*[-_.#]?\s*\d{1,2}|碟\s*\d{1,2}|第\s*(?:[0-9]{1,2}|[一二两兩三四五六七八九十]+)\s*[碟盘辑张張盤輯])\s*[-~+&–—到至]\s*$",
     )
-    .unwrap()
+    .ok()
 });
-static TRAILING_ONE_SQUARE_TAG_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\s*(?:\[[^\[\]]*\]|【[^【】]*】)$").unwrap());
-static TRAILING_ONE_PAREN_TAG_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\s*(?:\(([^()]*)\)|（([^（）]*)）)$").unwrap());
-static FORMAT_TAG_HINT_RE: Lazy<Regex> = Lazy::new(|| {
+static TRAILING_ONE_SQUARE_TAG_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"\s*(?:\[[^\[\]]*\]|【[^【】]*】)$").ok());
+static TRAILING_ONE_PAREN_TAG_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"\s*(?:\(([^()]*)\)|（([^（）]*)）)$").ok());
+static FORMAT_TAG_HINT_RE: SafeRegex = SafeRegex::new(|| {
     Regex::new(
         r"(?i)(?:wav|flac|cue|ape|dsd\d*|dsf|dff|sacd|mqa|alac|aiff|mp3|hi[\s_-]*res|lossless|\d{2}\s*[-/]\s*(?:44(?:\.1)?|48|88(?:\.2)?|96|176(?:\.4)?|192|352(?:\.8)?|384)|\d+bit|\d+(?:\.\d+)?khz|无损|無損|整轨|整軌|分轨|分軌|抓轨|抓軌|母带|母帶)",
     )
-    .unwrap()
+    .ok()
 });
-static TRAILING_BARE_FORMAT_TOKEN_RE: Lazy<Regex> = Lazy::new(|| {
+static TRAILING_BARE_FORMAT_TOKEN_RE: SafeRegex = SafeRegex::new(|| {
     Regex::new(
         r"(?i)[\s\-_+]+(?:wav\+cue|flac\+cue|ape\+cue|wav|flac|aiff|alac|ape|mp3|dsd\d*|dsf|dff|sacd|mqa|hi[\s_-]*res|lossless|24bit|16bit|\d{2}-\d{2,3}|无损|無損|整轨|整軌|分轨|分軌)$",
     )
-    .unwrap()
+    .ok()
 });
 
 fn parse_exact_bracketed_disc_marker(inner: &str) -> Option<u32> {
@@ -9427,17 +9463,18 @@ pub fn strip_disc_suffix(raw: &str) -> (String, Option<u32>) {
             }
         }
         if let Some(caps) = TRAILING_ONE_PAREN_TAG_RE.captures(work) {
-            let full = caps.get(0).unwrap();
-            let inner = caps
-                .get(1)
-                .or_else(|| caps.get(2))
-                .map(|m| m.as_str())
-                .unwrap_or_default();
-            if FORMAT_TAG_HINT_RE.is_match(inner) {
-                let head = work[..full.start()].trim_end();
-                if !head.is_empty() && head.len() < work.len() {
-                    work = head;
-                    continue;
+            if let Some(full) = caps.get(0) {
+                let inner = caps
+                    .get(1)
+                    .or_else(|| caps.get(2))
+                    .map(|m| m.as_str())
+                    .unwrap_or_default();
+                if FORMAT_TAG_HINT_RE.is_match(inner) {
+                    let head = work[..full.start()].trim_end();
+                    if !head.is_empty() && head.len() < work.len() {
+                        work = head;
+                        continue;
+                    }
                 }
             }
         }
@@ -9570,18 +9607,18 @@ pub fn is_shared_or_singles_dir(dir: &Path) -> bool {
         .is_some_and(is_generic_category_dir_name)
 }
 
-static FOLDER_PURE_DATE_RE: Lazy<Regex> = Lazy::new(|| {
+static FOLDER_PURE_DATE_RE: SafeRegex = SafeRegex::new(|| {
     Regex::new(r"^(?:19|20)\d{2}(?:[.\-/](?:0?[1-9]|1[0-2])(?:[.\-/](?:0?[1-9]|[12]\d|3[01]))?)?$")
-        .unwrap()
+        .ok()
 });
-static FOLDER_ARTIST_YEAR_RE: Lazy<Regex> = Lazy::new(|| {
+static FOLDER_ARTIST_YEAR_RE: SafeRegex = SafeRegex::new(|| {
     Regex::new(
         r"^(.+?)[.\s]+((?:19|20)\d{2})(?:[.\-/](?:0?[1-9]|1[0-2])(?:[.\-/](?:0?[1-9]|[12]\d|3[01]))?)?$",
     )
-    .unwrap()
+    .ok()
 });
-static PARENT_PINYIN_PREFIX_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^([A-Za-z])\s*[-_.]\s*(.+)$").unwrap());
+static PARENT_PINYIN_PREFIX_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"^([A-Za-z])\s*[-_.]\s*(.+)$").ok());
 
 fn strip_optional_pinyin_prefix(name: &str) -> String {
     if let Some(caps) = PARENT_PINYIN_PREFIX_RE.captures(name) {
@@ -9745,30 +9782,29 @@ fn parse_folder_album_info(dir: &Path) -> (Option<String>, String) {
     (infer_artist_from_parent_dir(dir), cleaned)
 }
 
-static EDITION_SHM_SACD_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(?:^|[^A-Za-z0-9])shm[\s_-]*sacd(?:$|[^A-Za-z0-9])").unwrap());
-static EDITION_SHM_CD_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(?:^|[^A-Za-z0-9])shm[\s_-]*cd(?:$|[^A-Za-z0-9])").unwrap());
-static EDITION_SACD_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(?:^|[^A-Za-z0-9])sacd(?:$|[^A-Za-z0-9])").unwrap());
-static EDITION_XRCD24_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(?:^|[^A-Za-z0-9])xrcd[\s_-]*24(?:$|[^A-Za-z0-9])").unwrap());
-static EDITION_XRCD_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(?:^|[^A-Za-z0-9])xrcd2?(?:$|[^A-Za-z0-9])").unwrap());
-static EDITION_K2HD_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(?:^|[^A-Za-z0-9])k2[\s_-]*hd(?:$|[^A-Za-z0-9])").unwrap());
-static EDITION_MQA_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(?:^|[^A-Za-z0-9])mqa(?:$|[^A-Za-z0-9])").unwrap());
-static EDITION_JP_FIRST_PRESS_RE: Lazy<Regex> = Lazy::new(|| {
+static EDITION_SHM_SACD_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?i)(?:^|[^A-Za-z0-9])shm[\s_-]*sacd(?:$|[^A-Za-z0-9])").ok());
+static EDITION_SHM_CD_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?i)(?:^|[^A-Za-z0-9])shm[\s_-]*cd(?:$|[^A-Za-z0-9])").ok());
+static EDITION_SACD_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?i)(?:^|[^A-Za-z0-9])sacd(?:$|[^A-Za-z0-9])").ok());
+static EDITION_XRCD24_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?i)(?:^|[^A-Za-z0-9])xrcd[\s_-]*24(?:$|[^A-Za-z0-9])").ok());
+static EDITION_XRCD_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?i)(?:^|[^A-Za-z0-9])xrcd2?(?:$|[^A-Za-z0-9])").ok());
+static EDITION_K2HD_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?i)(?:^|[^A-Za-z0-9])k2[\s_-]*hd(?:$|[^A-Za-z0-9])").ok());
+static EDITION_MQA_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?i)(?:^|[^A-Za-z0-9])mqa(?:$|[^A-Za-z0-9])").ok());
+static EDITION_JP_FIRST_PRESS_RE: SafeRegex = SafeRegex::new(|| {
     Regex::new(r"(?i)(?:^|[^A-Za-z0-9])jp[\s_-]*(?:1st|first)[\s_-]*press(?:ing)?(?:$|[^A-Za-z0-9])")
-        .unwrap()
+        .ok()
 });
-static EDITION_FIRST_PRESS_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(?:^|[^A-Za-z0-9])(?:first|1st)[\s_-]*press(?:ing)?(?:$|[^A-Za-z0-9])")
-        .unwrap()
+static EDITION_FIRST_PRESS_RE: SafeRegex = SafeRegex::new(|| {
+    Regex::new(r"(?i)(?:^|[^A-Za-z0-9])(?:first|1st)[\s_-]*press(?:ing)?(?:$|[^A-Za-z0-9])").ok()
 });
-static EDITION_REMASTER_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(?:^|[^A-Za-z0-9])remaster(?:ed)?(?:$|[^A-Za-z0-9])").unwrap());
+static EDITION_REMASTER_RE: SafeRegex =
+    SafeRegex::new(|| Regex::new(r"(?i)(?:^|[^A-Za-z0-9])remaster(?:ed)?(?:$|[^A-Za-z0-9])").ok());
 
 pub fn extract_edition_suffix(folder_name: &str, album_title: &str) -> Option<String> {
     let decoded_folder = decode_html_entities_text(folder_name);

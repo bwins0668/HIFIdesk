@@ -92,17 +92,87 @@ pub const ALLOWED_UPLOAD_EXTENSIONS: &[&str] = &[
 
 const MAX_REQUEST_LINE_BYTES: usize = 16 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HEADER_COUNT: usize = 128;
+const MAX_CHUNK_LINE_BYTES: usize = 256;
 const MAX_DIFF_BODY_BYTES: usize = 4 * 1024 * 1024;
 const STREAM_BUF_BYTES: usize = 64 * 1024;
 /// Maximum concurrent HTTP connections handled simultaneously on 4GB RAM DAPs.
 const MAX_CONCURRENT_HTTP_CONNECTIONS: usize = 16;
+/// Maximum total accepted TCP tasks (active + queued waiting for a connection permit).
+const MAX_ACCEPTED_HTTP_TASKS: usize = 48;
+/// Maximum concurrent fast-reject tasks sending 503 when `MAX_ACCEPTED_HTTP_TASKS` is saturated.
+const MAX_CONCURRENT_BUSY_REJECTS: usize = 8;
 /// Maximum concurrent streaming file uploads writing to exFAT MicroSD (`2 * 192 KiB < 512 KiB` RAM).
 const MAX_CONCURRENT_UPLOAD_STREAMS: usize = 2;
 const STATUS_EMIT_INTERVAL: Duration = Duration::from_millis(200);
 const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS);
+const REQUEST_HEAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
+const CONN_PERMIT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
+const UPLOAD_PERMIT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(60);
 const CHUNKED_SPACE_CHECK_INTERVAL_BYTES: u64 = 4 * 1024 * 1024;
 const SWEEP_SYNCPART_MAX_DEPTH: usize = 8;
 const SWEEP_SYNCPART_ENTRY_BUDGET: usize = 100_000;
+
+/// Configure accepted LAN TCP sockets with `TCP_NODELAY` plus OS-level keepalive &
+/// `TCP_USER_TIMEOUT` (Linux/Android) so dead Wi-Fi peers or half-open sockets reclaim quickly.
+fn configure_accepted_lan_socket(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let enable: libc::c_int = 1;
+        // SAFETY: `fd` is a valid live TCP socket owned by `stream`, and `enable` is a valid c_int.
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                (&enable as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            const TCP_USER_TIMEOUT_OPT: libc::c_int = 18;
+            let keepidle: libc::c_int = 15;
+            let keepintvl: libc::c_int = 5;
+            let keepcnt: libc::c_int = 3;
+            let user_timeout_ms: libc::c_int = 30_000;
+            // SAFETY: `fd` is a valid live TCP socket and each option points to a stack c_int.
+            unsafe {
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPIDLE,
+                    (&keepidle as *const libc::c_int).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPINTVL,
+                    (&keepintvl as *const libc::c_int).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPCNT,
+                    (&keepcnt as *const libc::c_int).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    TCP_USER_TIMEOUT_OPT,
+                    (&user_timeout_ms as *const libc::c_int).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+    }
+}
 
 pub type AutoScanCallback = Arc<dyn Fn(PathBuf) + Send + Sync + 'static>;
 
@@ -883,6 +953,12 @@ struct CachedLanManifest {
     total_tracks: u32,
 }
 
+struct CachedLanPlaylists {
+    library_gen: u64,
+    target_root: PathBuf,
+    items: Vec<serde_json::Value>,
+}
+
 struct SyncMetrics {
     status: LanSyncStatus,
     last_client_ip: Option<String>,
@@ -894,6 +970,7 @@ struct SyncMetrics {
     window_start: Instant,
     window_bytes: u64,
     manifest_cache: Option<CachedLanManifest>,
+    playlists_cache: Option<CachedLanPlaylists>,
 }
 
 struct ActiveLanHandle {
@@ -1078,6 +1155,7 @@ impl LanSyncServer {
                 window_start: Instant::now(),
                 window_bytes: 0,
                 manifest_cache: None,
+                playlists_cache: None,
             })),
             active: Mutex::new(None),
             scan_debounce,
@@ -1090,6 +1168,7 @@ impl LanSyncServer {
         *guard = Some(db);
         if let Ok(mut m) = self.metrics.lock() {
             m.manifest_cache = None;
+            m.playlists_cache = None;
         }
     }
 
@@ -1328,6 +1407,8 @@ impl LanSyncServer {
         );
         let debouncer_for_loop = Arc::clone(&debouncer);
         let active_tmp_for_loop = Arc::clone(&active_tmp_paths);
+        let accepted_sem = Arc::new(Semaphore::new(MAX_ACCEPTED_HTTP_TASKS));
+        let busy_reject_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_BUSY_REJECTS));
         let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNECTIONS));
         let upload_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOAD_STREAMS));
 
@@ -1392,7 +1473,26 @@ impl LanSyncServer {
                     }
                     accepted = listener.accept() => {
                         match accepted {
-                            Ok((stream, peer_addr)) => {
+                            Ok((mut stream, peer_addr)) => {
+                                configure_accepted_lan_socket(&stream);
+                                let Ok(accepted_permit) = Arc::clone(&accepted_sem).try_acquire_owned() else {
+                                    if let Ok(reject_permit) = Arc::clone(&busy_reject_sem).try_acquire_owned() {
+                                        tokio::spawn(async move {
+                                            let _rp = reject_permit;
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_secs(2),
+                                                write_error_response(
+                                                    &mut stream,
+                                                    "503 Service Unavailable",
+                                                    "SERVER_BUSY",
+                                                    "局域网传输服务连接已满，请稍后重试",
+                                                ),
+                                            )
+                                            .await;
+                                        });
+                                    }
+                                    continue;
+                                };
                                 let m = Arc::clone(&metrics);
                                 let s = Arc::clone(&sink);
                                 let db_opt = db_snapshot.clone();
@@ -1403,12 +1503,33 @@ impl LanSyncServer {
                                 let c_sem = Arc::clone(&conn_sem);
                                 let u_sem = Arc::clone(&upload_sem);
                                 tokio::spawn(async move {
-                                    let Ok(_conn_permit) = c_sem.acquire_owned().await else {
-                                        return;
+                                    let _acc_permit = accepted_permit;
+                                    let conn_permit = match tokio::time::timeout(
+                                        CONN_PERMIT_ACQUIRE_TIMEOUT,
+                                        c_sem.acquire_owned(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(p)) => p,
+                                        Ok(Err(_)) => return,
+                                        Err(_) => {
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_secs(2),
+                                                write_error_response(
+                                                    &mut stream,
+                                                    "503 Service Unavailable",
+                                                    "SERVER_BUSY",
+                                                    "局域网传输服务连接繁忙，请稍后重试",
+                                                ),
+                                            )
+                                            .await;
+                                            return;
+                                        }
                                     };
                                     if let Err(err) = handle_http_connection(stream, peer_addr, r, m, s, db_opt, hb_opt, d, t, u_sem).await {
                                         warn!("LAN sync HTTP connection error: {err}");
                                     }
+                                    drop(conn_permit);
                                 });
                             }
                             Err(err) => {
@@ -1473,26 +1594,68 @@ impl Drop for LanSyncServer {
 // Minimal Zero-Dependency Async HTTP/1.1 Handler
 // ============================================================================
 
-struct ParsedRequestHead {
-    method: String,
-    path: String,
-    query: String,
-    content_length: Option<u64>,
-    is_chunked: bool,
-    expect_continue: bool,
-    pin_header: Option<String>,
-    rel_header: Option<String>,
-    range_header: Option<String>,
+pub(crate) struct ParsedRequestHead {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) query: String,
+    pub(crate) content_length: Option<u64>,
+    pub(crate) is_chunked: bool,
+    pub(crate) expect_continue: bool,
+    pub(crate) pin_header: Option<String>,
+    pub(crate) rel_header: Option<String>,
+    pub(crate) range_header: Option<String>,
 }
 
-async fn read_line_with_timeout(
+/// Read a single `\n`-terminated line without ever buffering more than `max_bytes` in RAM
+/// (replaces unbounded `AsyncBufReadExt::read_line` to prevent OOM DoS on missing newlines).
+async fn read_bounded_line_with_timeout(
     reader: &mut BufReader<TcpStream>,
     buf: &mut String,
+    max_bytes: usize,
+    timeout: Duration,
+    too_long_err: AppError,
 ) -> AppResult<usize> {
-    tokio::time::timeout(IDLE_CONNECTION_TIMEOUT, reader.read_line(buf))
-        .await
-        .map_err(|_| AppError::Network("局域网连接空闲超时 (30s)".to_string()))?
-        .map_err(AppError::from)
+    buf.clear();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut raw = Vec::with_capacity(max_bytes.min(256));
+
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(AppError::Network("局域网连接读取超时".to_string()));
+        }
+        let chunk = tokio::time::timeout(remaining, reader.fill_buf())
+            .await
+            .map_err(|_| AppError::Network("局域网连接读取超时".to_string()))?
+            .map_err(AppError::from)?;
+
+        if chunk.is_empty() {
+            break;
+        }
+
+        if let Some(nl_pos) = chunk.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if raw.len().saturating_add(take) > max_bytes {
+                return Err(too_long_err);
+            }
+            raw.extend_from_slice(&chunk[..take]);
+            reader.consume(take);
+            break;
+        } else {
+            let take = chunk.len();
+            if raw.len().saturating_add(take) > max_bytes {
+                return Err(too_long_err);
+            }
+            raw.extend_from_slice(chunk);
+            reader.consume(take);
+        }
+    }
+
+    let len = raw.len();
+    if len > 0 {
+        buf.push_str(&String::from_utf8_lossy(&raw));
+    }
+    Ok(len)
 }
 
 async fn read_with_timeout(
@@ -1527,13 +1690,25 @@ async fn write_all_with_timeout(stream: &mut TcpStream, data: &[u8]) -> AppResul
 async fn read_request_head(
     reader: &mut BufReader<TcpStream>,
 ) -> AppResult<Option<ParsedRequestHead>> {
+    read_request_head_with_budget(reader, REQUEST_HEAD_TOTAL_TIMEOUT).await
+}
+
+pub(crate) async fn read_request_head_with_budget(
+    reader: &mut BufReader<TcpStream>,
+    total_budget: Duration,
+) -> AppResult<Option<ParsedRequestHead>> {
+    let head_deadline = tokio::time::Instant::now() + total_budget;
     let mut request_line = String::with_capacity(512);
-    let n = read_line_with_timeout(reader, &mut request_line).await?;
+    let n = read_bounded_line_with_timeout(
+        reader,
+        &mut request_line,
+        MAX_REQUEST_LINE_BYTES,
+        total_budget,
+        AppError::InvalidInput("HTTP 请求行过长".to_string()),
+    )
+    .await?;
     if n == 0 {
         return Ok(None);
-    }
-    if request_line.len() > MAX_REQUEST_LINE_BYTES {
-        return Err(AppError::InvalidInput("HTTP 请求行过长".to_string()));
     }
 
     let mut parts = request_line.trim().split_whitespace();
@@ -1551,16 +1726,33 @@ async fn read_request_head(
     };
 
     let mut total_hdr_bytes = n;
+    let mut header_count = 0usize;
     let mut content_length = None;
     let mut is_chunked = false;
     let mut expect_continue = false;
     let mut pin_header = None;
     let mut rel_header = None;
     let mut range_header = None;
+    let mut line = String::with_capacity(256);
 
     loop {
-        let mut line = String::new();
-        let got = read_line_with_timeout(reader, &mut line).await?;
+        let remaining_budget =
+            head_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining_budget.is_zero() {
+            return Err(AppError::Network("HTTP 请求头接收总超时".to_string()));
+        }
+        let max_line = MAX_REQUEST_LINE_BYTES.min(MAX_HEADER_BYTES.saturating_sub(total_hdr_bytes));
+        if max_line == 0 {
+            return Err(AppError::SecurityViolation("HTTP 请求头过大".to_string()));
+        }
+        let got = read_bounded_line_with_timeout(
+            reader,
+            &mut line,
+            max_line,
+            remaining_budget,
+            AppError::SecurityViolation("HTTP 请求头过大".to_string()),
+        )
+        .await?;
         if got == 0 {
             break;
         }
@@ -1571,6 +1763,12 @@ async fn read_request_head(
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADER_COUNT {
+            return Err(AppError::SecurityViolation(
+                "HTTP 请求头数量超过上限".to_string(),
+            ));
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             let key = k.trim();
@@ -2127,7 +2325,17 @@ fn build_lan_album_detail(
         return Ok(None);
     };
     let tracks = db.get_album_tracks(&alb.id)?;
-    let probe_sizes = db.load_local_probe_cache_map().unwrap_or_default();
+    let phys_paths: Vec<String> = tracks
+        .iter()
+        .map(|tr| {
+            crate::audio::scanner::extract_physical_path_from_uri_or_path(&tr.file_path)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let probe_sizes = db
+        .load_probe_file_sizes_for_paths(&phys_paths)
+        .unwrap_or_default();
 
     let mut seen_phys: HashSet<String> = HashSet::new();
     let mut album_bytes: u64 = 0;
@@ -2139,7 +2347,7 @@ fn build_lan_album_detail(
         let phys_str = phys_path.to_string_lossy().into_owned();
         let fsize = probe_sizes
             .get(&phys_str)
-            .map(|(sz, _, _)| *sz)
+            .copied()
             .or_else(|| std::fs::metadata(&phys_path).ok().map(|m| m.len()))
             .unwrap_or(0);
         let phys_key = normalize_rel_lookup_key(&phys_str);
@@ -3425,20 +3633,68 @@ fn sync_lan_playlists_into_db(
     Ok(results)
 }
 
+fn build_lan_playlists_catalog_cached(
+    db: &Database,
+    metrics: &Arc<Mutex<SyncMetrics>>,
+    target_root: &Path,
+) -> AppResult<Vec<serde_json::Value>> {
+    let cur_gen = db.library_generation();
+    if cur_gen > 0 {
+        let m = metrics.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ref cached) = m.playlists_cache {
+            if cached.library_gen == cur_gen && cached.target_root == target_root {
+                return Ok(cached.items.clone());
+            }
+        }
+    }
+
+    let items = build_lan_playlists_catalog(db, target_root)?;
+    if cur_gen > 0 {
+        let mut m = metrics.lock().unwrap_or_else(|p| p.into_inner());
+        m.playlists_cache = Some(CachedLanPlaylists {
+            library_gen: cur_gen,
+            target_root: target_root.to_path_buf(),
+            items: items.clone(),
+        });
+    }
+    Ok(items)
+}
+
 fn build_lan_playlists_catalog(db: &Database, target_root: &Path) -> AppResult<Vec<serde_json::Value>> {
     let playlists = db.list_playlists()?;
+    if playlists.is_empty() {
+        return Ok(Vec::new());
+    }
     let albums = db.list_local_albums(None, None, false).unwrap_or_default();
     let album_titles: HashMap<String, String> =
         albums.into_iter().map(|a| (a.id, a.title)).collect();
-    let probe_sizes = db.load_local_probe_cache_map().unwrap_or_default();
+    let tracks_by_playlist = db.list_all_playlist_tracks_by_playlist().unwrap_or_default();
+
+    let mut phys_paths_seen: HashSet<String> = HashSet::new();
+    let mut phys_paths: Vec<String> = Vec::new();
+    for tracks in tracks_by_playlist.values() {
+        for tr in tracks {
+            let phys = crate::audio::scanner::extract_physical_path_from_uri_or_path(&tr.file_path);
+            let phys_str = phys.to_string_lossy().into_owned();
+            if !phys_str.is_empty() && phys_paths_seen.insert(phys_str.clone()) {
+                phys_paths.push(phys_str);
+            }
+        }
+    }
+    let probe_sizes = db
+        .load_probe_file_sizes_for_paths(&phys_paths)
+        .unwrap_or_default();
 
     let mut out = Vec::with_capacity(playlists.len());
     for pl in playlists {
-        let tracks = db.get_playlist_tracks(&pl.id).unwrap_or_default();
+        let tracks = tracks_by_playlist
+            .get(&pl.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let mut m3u8_lines = Vec::with_capacity(tracks.len() + 1);
         m3u8_lines.push("#EXTM3U".to_string());
         let mut track_items = Vec::with_capacity(tracks.len());
-        for tr in &tracks {
+        for tr in tracks {
             let rel = compute_track_relative_path_for_lan(target_root, tr);
             if !rel.is_empty() {
                 m3u8_lines.push(rel.clone());
@@ -3450,7 +3706,7 @@ fn build_lan_playlists_catalog(db: &Database, target_root: &Path) -> AppResult<V
             let fsize = sacd_virtual_dsf_len.unwrap_or_else(|| {
                 probe_sizes
                     .get(&phys_str)
-                    .map(|(sz, _, _)| *sz)
+                    .copied()
                     .or_else(|| std::fs::metadata(&phys).ok().map(|m| m.len()))
                     .unwrap_or(0)
             });
@@ -3512,8 +3768,22 @@ async fn handle_http_connection(
     upload_sem: Arc<Semaphore>,
 ) -> AppResult<()> {
     let mut reader = BufReader::with_capacity(STREAM_BUF_BYTES, stream);
-    let Some(head) = read_request_head(&mut reader).await? else {
-        return Ok(());
+    let head = match read_request_head(&mut reader).await {
+        Ok(Some(h)) => h,
+        Ok(None) => return Ok(()),
+        Err(err) => {
+            let status_line = match &err {
+                AppError::SecurityViolation(_) => "431 Request Header Fields Too Large",
+                AppError::Network(_) => "408 Request Timeout",
+                _ => "400 Bad Request",
+            };
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                write_error_response(reader.get_mut(), status_line, err.code(), &err.to_string()),
+            )
+            .await;
+            return Err(err);
+        }
     };
 
     if head.method == "OPTIONS" {
@@ -4233,8 +4503,9 @@ async fn handle_http_connection(
                 return Ok(());
             };
             let root_clone = Arc::clone(&target_root);
+            let metrics_clone = Arc::clone(&metrics);
             let playlists = tokio::task::spawn_blocking(move || {
-                build_lan_playlists_catalog(&db_for_pl, &root_clone)
+                build_lan_playlists_catalog_cached(&db_for_pl, &metrics_clone, &root_clone)
             })
             .await
             .map_err(|e| AppError::Internal(format!("读取歌单清单失败: {e}")))??;
@@ -4441,9 +4712,12 @@ async fn handle_http_connection(
 
             let root_clone = Arc::clone(&target_root);
             let db_after = db_for_sync.clone();
+            let metrics_clone = Arc::clone(&metrics);
             let (synced, all_playlists) = tokio::task::spawn_blocking(move || {
                 let synced = sync_lan_playlists_into_db(&db_for_sync, &root_clone, items)?;
-                let all_pl = build_lan_playlists_catalog(&db_after, &root_clone).unwrap_or_default();
+                let all_pl =
+                    build_lan_playlists_catalog_cached(&db_after, &metrics_clone, &root_clone)
+                        .unwrap_or_default();
                 Ok::<_, AppError>((synced, all_pl))
             })
             .await
@@ -4560,12 +4834,29 @@ async fn handle_http_connection(
                 return Ok(());
             }
 
-            // Acquire bounded upload stream permit so multi-GB SACD ISO / 50-file batches never
-            // exceed 2 active 64 KiB file streams in RAM or thrash slow exFAT MicroSD cards.
-            let _upload_permit = upload_sem
-                .acquire()
-                .await
-                .map_err(|_| AppError::Internal("LAN 上传并发队列已关闭".to_string()))?;
+            // Acquire bounded upload stream permit with a finite timeout so stalled uploads
+            // never block callers indefinitely on slow exFAT MicroSD cards.
+            let _upload_permit = match tokio::time::timeout(
+                UPLOAD_PERMIT_ACQUIRE_TIMEOUT,
+                upload_sem.acquire(),
+            )
+            .await
+            {
+                Ok(Ok(p)) => p,
+                Ok(Err(_)) => {
+                    return Err(AppError::Internal("LAN 上传并发队列已关闭".to_string()));
+                }
+                Err(_) => {
+                    write_error_response(
+                        reader.get_mut(),
+                        "503 Service Unavailable",
+                        "UPLOAD_BUSY",
+                        "当前上传队列繁忙，请稍后重试",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
 
             // `statvfs` free-space guard before creating temp files or accepting bytes.
             let (total_bytes, free_bytes, _) = dual_storage::query_volume_space(&target_root);
@@ -4737,9 +5028,16 @@ async fn read_bounded_body(
 ) -> AppResult<Vec<u8>> {
     if head.is_chunked {
         let mut out = Vec::new();
+        let mut size_line = String::with_capacity(64);
         loop {
-            let mut size_line = String::new();
-            let got = read_line_with_timeout(reader, &mut size_line).await?;
+            let got = read_bounded_line_with_timeout(
+                reader,
+                &mut size_line,
+                MAX_CHUNK_LINE_BYTES,
+                IDLE_CONNECTION_TIMEOUT,
+                AppError::Parse("chunked 分块长度行过长".to_string()),
+            )
+            .await?;
             if got == 0 {
                 break;
             }
@@ -4747,8 +5045,15 @@ async fn read_bounded_body(
             let chunk_len = usize::from_str_radix(hex_part, 16)
                 .map_err(|_| AppError::Parse("无效的 chunked 长度".to_string()))?;
             if chunk_len == 0 {
-                let mut crlf = String::new();
-                let _ = read_line_with_timeout(reader, &mut crlf).await;
+                let mut crlf = String::with_capacity(16);
+                let _ = read_bounded_line_with_timeout(
+                    reader,
+                    &mut crlf,
+                    MAX_CHUNK_LINE_BYTES,
+                    IDLE_CONNECTION_TIMEOUT,
+                    AppError::Parse("chunked 结束行过长".to_string()),
+                )
+                .await;
                 break;
             }
             if out.len().saturating_add(chunk_len) > max_bytes {
@@ -4830,9 +5135,16 @@ async fn stream_upload_to_file(
     };
 
     if head.is_chunked {
+        let mut size_line = String::with_capacity(64);
         loop {
-            let mut size_line = String::new();
-            let got = read_line_with_timeout(reader, &mut size_line).await?;
+            let got = read_bounded_line_with_timeout(
+                reader,
+                &mut size_line,
+                MAX_CHUNK_LINE_BYTES,
+                IDLE_CONNECTION_TIMEOUT,
+                AppError::Parse("chunked 上传分块长度行过长".to_string()),
+            )
+            .await?;
             if got == 0 {
                 break;
             }
@@ -4840,8 +5152,15 @@ async fn stream_upload_to_file(
             let mut remaining = u64::from_str_radix(hex_part, 16)
                 .map_err(|_| AppError::Parse("无效的 chunked 上传分块长度".to_string()))?;
             if remaining == 0 {
-                let mut trailer = String::new();
-                let _ = read_line_with_timeout(reader, &mut trailer).await;
+                let mut trailer = String::with_capacity(16);
+                let _ = read_bounded_line_with_timeout(
+                    reader,
+                    &mut trailer,
+                    MAX_CHUNK_LINE_BYTES,
+                    IDLE_CONNECTION_TIMEOUT,
+                    AppError::Parse("chunked 上传结束行过长".to_string()),
+                )
+                .await;
                 break;
             }
             while remaining > 0 {

@@ -1808,14 +1808,55 @@ pub async fn fetch_online_lyrics_lrclib(
     }
 
     let cache_path = lyrics_cache_file_path(files_dir, cache_key);
-    if let Some(parent) = cache_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let tmp_path = cache_path.with_extension("lrc.tmp");
-    if fs::write(&tmp_path, matched_text.as_bytes()).is_ok() {
-        let _ = fs::rename(&tmp_path, &cache_path);
-    }
+    let _ = write_file_atomic_unique(&cache_path, matched_text.as_bytes());
     Some((synced, plain))
+}
+
+/// Atomically write `bytes` to `dest` via a PID+counter unique temporary sibling file, removing
+/// the temporary file immediately on any write/rename failure so concurrent writers never race
+/// and exFAT MicroSD cards never see truncated `.lrc` files or orphaned `.tmp` debris.
+pub(crate) fn write_file_atomic_unique(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let base_name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("lyrics.lrc");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{base_name}.{}.{seq}.tmp", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        let _ = f.sync_all();
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, dest) {
+        // Windows / some exFAT mounts reject rename-over-existing; fall back safely without
+        // leaving orphaned `.tmp` debris behind.
+        if dest.exists() {
+            let _ = fs::remove_file(dest);
+            if fs::rename(&tmp_path, dest).is_ok() {
+                return Ok(());
+            }
+        }
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn sanitize_lrc_filename_stem(raw: &str) -> String {
@@ -1882,7 +1923,7 @@ pub fn save_cached_lrc_to_album_dir(
 
     let dest_path = target_dir.join(format!("{stem}.lrc"));
     let content = fs::read(&cache_path)?;
-    fs::write(&dest_path, content)?;
+    write_file_atomic_unique(&dest_path, &content)?;
     Ok(dest_path)
 }
 
