@@ -1961,7 +1961,11 @@ fn prune_empty_ancestors_up_to(deleted_path: &Path, stop_at_root: &Path) {
 
 fn strip_verbatim_prefix(raw: &str) -> String {
     if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+        if rest
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|b| b.eq_ignore_ascii_case(br"UNC\"))
+        {
             return format!(r"\\{}", &rest[4..]);
         }
         return rest.to_string();

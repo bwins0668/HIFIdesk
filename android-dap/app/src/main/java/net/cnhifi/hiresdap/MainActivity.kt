@@ -152,6 +152,9 @@ class MainActivity : ComponentActivity() {
     private var isActivityStarted: Boolean = false
 
     @Volatile
+    private var firstResumeHandled: Boolean = false
+
+    @Volatile
     private var screenReceiverRegistered: Boolean = false
 
     private val screenStateReceiver = object : BroadcastReceiver() {
@@ -341,7 +344,13 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         syncUiVisibility()
-        viewModel.refreshStorageSnapshot(hasAllFilesAccess = hasAllFilesAccess(), scanJunk = false)
+        if (!firstResumeHandled) {
+            // Stage 2 of AppViewModel.bootstrap() handles initial post-first-frame storage hydration;
+            // skip duplicate probe on initial onResume() to eliminate cold-start FUSE/MediaProvider contention.
+            firstResumeHandled = true
+        } else {
+            viewModel.refreshStorageSnapshot(hasAllFilesAccess = hasAllFilesAccess(), scanJunk = false)
+        }
     }
 
     override fun onStop() {

@@ -6,6 +6,7 @@ import androidx.compose.ui.graphics.Color
 import net.cnhifi.hiresdap.audio.DirectAudioTrackEngine
 import net.cnhifi.hiresdap.audio.OutputPcmFormat
 import net.cnhifi.hiresdap.state.AppSettings
+import net.cnhifi.hiresdap.state.AppViewModel
 import net.cnhifi.hiresdap.state.DapJson
 import net.cnhifi.hiresdap.state.DapTab
 import net.cnhifi.hiresdap.state.HardwareAudioCapabilities
@@ -1114,5 +1115,52 @@ class V7RegressionTest {
         assertTrue(up.running)
         assertEquals(2, up.uploadedFiles)
         assertEquals(1, up.skippedFiles)
+    }
+
+    @Test
+    fun v14_lifecycle_meter_gate_staggered_bootstrap_and_rapid_skip_cancellation_contracts() {
+        // 1. Verify rapid waveform skipping cancels stale requests and only applies the final track
+        val invokedWaveforms = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val vm = AppViewModel(
+            context = null,
+            nativeInvoker = { cmd, argsJson ->
+                if (cmd == "forensic_waveform") {
+                    val fp = JSONObject(argsJson).optString("filePath", "")
+                    invokedWaveforms.add(fp)
+                    val idx = fp.substringAfterLast('_').substringBefore('.').toIntOrNull() ?: 0
+                    val peakVal = if (idx == 19) 0.88 else 0.11
+                    JSONObject()
+                        .put("ok", true)
+                        .put("data", JSONObject().put("peaks", org.json.JSONArray(List(8) { peakVal })))
+                        .toString()
+                } else {
+                    JSONObject().put("ok", true).put("data", JSONObject()).toString()
+                }
+            },
+            trimMemoryBridge = {},
+            mainDispatcher = kotlinx.coroutines.Dispatchers.Default,
+        )
+        try {
+            for (i in 0..19) {
+                vm.loadWaveform("/sdcard/Music/track_$i.flac")
+            }
+            Thread.sleep(220)
+            val peaks = vm.waveformPeaks.value
+            assertTrue("Final settled track waveform must populate", peaks.isNotEmpty())
+            assertEquals(0.88f, peaks.first(), 0.01f)
+            assertTrue(
+                "Rapid 20x skips must cancel intermediate decoders (ran ${invokedWaveforms.size} instead of 20)",
+                invokedWaveforms.size < 10,
+            )
+
+            // 2. Verify closing Purity dialog cancels/suppresses stale forensic callbacks
+            vm.inspectPurity("/sdcard/Music/slow_track.flac", trackTitle = "Slow Track")
+            assertTrue(vm.purityState.value.open)
+            vm.closePurityDialog()
+            assertFalse(vm.purityState.value.open)
+            assertFalse(vm.purityState.value.loading)
+        } finally {
+            vm.dispose()
+        }
     }
 }

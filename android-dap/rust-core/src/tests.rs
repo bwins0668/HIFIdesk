@@ -3483,8 +3483,8 @@ fn v4_enriched_albums_owned_digests_filtered_play_and_semver_updater() {
     assert!(q_ids.contains(&"tr-v4-wav-2".to_string()));
     core.audio.stop();
 
-    // 4. `updater` full 3-part SemVer "3.0.0" .. "13.0.0" formatting & CURRENT_APP_VERSION
-    assert_eq!(CURRENT_APP_VERSION, "13.0.0");
+    // 4. `updater` full 3-part SemVer "3.0.0" .. "14.0.0" formatting & CURRENT_APP_VERSION
+    assert_eq!(CURRENT_APP_VERSION, "14.0.0");
     assert_eq!(format_display_version("3.0.0"), "3.0.0");
     assert_eq!(format_display_version("v3.0"), "3.0.0");
     assert_eq!(format_display_version("dap-v3.0.0"), "3.0.0");
@@ -5742,17 +5742,17 @@ fn v7_static_redline_gate_across_android_dap() {
         "rust-core/Cargo.toml must remain locked at exactly 47 lines"
     );
 
-    // 2. `CURRENT_APP_VERSION == "13.0.0"` & `app/build.gradle.kts` `versionCode == 19` + `versionName == "13.0.0"`
-    assert_eq!(crate::ecosystem::CURRENT_APP_VERSION, "13.0.0");
+    // 2. `CURRENT_APP_VERSION == "14.0.0"` & `app/build.gradle.kts` `versionCode == 20` + `versionName == "14.0.0"`
+    assert_eq!(crate::ecosystem::CURRENT_APP_VERSION, "14.0.0");
     let gradle_kts =
         fs::read_to_string(android_dap_root.join("app").join("build.gradle.kts")).unwrap();
     assert!(
-        gradle_kts.contains("versionCode = 19"),
-        "app/build.gradle.kts must set versionCode = 19"
+        gradle_kts.contains("versionCode = 20"),
+        "app/build.gradle.kts must set versionCode = 20"
     );
     assert!(
-        gradle_kts.contains("versionName = \"13.0.0\""),
-        "app/build.gradle.kts must set versionName = \"13.0.0\""
+        gradle_kts.contains("versionName = \"14.0.0\""),
+        "app/build.gradle.kts must set versionName = \"14.0.0\""
     );
 
     // Helper: strip `//` line comments and `/* ... */` block comments before token scanning
@@ -9498,4 +9498,332 @@ fn v13_reverse_wireless_archival_dap_to_pc_diff_64k_stream_cue_dedup_and_404_hin
         old_task.abort();
         let _ = LAN_PIN_HEADER;
     });
+}
+
+#[test]
+fn v14_screen_off_and_stage_hidden_zero_meter_telemetry_gate() {
+    use crate::models::LocalTrack;
+
+    let tmp = tempdir().unwrap();
+    let wav_path = tmp.path().join("tone_44k1.wav");
+    write_v3_pcm16_wav(&wav_path, 44_100, 44_100, 24_000);
+
+    let core = AppCore::new_in_memory(
+        tmp.path().join("files"),
+        tmp.path().join("cache"),
+        Arc::new(NoopEventSink),
+    )
+    .unwrap();
+    let tr = LocalTrack {
+        id: "trk-v14-meter".to_string(),
+        album_id: "alb-v14-meter".to_string(),
+        disc_no: 1,
+        track_no: 1,
+        title: "Meter Gate Test".to_string(),
+        artist: "Test".to_string(),
+        file_path: wav_path.to_string_lossy().into_owned(),
+        cue_path: None,
+        start_secs: 0.0,
+        end_secs: None,
+        duration_secs: 1.0,
+        format: "WAV".to_string(),
+        sample_rate: 44_100,
+        bit_depth: 16,
+        channels: 2,
+        bitrate_kbps: 1411,
+        is_favorite: false,
+        cover_path: None,
+    };
+
+    core.audio.play_track(tr).unwrap();
+    core.audio.set_ui_visible(true);
+    core.audio.set_meter_stage_visible(true);
+    assert!(core.audio.is_meter_telemetry_active());
+
+    let mut pcm_buf = vec![0u8; 4096];
+    let n = core.audio.pull_audio_bytes(&mut pcm_buf);
+    assert!(n > 0);
+    assert_ne!(
+        core.audio.read_live_level_meter_packed() >> 63,
+        0,
+        "Active foreground stage must populate live level meter"
+    );
+
+    // 1. Screen-off / ON_STOP (`set_ui_visible(false)`) immediately zeros meter active bit & bypasses math
+    core.audio.set_ui_visible(false);
+    assert!(!core.audio.is_meter_telemetry_active());
+    assert_eq!(core.audio.read_live_level_meter_packed() >> 63, 0);
+    assert_eq!(core.audio.read_live_stereo_telemetry_packed() >> 63, 0);
+    let n2 = core.audio.pull_audio_bytes(&mut pcm_buf);
+    assert!(n2 > 0, "Audio stream must continue Bit-Perfect while screen is off");
+    assert_eq!(
+        core.audio.read_live_level_meter_packed() >> 63,
+        0,
+        "Screen-off pull_audio_bytes must NOT run bypass meter math"
+    );
+
+    // 2. Wake up with peakMeterEnabled == false (`set_meter_stage_visible(false)`) stays at 0% meter CPU
+    core.audio.set_ui_visible(true);
+    core.audio.set_meter_stage_visible(false);
+    assert!(!core.audio.is_meter_telemetry_active());
+    let n3 = core.audio.pull_audio_bytes(&mut pcm_buf);
+    assert!(n3 > 0);
+    assert_eq!(core.audio.read_live_level_meter_packed() >> 63, 0);
+}
+
+#[test]
+fn v14_batch_tracks_and_lan_manifest_generation_cache_eliminates_n_plus_1() {
+    use crate::ecosystem::lan_sync::{LanSyncServer, LAN_PIN_HEADER};
+    use crate::models::{LocalAlbum, LocalTrack};
+
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("music");
+    fs::create_dir_all(&root).unwrap();
+
+    let db_path = tmp.path().join("v14_batch.db");
+    let db = crate::db::Database::open(&db_path).unwrap();
+    let gen0 = db.library_generation();
+
+    for a in 0..8usize {
+        let aid = format!("alb-{a}");
+        let alb_dir = root.join(format!("Album_{a}"));
+        fs::create_dir_all(&alb_dir).unwrap();
+        let alb = LocalAlbum {
+            id: aid.clone(),
+            title: format!("Album {a}"),
+            artist: format!("Artist {a}"),
+            format_badge: "FLAC 24/96".to_string(),
+            sample_rate: 96_000,
+            bit_depth: 24,
+            cover_path: Some(alb_dir.join("cover.jpg").to_string_lossy().into_owned()),
+            cover_updated_at: 100,
+            folder_path: alb_dir.to_string_lossy().into_owned(),
+            track_count: 3,
+            total_duration_secs: 300.0,
+            is_favorite: a % 2 == 0,
+            added_at: 100 + a as i64,
+        };
+        db.upsert_local_album(&alb).unwrap();
+        let mut trks = Vec::new();
+        for t in 1..=3u32 {
+            let fp = alb_dir.join(format!("{t:02}.flac"));
+            trks.push(LocalTrack {
+                id: format!("trk-{a}-{t}"),
+                album_id: aid.clone(),
+                disc_no: 1,
+                track_no: t,
+                title: format!("Track {a}-{t}"),
+                artist: format!("Artist {a}"),
+                file_path: fp.to_string_lossy().into_owned(),
+                cue_path: None,
+                start_secs: 0.0,
+                end_secs: None,
+                duration_secs: 100.0,
+                format: "FLAC".to_string(),
+                sample_rate: 96_000,
+                bit_depth: 24,
+                channels: 2,
+                bitrate_kbps: 2800,
+                is_favorite: t == 1,
+                cover_path: None,
+            });
+            db.upsert_local_probe_cache_batch(&[(
+                fp.to_string_lossy().into_owned(),
+                10_000_000 + t as u64,
+                100,
+                "{}".to_string(),
+            )])
+            .unwrap();
+        }
+        db.replace_album_tracks(&aid, &trks).unwrap();
+    }
+
+    assert!(db.library_generation() > gen0);
+    let grouped = db.list_all_tracks_by_album().unwrap();
+    assert_eq!(grouped.len(), 8);
+    assert_eq!(grouped.values().map(|v| v.len()).sum::<usize>(), 24);
+
+    let probe_sizes = db.load_probe_file_sizes_map().unwrap();
+    assert!(probe_sizes.len() >= 24);
+
+    // Export & merge listening journal using batch query path
+    let bundle = crate::ecosystem::journal_sync::export_listening_journal(&db, "M21").unwrap();
+    assert_eq!(bundle.favorite_albums.len(), 4);
+    assert_eq!(bundle.favorite_tracks.len(), 8);
+    let merge_sum = crate::ecosystem::journal_sync::merge_listening_journal(&db, &bundle).unwrap();
+    assert_eq!(merge_sum.unmatched_count, 0);
+
+    // Verify LAN `/api/library` generation cache hit & invalidation upon mutation
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let srv = LanSyncServer::new(Arc::new(NoopEventSink));
+        srv.set_database(db.clone());
+        let st = srv.start(root.clone(), 0, None).await.unwrap();
+        let pin = srv.pairing_pin();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://127.0.0.1:{}/api/library", st.listen_port);
+
+        let r1: serde_json::Value = client
+            .get(&url)
+            .header(LAN_PIN_HEADER, &pin)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r1["albumCount"], json!(8));
+        assert_eq!(r1["trackCount"], json!(24));
+        // Second call hits O(1) generation cache
+        let r2: serde_json::Value = client
+            .get(&url)
+            .header(LAN_PIN_HEADER, &pin)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r2["albumCount"], json!(8));
+
+        // Mutate library (delete 1 album) -> bumps library_generation -> invalidates cache immediately
+        db.delete_local_album("alb-7").unwrap();
+        let r3: serde_json::Value = client
+            .get(&url)
+            .header(LAN_PIN_HEADER, &pin)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r3["albumCount"], json!(7));
+        assert_eq!(r3["trackCount"], json!(21));
+
+        srv.stop();
+    });
+}
+
+#[test]
+fn v14_wal_concurrent_readers_do_not_block_behind_writer() {
+    use crate::models::LocalAlbum;
+
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("v14_wal_pool.db");
+    let db = crate::db::Database::open(&db_path).unwrap();
+    assert_eq!(
+        db.wal_reader_count(),
+        3,
+        "File-backed WAL database must open 3 dedicated read-only reader connections"
+    );
+
+    for i in 0..30usize {
+        db.upsert_local_album(&LocalAlbum {
+            id: format!("wal-alb-{i}"),
+            title: format!("Symphony {i}"),
+            artist: "Berlin Phil".to_string(),
+            format_badge: "FLAC 24/192".to_string(),
+            sample_rate: 192_000,
+            bit_depth: 24,
+            cover_path: None,
+            cover_updated_at: 0,
+            folder_path: format!("/sdcard/Music/Sym_{i}"),
+            track_count: 4,
+            total_duration_secs: 1800.0,
+            is_favorite: false,
+            added_at: 1000 + i as i64,
+        })
+        .unwrap();
+    }
+
+    // Run 1 writer thread + 3 concurrent WAL reader threads simultaneously with zero deadlocks/errors
+    let db_w = db.clone();
+    let writer = std::thread::spawn(move || {
+        for i in 30..50usize {
+            db_w.upsert_local_album(&LocalAlbum {
+                id: format!("wal-alb-{i}"),
+                title: format!("Concerto {i}"),
+                artist: "Vienna Phil".to_string(),
+                format_badge: "FLAC 24/96".to_string(),
+                sample_rate: 96_000,
+                bit_depth: 24,
+                cover_path: None,
+                cover_updated_at: 0,
+                folder_path: format!("/sdcard/Music/Con_{i}"),
+                track_count: 3,
+                total_duration_secs: 1200.0,
+                is_favorite: false,
+                added_at: 2000 + i as i64,
+            })
+            .unwrap();
+        }
+    });
+
+    let mut readers = Vec::new();
+    for _ in 0..3 {
+        let db_r = db.clone();
+        readers.push(std::thread::spawn(move || {
+            for _ in 0..25 {
+                let (page, total) = db_r
+                    .list_albums_paged(None, None, false, 0, 20)
+                    .unwrap();
+                assert!(total >= 30);
+                assert!(!page.is_empty());
+                let brief = db_r.get_album_brief("wal-alb-0").unwrap();
+                assert!(brief.is_some());
+            }
+        }));
+    }
+
+    writer.join().unwrap();
+    for r in readers {
+        r.join().unwrap();
+    }
+    let (_, final_total) = db.list_albums_paged(None, None, false, 0, 10).unwrap();
+    assert_eq!(final_total, 50);
+}
+
+#[test]
+fn v14_cjk_utf8_char_boundary_safety_and_nan_guards() {
+    // 1. Multi-byte CJK strings whose 3-byte UTF-8 chars straddle bytes 4, 6, 10, 11
+    let cjk_paths = [
+        "/无损母带/邓丽君.flac",
+        "/曲库/蔡琴_机遇.wav",
+        "华语母带/测试.dsf",
+        "sacd-iso://中文目录/马勒第五.iso#track=1",
+        "sacd-iso://日本語テスト/交響曲.iso",
+    ];
+    for p in &cjk_paths {
+        let phys = crate::audio::scanner::extract_physical_path_from_uri_or_path(p);
+        assert!(!phys.as_os_str().is_empty());
+        let norm_audio = crate::audio::normalize_audio_path_for_match(p);
+        assert!(!norm_audio.as_os_str().is_empty());
+        let _ = crate::ecosystem::updater::parse_semver_tuple(p);
+        // Must not panic in purity / waveform / media_assets even when file does not exist
+        let _ = crate::forensic::purity::inspect_track_purity(Path::new(p));
+        let _ = crate::forensic::waveform::compute_waveform_envelope(Path::new(p), 64);
+        let _ = crate::forensic::media_assets::load_track_media_assets("trk-cjk", Path::new(p), None);
+    }
+
+    // 2. Non-ASCII Content-Range header must return Err cleanly instead of panicking on byte slice [..6]
+    let cr_err = crate::pipeline::downloader::parse_and_validate_content_range(
+        Some("字节 0-99/100"),
+        0,
+        Some(99),
+        100,
+    );
+    assert!(cr_err.is_err());
+
+    // 3. NaN / Inf guards on SQLite bookmark upsert & AudioEngine seek
+    let tmp = tempdir().unwrap();
+    let core = AppCore::new_in_memory(
+        tmp.path().join("files"),
+        tmp.path().join("cache"),
+        Arc::new(NoopEventSink),
+    )
+    .unwrap();
+    assert!(core.db.upsert_track_bookmark("trk-1", f64::NAN, "Bad").is_err());
+    assert!(core.db.upsert_track_bookmark("trk-1", f64::INFINITY, "Bad").is_err());
+    let seek_res = core.audio.seek(f64::NAN);
+    assert!(seek_res.is_ok());
 }

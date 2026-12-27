@@ -1,1 +1,1 @@
-9cf412d5a2fa33ee7963f6a7696730ff129f77ed80bafb43abd87d7eae1f06ff  HiResDesk-Android-DAP-v13.0.0-arm64.apk
+5494e81d0af8efc96a6e7a6b7ae6dd2e267dfb914fa0079fc7e489ae3eb3450f  HiResDesk-Android-DAP-v14.0.0-arm64.apk

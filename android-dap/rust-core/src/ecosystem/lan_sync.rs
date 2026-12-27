@@ -873,6 +873,16 @@ impl AlbumImportDebouncer {
 // LanSyncServer
 // ============================================================================
 
+struct CachedLanManifest {
+    library_gen: u64,
+    target_root: PathBuf,
+    device_name: String,
+    device_id: String,
+    album_items: Vec<serde_json::Value>,
+    playlist_items: Vec<serde_json::Value>,
+    total_tracks: u32,
+}
+
 struct SyncMetrics {
     status: LanSyncStatus,
     last_client_ip: Option<String>,
@@ -883,6 +893,7 @@ struct SyncMetrics {
     seen_album_dirs: HashSet<String>,
     window_start: Instant,
     window_bytes: u64,
+    manifest_cache: Option<CachedLanManifest>,
 }
 
 struct ActiveLanHandle {
@@ -1066,6 +1077,7 @@ impl LanSyncServer {
                 seen_album_dirs: HashSet::new(),
                 window_start: Instant::now(),
                 window_bytes: 0,
+                manifest_cache: None,
             })),
             active: Mutex::new(None),
             scan_debounce,
@@ -1076,6 +1088,9 @@ impl LanSyncServer {
     pub fn set_database(&self, db: Database) {
         let mut guard = self.db.lock().unwrap_or_else(|p| p.into_inner());
         *guard = Some(db);
+        if let Ok(mut m) = self.metrics.lock() {
+            m.manifest_cache = None;
+        }
     }
 
     /// Attach the cross-device playback handoff bridge powering `GET /api/now-playing` and `POST /api/handoff`.
@@ -1855,16 +1870,10 @@ fn album_has_cover_for_lan(alb: &LocalAlbum) -> bool {
     if let Some(ref cp) = alb.cover_path {
         let trimmed = cp.trim();
         if !trimmed.is_empty() {
-            if crate::audio::scanner::is_audio_cover_uri(trimmed) {
-                return true;
-            }
-            if Path::new(trimmed).is_file() {
-                return true;
-            }
+            return true;
         }
     }
-    let folder = Path::new(&alb.folder_path);
-    folder.is_dir() && crate::audio::scanner::find_folder_cover(folder).is_some()
+    false
 }
 
 fn build_lan_album_summary_json(
@@ -1995,24 +2004,55 @@ impl StrFallbackExt for str {
     }
 }
 
-fn build_lan_library_manifest(
+fn build_lan_library_manifest_cached(
     db: Option<&Database>,
+    metrics: &Arc<Mutex<SyncMetrics>>,
     target_root: &Path,
     device_name: &str,
     device_id: &str,
 ) -> AppResult<serde_json::Value> {
     let (total_bytes, free_bytes, _) = dual_storage::query_volume_space(target_root);
+    let cur_gen = db.map(Database::library_generation).unwrap_or(0);
+
+    // Fast path: O(1) memory cache hit when library generation & root have not mutated.
+    if cur_gen > 0 {
+        let m = metrics.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ref cached) = m.manifest_cache {
+            if cached.library_gen == cur_gen
+                && cached.target_root == target_root
+                && cached.device_name == device_name
+                && cached.device_id == device_id
+            {
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "protocolVersion": LAN_PROTOCOL_VERSION,
+                    "deviceName": device_name,
+                    "deviceId": device_id,
+                    "targetDir": target_root.to_string_lossy(),
+                    "freeBytes": free_bytes,
+                    "totalBytes": total_bytes,
+                    "albumCount": cached.album_items.len(),
+                    "trackCount": cached.total_tracks,
+                    "albums": cached.album_items,
+                    "playlists": cached.playlist_items,
+                }));
+            }
+        }
+    }
+
     let mut album_items = Vec::new();
     let mut playlist_items = Vec::new();
     let mut total_tracks: u32 = 0;
 
     if let Some(database) = db {
         let albums = database.list_local_albums(None, None, false)?;
-        let probe_sizes = database.load_local_probe_cache_map().unwrap_or_default();
+        let mut tracks_by_album = database.list_all_tracks_by_album()?;
+        let probe_sizes = database.load_probe_file_sizes_map().unwrap_or_default();
         let playlists = database.list_playlists().unwrap_or_default();
 
+        album_items.reserve(albums.len());
         for alb in albums {
-            let tracks = database.get_album_tracks(&alb.id).unwrap_or_default();
+            let tracks = tracks_by_album.remove(&alb.id).unwrap_or_default();
             total_tracks = total_tracks.saturating_add(alb.track_count.max(tracks.len() as u32));
 
             // Count each underlying physical audio file strictly ONCE (prevents N*ISO / N*CUE inflation).
@@ -2023,12 +2063,13 @@ fn build_lan_library_manifest(
                     crate::audio::scanner::extract_physical_path_from_uri_or_path(&tr.file_path);
                 let phys_str = phys_path.to_string_lossy().into_owned();
                 let phys_key = normalize_rel_lookup_key(&phys_str);
-                if phys_key.is_empty() || !seen_phys.insert(phys_key) {
+                if phys_key.is_empty() || !seen_phys.insert(phys_key.clone()) {
                     continue;
                 }
                 let fsize = probe_sizes
                     .get(&phys_str)
-                    .map(|(sz, _, _)| *sz)
+                    .copied()
+                    .or_else(|| probe_sizes.get(&phys_key).copied())
                     .or_else(|| std::fs::metadata(&phys_path).ok().map(|m| m.len()))
                     .unwrap_or(0);
                 album_bytes = album_bytes.saturating_add(fsize);
@@ -2047,7 +2088,7 @@ fn build_lan_library_manifest(
         }
     }
 
-    Ok(serde_json::json!({
+    let payload = serde_json::json!({
         "ok": true,
         "protocolVersion": LAN_PROTOCOL_VERSION,
         "deviceName": device_name,
@@ -2059,7 +2100,22 @@ fn build_lan_library_manifest(
         "trackCount": total_tracks,
         "albums": album_items,
         "playlists": playlist_items,
-    }))
+    });
+
+    if cur_gen > 0 {
+        let mut m = metrics.lock().unwrap_or_else(|p| p.into_inner());
+        m.manifest_cache = Some(CachedLanManifest {
+            library_gen: cur_gen,
+            target_root: target_root.to_path_buf(),
+            device_name: device_name.to_string(),
+            device_id: device_id.to_string(),
+            album_items,
+            playlist_items,
+            total_tracks,
+        });
+    }
+
+    Ok(payload)
 }
 
 fn build_lan_album_detail(
@@ -2866,7 +2922,6 @@ fn sync_lan_favorites_into_db(
     let mut album_titles_by_id: HashMap<String, String> = HashMap::with_capacity(all_albums.len());
     let mut album_rel_index: HashMap<String, String> = HashMap::with_capacity(all_albums.len() * 2);
     let mut album_meta_index: HashMap<(String, String), String> = HashMap::new();
-    let mut all_tracks: Vec<LocalTrack> = Vec::new();
 
     for alb in &all_albums {
         album_titles_by_id.insert(alb.id.clone(), alb.title.clone());
@@ -2894,10 +2949,8 @@ fn sync_lan_favorites_into_db(
                 .entry((tn, an))
                 .or_insert_with(|| alb.id.clone());
         }
-        if let Ok(tracks) = db.get_album_tracks(&alb.id) {
-            all_tracks.extend(tracks);
-        }
     }
+    let all_tracks = db.list_all_local_tracks_batch()?;
 
     let mut track_rel_index: HashMap<String, String> = HashMap::with_capacity(all_tracks.len() * 2);
     let mut track_suffix2_index: HashMap<String, String> = HashMap::new();
@@ -3161,13 +3214,10 @@ fn sync_lan_playlists_into_db(
 ) -> AppResult<Vec<serde_json::Value>> {
     let all_albums = db.list_local_albums(None, None, false)?;
     let mut album_titles_by_id: HashMap<String, String> = HashMap::with_capacity(all_albums.len());
-    let mut all_tracks = Vec::new();
     for alb in all_albums {
         album_titles_by_id.insert(alb.id.clone(), alb.title.clone());
-        if let Ok(tracks) = db.get_album_tracks(&alb.id) {
-            all_tracks.extend(tracks);
-        }
     }
+    let all_tracks = db.list_all_local_tracks_batch()?;
 
     let mut exact_rel_index: HashMap<String, String> = HashMap::with_capacity(all_tracks.len() * 2);
     let mut suffix2_index: HashMap<String, Vec<String>> = HashMap::new();
@@ -3557,8 +3607,15 @@ async fn handle_http_connection(
             };
             let root_clone = Arc::clone(&target_root);
             let db_clone = db_opt.clone();
+            let metrics_clone = Arc::clone(&metrics);
             let payload = tokio::task::spawn_blocking(move || {
-                build_lan_library_manifest(db_clone.as_ref(), &root_clone, &dev_name, &dev_id)
+                build_lan_library_manifest_cached(
+                    db_clone.as_ref(),
+                    &metrics_clone,
+                    &root_clone,
+                    &dev_name,
+                    &dev_id,
+                )
             })
             .await
             .map_err(|e| AppError::Internal(format!("生成局域网曲库清单失败: {e}")))??;

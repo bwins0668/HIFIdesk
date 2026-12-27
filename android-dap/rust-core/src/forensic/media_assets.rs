@@ -703,7 +703,11 @@ fn resolve_effective_track_path(track_file_path: &Path) -> Cow<'_, Path> {
     }
     let raw = track_file_path.to_string_lossy();
     let trimmed = raw.trim();
-    let mut candidate = if trimmed.len() > 11 && trimmed[..11].eq_ignore_ascii_case("sacd-iso://")
+    let mut candidate = if trimmed
+        .as_bytes()
+        .get(..11)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"sacd-iso://"))
+        && trimmed.len() > 11
     {
         &trimmed[11..]
     } else {

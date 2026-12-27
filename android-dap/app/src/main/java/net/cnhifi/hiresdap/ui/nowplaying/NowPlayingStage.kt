@@ -140,6 +140,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -1693,8 +1695,15 @@ private fun ReferenceLevelMeter60Fps(
 ) {
     val colors = DapColors.current
     val anim = remember { ReferenceMeterAnimState() }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val lifecycleState by lifecycleOwner.lifecycle.currentStateFlow.collectAsStateWithLifecycle()
+    val isLifecycleStarted = lifecycleState.isAtLeast(Lifecycle.State.STARTED)
 
-    LaunchedEffect(isPlaying) {
+    LaunchedEffect(isPlaying, isLifecycleStarted) {
+        if (!isLifecycleStarted) {
+            anim.resetToFloor()
+            return@LaunchedEffect
+        }
         var lastNanos = 0L
         var holdLUntil = 0L
         var holdRUntil = 0L
@@ -3632,10 +3641,13 @@ private fun PureBlackHeroTimerLeaf(
     val colors = DapColors.current
     val rawScrub = scrubFractionState.floatValue
     val isScrubbing = !rawScrub.isNaN()
+    val wholeSecond by remember(viewModel) {
+        derivedStateOf { viewModel.playbackPositionSecs.doubleValue.toLong() }
+    }
     val posSecs = if (isScrubbing && durationSecs > 0.0) {
         rawScrub.coerceIn(0f, 1f).toDouble() * durationSecs
     } else {
-        viewModel.playbackPositionSecs.doubleValue
+        wholeSecond.toDouble()
     }
 
     Text(
@@ -4269,10 +4281,13 @@ private fun PlaybackClockRow(
     val colors = DapColors.current
     val rawScrub = scrubFractionState.floatValue
     val isScrubbing = !rawScrub.isNaN()
+    val wholeSecond by remember(viewModel) {
+        derivedStateOf { viewModel.playbackPositionSecs.doubleValue.toLong() }
+    }
     val posSecs = if (isScrubbing && durationSecs > 0.0) {
         rawScrub.coerceIn(0f, 1f).toDouble() * durationSecs
     } else {
-        viewModel.playbackPositionSecs.doubleValue
+        wholeSecond.toDouble()
     }
     val liveKbps = viewModel.liveBitrateKbps.intValue
     val effectiveKbps = if (liveKbps > 0) liveKbps else fallbackBitrateKbps

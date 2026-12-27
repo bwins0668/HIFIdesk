@@ -253,24 +253,26 @@ pub fn export_listening_journal(
     let albums = db.list_local_albums(None, None, false)?;
     let dr_by_album = db.list_album_official_drs().unwrap_or_default();
     let mut album_by_id: HashMap<String, LocalAlbum> = HashMap::with_capacity(albums.len());
-    let mut track_by_id: HashMap<String, LocalTrack> = HashMap::new();
-    let mut track_by_file_lower: HashMap<String, LocalTrack> = HashMap::new();
-    let mut track_by_key_lower: HashMap<String, LocalTrack> = HashMap::new();
-
     for alb in albums {
-        if let Ok(tracks) = db.get_album_tracks(&alb.id) {
-            for tr in tracks {
-                let norm_file = tr.file_path.replace('\\', "/").to_ascii_lowercase();
-                track_by_key_lower
-                    .entry(tr.id.to_ascii_lowercase())
-                    .or_insert_with(|| tr.clone());
-                track_by_file_lower
-                    .entry(norm_file)
-                    .or_insert_with(|| tr.clone());
-                track_by_id.insert(tr.id.clone(), tr);
-            }
-        }
         album_by_id.insert(alb.id.clone(), alb);
+    }
+
+    let all_tracks = db.list_all_local_tracks_batch()?;
+    let mut track_by_id: HashMap<String, LocalTrack> = HashMap::with_capacity(all_tracks.len());
+    let mut track_by_file_lower: HashMap<String, LocalTrack> =
+        HashMap::with_capacity(all_tracks.len());
+    let mut track_by_key_lower: HashMap<String, LocalTrack> =
+        HashMap::with_capacity(all_tracks.len());
+
+    for tr in all_tracks {
+        let norm_file = tr.file_path.replace('\\', "/").to_ascii_lowercase();
+        track_by_key_lower
+            .entry(tr.id.to_ascii_lowercase())
+            .or_insert_with(|| tr.clone());
+        track_by_file_lower
+            .entry(norm_file)
+            .or_insert_with(|| tr.clone());
+        track_by_id.insert(tr.id.clone(), tr);
     }
 
     let favorite_albums: Vec<JournalAlbumRef> = album_by_id
@@ -473,30 +475,32 @@ impl LocalJournalMatcher {
                     .entry((tn, an))
                     .or_insert_with(|| alb.id.clone());
             }
+        }
 
-            if let Ok(tracks) = db.get_album_tracks(&alb.id) {
-                for tr in tracks {
-                    let (p_leaf, fname) = path_leaf_and_parent(&tr.file_path);
-                    if !p_leaf.is_empty() && !fname.is_empty() {
-                        track_by_leaf_file
-                            .entry((p_leaf.to_ascii_lowercase(), fname.to_ascii_lowercase()))
-                            .or_insert_with(|| tr.clone());
-                    }
-                    let t_norm = norm_token(&tr.title);
-                    let a_norm = norm_token(&tr.artist);
-                    let al_norm = norm_token(&alb.title);
-                    if !t_norm.is_empty() {
-                        track_by_full_meta
-                            .entry((t_norm.clone(), a_norm.clone(), al_norm.clone(), tr.track_no))
-                            .or_insert_with(|| tr.clone());
-                        track_by_taa
-                            .entry((t_norm.clone(), a_norm.clone(), al_norm))
-                            .or_insert_with(|| tr.clone());
-                        track_by_ta
-                            .entry((t_norm, a_norm))
-                            .or_insert_with(|| tr);
-                    }
-                }
+        let all_tracks = db.list_all_local_tracks_batch()?;
+        for tr in all_tracks {
+            let (p_leaf, fname) = path_leaf_and_parent(&tr.file_path);
+            if !p_leaf.is_empty() && !fname.is_empty() {
+                track_by_leaf_file
+                    .entry((p_leaf.to_ascii_lowercase(), fname.to_ascii_lowercase()))
+                    .or_insert_with(|| tr.clone());
+            }
+            let t_norm = norm_token(&tr.title);
+            let a_norm = norm_token(&tr.artist);
+            let al_norm = album_titles
+                .get(&tr.album_id)
+                .map(|t| norm_token(t))
+                .unwrap_or_default();
+            if !t_norm.is_empty() {
+                track_by_full_meta
+                    .entry((t_norm.clone(), a_norm.clone(), al_norm.clone(), tr.track_no))
+                    .or_insert_with(|| tr.clone());
+                track_by_taa
+                    .entry((t_norm.clone(), a_norm.clone(), al_norm))
+                    .or_insert_with(|| tr.clone());
+                track_by_ta
+                    .entry((t_norm, a_norm))
+                    .or_insert_with(|| tr);
             }
         }
 

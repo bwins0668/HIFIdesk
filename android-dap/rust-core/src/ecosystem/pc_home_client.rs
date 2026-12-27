@@ -966,10 +966,14 @@ impl PcHomeLibraryClient {
         let db_clone = self.db.clone();
         let outgoing_payload = tokio::task::spawn_blocking(move || -> AppResult<serde_json::Value> {
             let fav_tracks = db_clone.list_favorite_tracks().unwrap_or_default();
-            let fav_albums = db_clone.list_local_albums(None, None, true).unwrap_or_default();
-            let mut album_names: HashMap<String, String> = HashMap::new();
-            for a in &fav_albums {
+            let all_albums = db_clone.list_local_albums(None, None, false).unwrap_or_default();
+            let mut album_names: HashMap<String, String> = HashMap::with_capacity(all_albums.len());
+            let mut fav_albums = Vec::new();
+            for a in all_albums {
                 album_names.insert(a.id.clone(), a.title.clone());
+                if a.is_favorite {
+                    fav_albums.push(a);
+                }
             }
             let tracks_json: Vec<serde_json::Value> = fav_tracks
                 .iter()
@@ -1033,20 +1037,21 @@ impl PcHomeLibraryClient {
         let (local_added_tracks, local_added_albums) =
             tokio::task::spawn_blocking(move || -> AppResult<(usize, usize)> {
                 let all_albums = db_merge.list_local_albums(None, None, false)?;
-                let mut album_by_meta: HashMap<(String, String), String> = HashMap::new();
-                let mut track_by_meta: HashMap<(String, String), String> = HashMap::new();
+                let mut album_by_meta: HashMap<(String, String), String> =
+                    HashMap::with_capacity(all_albums.len());
                 for alb in &all_albums {
                     let k = (norm_token(&alb.title), norm_token(&alb.artist));
                     if !k.0.is_empty() {
                         album_by_meta.entry(k).or_insert_with(|| alb.id.clone());
                     }
-                    if let Ok(tracks) = db_merge.get_album_tracks(&alb.id) {
-                        for tr in tracks {
-                            let tk = (norm_token(&tr.title), norm_token(&tr.artist));
-                            if !tk.0.is_empty() {
-                                track_by_meta.entry(tk).or_insert_with(|| tr.id.clone());
-                            }
-                        }
+                }
+                let all_tracks = db_merge.list_all_local_tracks_batch()?;
+                let mut track_by_meta: HashMap<(String, String), String> =
+                    HashMap::with_capacity(all_tracks.len());
+                for tr in all_tracks {
+                    let tk = (norm_token(&tr.title), norm_token(&tr.artist));
+                    if !tk.0.is_empty() {
+                        track_by_meta.entry(tk).or_insert_with(|| tr.id.clone());
                     }
                 }
                 let mut t_ids = Vec::new();
@@ -1154,36 +1159,37 @@ impl PcHomeLibraryClient {
         let remote_for_pull = remote_playlists.clone();
         let (pulled_playlists, matched_local_tracks) = tokio::task::spawn_blocking(move || -> AppResult<(usize, usize)> {
             let all_albums = db_pull.list_local_albums(None, None, false)?;
-            let mut album_titles: HashMap<String, String> = HashMap::new();
-            let mut track_by_rel: HashMap<String, String> = HashMap::new();
-            let mut track_by_ta: HashMap<(String, String), String> = HashMap::new();
-            let mut track_by_atn: HashMap<(String, u32), String> = HashMap::new();
+            let mut album_titles: HashMap<String, String> = HashMap::with_capacity(all_albums.len());
             for alb in &all_albums {
                 album_titles.insert(alb.id.clone(), alb.title.clone());
-                if let Ok(tracks) = db_pull.get_album_tracks(&alb.id) {
-                    for tr in tracks {
-                        let phys = crate::audio::scanner::extract_physical_path_from_uri_or_path(&tr.file_path);
-                        let phys_norm = phys.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-                        if let Some(fname) = phys.file_name().and_then(|n| n.to_str()) {
-                            let fk = fname.trim().to_ascii_lowercase();
-                            if !fk.is_empty() {
-                                track_by_rel.entry(fk).or_insert_with(|| tr.id.clone());
-                            }
-                        }
-                        let segs: Vec<&str> = phys_norm.split('/').filter(|s| !s.is_empty()).collect();
-                        if segs.len() >= 2 {
-                            let s2 = format!("{}/{}", segs[segs.len() - 2], segs[segs.len() - 1]);
-                            track_by_rel.entry(s2).or_insert_with(|| tr.id.clone());
-                        }
-                        let tn = norm_token(&tr.title);
-                        let an = norm_token(&tr.artist);
-                        if !tn.is_empty() {
-                            track_by_ta.entry((tn, an)).or_insert_with(|| tr.id.clone());
-                        }
-                        let aln = norm_token(&alb.title);
-                        if !aln.is_empty() && tr.track_no > 0 {
-                            track_by_atn.entry((aln, tr.track_no)).or_insert_with(|| tr.id.clone());
-                        }
+            }
+            let all_tracks = db_pull.list_all_local_tracks_batch()?;
+            let mut track_by_rel: HashMap<String, String> = HashMap::with_capacity(all_tracks.len() * 2);
+            let mut track_by_ta: HashMap<(String, String), String> = HashMap::with_capacity(all_tracks.len());
+            let mut track_by_atn: HashMap<(String, u32), String> = HashMap::with_capacity(all_tracks.len());
+            for tr in all_tracks {
+                let phys = crate::audio::scanner::extract_physical_path_from_uri_or_path(&tr.file_path);
+                let phys_norm = phys.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+                if let Some(fname) = phys.file_name().and_then(|n| n.to_str()) {
+                    let fk = fname.trim().to_ascii_lowercase();
+                    if !fk.is_empty() {
+                        track_by_rel.entry(fk).or_insert_with(|| tr.id.clone());
+                    }
+                }
+                let segs: Vec<&str> = phys_norm.split('/').filter(|s| !s.is_empty()).collect();
+                if segs.len() >= 2 {
+                    let s2 = format!("{}/{}", segs[segs.len() - 2], segs[segs.len() - 1]);
+                    track_by_rel.entry(s2).or_insert_with(|| tr.id.clone());
+                }
+                let tn = norm_token(&tr.title);
+                let an = norm_token(&tr.artist);
+                if !tn.is_empty() {
+                    track_by_ta.entry((tn, an)).or_insert_with(|| tr.id.clone());
+                }
+                if let Some(alb_title) = album_titles.get(&tr.album_id) {
+                    let aln = norm_token(alb_title);
+                    if !aln.is_empty() && tr.track_no > 0 {
+                        track_by_atn.entry((aln, tr.track_no)).or_insert_with(|| tr.id.clone());
                     }
                 }
             }

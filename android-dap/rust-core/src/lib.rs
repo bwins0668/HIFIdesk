@@ -6262,7 +6262,7 @@ mod wave2_hub_tests {
         .unwrap();
 
         let core = AppCore::new_in_memory(files_dir, cache_dir, Arc::new(NoopEventSink)).unwrap();
-        assert_eq!(crate::ecosystem::updater::CURRENT_APP_VERSION, "13.0.0");
+        assert_eq!(crate::ecosystem::updater::CURRENT_APP_VERSION, "14.0.0");
 
         let expanded: Vec<LocalTrack> = serde_json::from_value(
             core.dispatch_command(

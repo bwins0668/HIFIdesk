@@ -39,6 +39,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -56,6 +57,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -126,9 +129,22 @@ fun RootScaffold(
     val toasts by viewModel.toasts.collectAsStateWithLifecycle()
     val uacVolumeHud by viewModel.uacVolumeHudState.collectAsStateWithLifecycle()
 
-    // Redline #2: Bypass read-only level/phase/crest math executes ONLY when NowPlayingStage (or SignalPathSheet) is foreground.
-    LaunchedEffect(nowPlayingExpanded) {
-        NativeBridge.setMeterStageVisibleSafe(nowPlayingExpanded)
+    // Redline #2: Bypass read-only level/phase/crest math executes ONLY when NowPlayingStage is
+    // expanded, the Activity lifecycle is STARTED (screen-on foreground), AND peakMeterEnabled == true.
+    // Screen-off (ON_STOP) or toggling off peakMeterEnabled drops bypass telemetry CPU to 0.0%.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val lifecycleState by lifecycleOwner.lifecycle.currentStateFlow.collectAsStateWithLifecycle()
+    val isLifecycleStarted = lifecycleState.isAtLeast(Lifecycle.State.STARTED)
+    val shouldRunMeterTelemetry = nowPlayingExpanded &&
+        isLifecycleStarted &&
+        uiPrefs.peakMeterEnabled
+    LaunchedEffect(shouldRunMeterTelemetry) {
+        NativeBridge.setMeterStageVisibleSafe(shouldRunMeterTelemetry)
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            NativeBridge.setMeterStageVisibleSafe(false)
+        }
     }
 
     // Isolated boolean slices so 4Hz ticks or unrelated state updates never recompose RootScaffold

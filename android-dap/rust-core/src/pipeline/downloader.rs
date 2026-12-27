@@ -525,7 +525,11 @@ pub fn parse_and_validate_content_range(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "缺少 Content-Range 响应头".to_string())?;
 
-    let rest = if raw.len() >= 6 && raw[..6].eq_ignore_ascii_case("bytes ") {
+    let rest = if raw
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"bytes "))
+    {
         raw[6..].trim()
     } else {
         return Err(format!("非法 Content-Range 单位: {raw}"));

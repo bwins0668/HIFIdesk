@@ -7894,8 +7894,10 @@ const SACD_ISO_URI_PREFIX: &str = "sacd-iso://";
 #[inline]
 fn has_sacd_iso_uri_prefix(raw: &str) -> bool {
     let trimmed = raw.trim();
-    trimmed.len() >= SACD_ISO_URI_PREFIX.len()
-        && trimmed[..SACD_ISO_URI_PREFIX.len()].eq_ignore_ascii_case(SACD_ISO_URI_PREFIX)
+    trimmed
+        .as_bytes()
+        .get(..SACD_ISO_URI_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SACD_ISO_URI_PREFIX.as_bytes()))
 }
 
 fn strip_uri_fragment_and_query(s: &str, aggressive_uri: bool) -> &str {
@@ -7948,8 +7950,10 @@ pub fn extract_physical_path_from_uri_or_path(raw: &str) -> PathBuf {
         return PathBuf::from(stripped);
     }
 
-    if trimmed.len() >= EMBEDDED_CUE_URI_PREFIX.len()
-        && trimmed[..EMBEDDED_CUE_URI_PREFIX.len()].eq_ignore_ascii_case(EMBEDDED_CUE_URI_PREFIX)
+    if trimmed
+        .as_bytes()
+        .get(..EMBEDDED_CUE_URI_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(EMBEDDED_CUE_URI_PREFIX.as_bytes()))
     {
         let mut rest = &trimmed[EMBEDDED_CUE_URI_PREFIX.len()..];
         if let Some(after_q) = rest.strip_prefix("?path=") {

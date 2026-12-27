@@ -296,6 +296,7 @@ class HiResPlaybackService : Service() {
     private var pendingTapSkipFallback: Runnable? = null
 
     private val albumTitleCache = ConcurrentHashMap<String, String>()
+    private val negativeAlbumTitleIds = ConcurrentHashMap.newKeySet<String>()
     private val albumBriefMissingLogged = AtomicBoolean(false)
 
     private var noisyReceiverRegistered = false
@@ -668,6 +669,7 @@ class HiResPlaybackService : Service() {
         // Keep only service-local cleanup here to prevent duplicate trim cascades.
         if (level >= TRIM_MEMORY_RUNNING_LOW) {
             albumTitleCache.clear()
+            negativeAlbumTitleIds.clear()
         }
         if (level >= TRIM_MEMORY_MODERATE && !isCurrentlyPlaying()) {
             lastArtworkKey = null
@@ -683,6 +685,7 @@ class HiResPlaybackService : Service() {
         // HiResDapApp.onLowMemory handles process-wide ThumbDiskCache & NativeBridge trims;
         // keep service-local cleanup idempotent here.
         albumTitleCache.clear()
+        negativeAlbumTitleIds.clear()
         if (!isCurrentlyPlaying()) {
             lastArtworkKey = null
             lastArtworkBitmap = null
@@ -2470,27 +2473,50 @@ class HiResPlaybackService : Service() {
 
     /**
      * Single-row album brief lookup (`library_get_album_brief`) replacing the old unpaged
-     * `library_list_albums` full-library pull. Falls back gracefully to folder derivation
-     * if Wave 2 has not wired `library_get_album_brief` yet.
+     * `library_list_albums` full-library pull. Short-circuits synthetic/remote album IDs,
+     * pre-init calls, and negative-cached missing IDs so startup logcat stays completely clean.
      */
     private fun lookupAlbumBriefTitle(albumId: String): String? {
+        val clean = albumId.trim()
+        if (clean.isEmpty()) return null
+        if (clean.startsWith("adhoc-", ignoreCase = true) ||
+            clean.startsWith("pc-", ignoreCase = true) ||
+            clean.startsWith("cloud-", ignoreCase = true) ||
+            clean.startsWith("audition-", ignoreCase = true) ||
+            clean.startsWith("stream-", ignoreCase = true) ||
+            clean.startsWith("http", ignoreCase = true)
+        ) {
+            return null
+        }
+        if (clean in negativeAlbumTitleIds) return null
+        if (!NativeBridge.isNativeLoaded() || !NativeBridge.isInitialized()) return null
+
         return runCatching {
-            val args = JSONObject().put("albumId", albumId).toString()
+            val args = JSONObject().put("albumId", clean).toString()
             val raw = NativeBridge.invokeSafe(CMD_LIBRARY_GET_ALBUM_BRIEF, args)
-            val data = unwrapEnvelopeObject(raw)
-            if (data == null) {
+            val root = runCatching { JSONObject(raw) }.getOrNull()
+            if (root == null) return@runCatching null
+            if (!root.optBoolean("ok", false)) {
                 if (albumBriefMissingLogged.compareAndSet(false, true)) {
-                    Log.d(TAG, "$CMD_LIBRARY_GET_ALBUM_BRIEF unavailable or returned empty; using folder fallback")
+                    Log.d(TAG, "$CMD_LIBRARY_GET_ALBUM_BRIEF error: ${root.optString("error")}")
                 }
                 return@runCatching null
             }
+            if (root.isNull("data")) {
+                if (negativeAlbumTitleIds.size >= MAX_ALBUM_TITLE_CACHE_ENTRIES) {
+                    negativeAlbumTitleIds.clear()
+                }
+                negativeAlbumTitleIds.add(clean)
+                return@runCatching null
+            }
+            val data = root.optJSONObject("data") ?: return@runCatching null
             val albumObj = data.optJSONObject("album") ?: data
             val title = albumObj.optString("title", "").trim()
             if (title.isNotEmpty() && !isBareCodecToken(title)) {
                 if (albumTitleCache.size >= MAX_ALBUM_TITLE_CACHE_ENTRIES) {
                     albumTitleCache.clear()
                 }
-                albumTitleCache[albumId] = title
+                albumTitleCache[clean] = title
                 title
             } else {
                 null

@@ -751,6 +751,7 @@ private fun PcLibraryOverview(
                     itemsIndexed(
                         items = pcState.playlists,
                         key = { idx, pl -> "pc_pl_${pl.id}_$idx" },
+                        contentType = { _, _ -> "pc_playlist_card" },
                     ) { _, pl ->
                         PcRemotePlaylistCard(
                             playlist = pl,
@@ -776,6 +777,7 @@ private fun PcLibraryOverview(
                 items(
                     items = pcState.albums,
                     key = { "pc_alb_${it.id}" },
+                    contentType = { "pc_album_card" },
                 ) { album ->
                     Column(
                         modifier = Modifier
@@ -1210,6 +1212,7 @@ private fun PcAlbumDetailView(
                 itemsIndexed(
                     items = tracks,
                     key = { idx, tr -> "pc_tr_${tr.id}_$idx" },
+                    contentType = { _, _ -> "pc_album_track_row" },
                 ) { idx, tr ->
                     val showDiscHeader = multiDisc && (idx == 0 || tracks[idx - 1].discNo != tr.discNo)
                     if (showDiscHeader) {
@@ -1718,6 +1721,7 @@ private fun PcHiResRemoteSheet(
                             itemsIndexed(
                                 items = remote.queue,
                                 key = { idx, tr -> "pc_rem_q_${tr.id}_$idx" },
+                                contentType = { _, _ -> "pc_remote_queue_row" },
                             ) { idx, tr ->
                                 val active = idx == remote.queueIndex
                                 Row(
@@ -1879,6 +1883,7 @@ private fun PcRemoteLyricsPane(
                     itemsIndexed(
                         items = lyrics.syncedLyrics,
                         key = { idx, line -> "pc_lrc_${idx}_${line.timeSecs}" },
+                        contentType = { _, _ -> "pc_remote_lyric_row" },
                     ) { idx, line ->
                         val isActive = idx == activeIdx
                         val parts = remember(line.text) {

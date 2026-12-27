@@ -11,7 +11,7 @@
 //!   (`>10,000 files/sec`, zero MTP bottleneck) with atomic cancellation and throttled
 //!   `"storage:junk-progress"` emission through [`EventSink`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -230,29 +230,49 @@ fn is_statvfs_readonly(_path: &Path) -> bool {
     false
 }
 
+static WRITABLE_PROBE_CACHE: Lazy<Mutex<HashMap<PathBuf, (bool, Instant)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+const WRITABLE_PROBE_CACHE_TTL: Duration = Duration::from_secs(30);
+
 /// Check if a directory can be read and created/written via native POSIX file operations.
 /// Short-circuits immediately without attempting `File::create` when `statvfs` reports `ST_RDONLY`
-/// or when the directory is offline/unmounted.
+/// or when the directory is offline/unmounted, and caches positive/negative probes per path for 30s
+/// to avoid triggering repeated Android FUSE/MediaProvider quota errors on startup.
 pub(crate) fn probe_dir_writable(dir: &Path) -> bool {
-    if !dir.is_dir() {
+    if !dir.is_dir() || is_statvfs_readonly(dir) || fs::read_dir(dir).is_err() {
+        if let Ok(mut cache) = WRITABLE_PROBE_CACHE.lock() {
+            cache.remove(dir);
+        }
         return false;
     }
-    if is_statvfs_readonly(dir) {
-        return false;
+
+    let now = Instant::now();
+    if let Ok(cache) = WRITABLE_PROBE_CACHE.lock() {
+        if let Some(&(writable, checked_at)) = cache.get(dir) {
+            if now.duration_since(checked_at) < WRITABLE_PROBE_CACHE_TTL {
+                return writable;
+            }
+        }
     }
-    if fs::read_dir(dir).is_err() {
-        return false;
-    }
+
     let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
     let probe_file = dir.join(format!(".hiresdap_probe_{}_{}", std::process::id(), seq));
-    match File::create(&probe_file) {
+    let writable = match File::create(&probe_file) {
         Ok(file) => {
             drop(file);
             let _ = fs::remove_file(&probe_file);
             true
         }
         Err(_) => false,
+    };
+
+    if let Ok(mut cache) = WRITABLE_PROBE_CACHE.lock() {
+        if cache.len() >= 32 {
+            cache.retain(|_, &mut (_, ts)| now.duration_since(ts) < WRITABLE_PROBE_CACHE_TTL);
+        }
+        cache.insert(dir.to_path_buf(), (writable, now));
     }
+    writable
 }
 
 pub fn is_android_sd_volume_name(name: &str) -> bool {

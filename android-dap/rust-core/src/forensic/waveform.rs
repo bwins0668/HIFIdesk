@@ -346,12 +346,20 @@ fn resolve_sacd_target(path: &Path) -> Option<ResolvedSacdTarget> {
 
     if lower.starts_with("sacd-iso://") {
         let mut rest = &trimmed["sacd-iso://".len()..];
-        if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("localhost/") {
+        if rest
+            .as_bytes()
+            .get(..10)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"localhost/"))
+        {
             rest = &rest[9..];
         }
 
         // Pattern A: `sacd-iso://track/<N>?path=<iso>` or `sacd-iso://track/<N>|<iso>`
-        if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case("track/") {
+        if rest
+            .as_bytes()
+            .get(..6)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"track/"))
+        {
             let after_track = &rest[6..];
             let digit_len = after_track
                 .bytes()

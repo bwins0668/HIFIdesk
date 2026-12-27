@@ -2301,8 +2301,11 @@ private fun SplitDeckTimeReadout(
     positionProvider: () -> Double,
     durationSecs: Double,
 ) {
+    val wholeSecond by remember(positionProvider) {
+        derivedStateOf { positionProvider().toLong() }
+    }
     Text(
-        text = "${formatDurationClock(positionProvider())} / ${formatDurationClock(durationSecs)}",
+        text = "${formatDurationClock(wholeSecond.toDouble())} / ${formatDurationClock(durationSecs)}",
         color = DapColors.textSecondary,
         style = DapTypography.tabularClock.copy(
             fontSize = 11.sp,

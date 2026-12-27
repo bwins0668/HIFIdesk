@@ -315,11 +315,12 @@ class AppViewModel(
         }
     },
     private val trimMemoryBridge: (Int) -> Unit = {},
+    mainDispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.Main.immediate,
 ) {
     private val appContext: Context? = context?.applicationContext
     private val prefs: SharedPreferences? =
         appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scope = CoroutineScope(SupervisorJob() + mainDispatcher)
     private val toastIdSeq = AtomicLong(1L)
     private val nativeEventChannel = Channel<Pair<String, String>>(Channel.UNLIMITED)
     private val nativeEventListener = NativeEventListener { topic, payloadJson ->
@@ -521,6 +522,20 @@ class AppViewModel(
     private var dedupScanJob: Job? = null
     private var dedupCancelJob: Job? = null
     private var dedupScanGen: Long = 0L
+    private var openAlbumJob: Job? = null
+    private var openAlbumReqGen: Long = 0L
+    private var waveformLoadJob: Job? = null
+    private var waveformReqGen: Long = 0L
+    private var mediaAssetsLoadJob: Job? = null
+    private var purityInspectJob: Job? = null
+    private var purityRipLogJob: Job? = null
+    private var editionDiffJob: Job? = null
+    private var purityReqGen: Long = 0L
+    private var remoteBookletJob: Job? = null
+    private var remoteBookletReqGen: Long = 0L
+
+    @Volatile
+    private var lastStorageSnapshotAtMs: Long = 0L
 
     private val catalogPageCache = object : LinkedHashMap<String, CatalogPage>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CatalogPage>?): Boolean =
@@ -558,48 +573,75 @@ class AppViewModel(
                     NativeBridge.initIfNeeded(appContext)
                 }
             }
-            HiResPlaybackService.getActiveInstance()?.syncHalCapabilitiesNow()
+            // Stage 1 (Critical First-Frame Path): minimal visible shell hydration ONLY
+            // so Frame 1 renders cleanly without 9-way startup stampede or 823ms Davey frames.
+            val initialTab = _activeTab.value
             launch { loadSettingsAndAuth() }
-            launch { refreshStorageSnapshotSuspend(scanJunk = false) }
+            launch { refreshPlaybackState() }
+            when (initialTab) {
+                DapTab.LIBRARY -> launch { loadAlbumsPageSuspend(reset = true) }
+                DapTab.CATALOG -> launch { fetchCatalog(CatalogSection.Home, forceRefresh = false) }
+                DapTab.DOWNLOADS -> launch { refreshDownloads() }
+                DapTab.STORAGE -> launch { refreshStorageSnapshotSuspend(scanJunk = false) }
+                DapTab.SETTINGS -> launch { refreshHardwareCaps() }
+            }
+
+            // Stage 2 (Deferred Post-First-Frame Background Hydration): stagger non-visible tabs,
+            // 1,947-album digests, play stats, playlists, downloads, HAL sync, and storage snapshot.
             launch {
-                refreshOwnedAlbumDigestsSuspend()
-                loadAlbumsPageSuspend(reset = true)
-                refreshAlbumPlayStatsSuspend()
-                val hasExistingLibrary = _ownedAlbumDigests.value.isNotEmpty() ||
-                    _libraryState.value.pagedAlbums.isNotEmpty() ||
-                    _libraryState.value.albums.isNotEmpty()
-                val savedCoverFixEpoch = prefs?.getInt("scanner_cover_fix_epoch", 0) ?: 601
-                if (hasExistingLibrary && savedCoverFixEpoch < 601 && !_scanProgressState.value.running) {
-                    prefs?.edit()?.putInt("scanner_cover_fix_epoch", 601)?.apply()
-                    ThumbDiskCache.clearMemoryCache()
-                    autoInitialScanTriggered = true
-                    scanLibrary(incremental = true)
-                } else if (!autoInitialScanTriggered &&
-                    !_scanProgressState.value.running &&
-                    !hasExistingLibrary
-                ) {
-                    prefs?.edit()?.putInt("scanner_cover_fix_epoch", 601)?.apply()
-                    val canReadAllFiles = queryOsAllFilesAccess()
-                    _hasAllFilesAccessState.value = canReadAllFiles
-                    if (canReadAllFiles) {
-                        val hasMusicSource = withContext(Dispatchers.IO) {
-                            probeMountedStorageRoots().any {
-                                it != "/storage/emulated/0" || File("/storage/emulated/0/Music").isDirectory
+                delay(180L)
+                HiResPlaybackService.getActiveInstance()?.syncHalCapabilitiesNow()
+                if (initialTab != DapTab.LIBRARY) {
+                    launch { loadAlbumsPageSuspend(reset = true) }
+                }
+                if (initialTab != DapTab.CATALOG) {
+                    launch { fetchCatalog(CatalogSection.Home, forceRefresh = false) }
+                }
+                if (initialTab != DapTab.SETTINGS) {
+                    launch { refreshHardwareCaps() }
+                }
+                launch { refreshAbCompareState() }
+                launch { refreshPlaylists() }
+                if (initialTab != DapTab.DOWNLOADS) {
+                    launch { refreshDownloads() }
+                }
+                launch {
+                    refreshOwnedAlbumDigestsSuspend()
+                    refreshAlbumPlayStatsSuspend()
+                    val hasExistingLibrary = _ownedAlbumDigests.value.isNotEmpty() ||
+                        _libraryState.value.pagedAlbums.isNotEmpty() ||
+                        _libraryState.value.albums.isNotEmpty()
+                    val savedCoverFixEpoch = prefs?.getInt("scanner_cover_fix_epoch", 0) ?: 601
+                    if (hasExistingLibrary && savedCoverFixEpoch < 601 && !_scanProgressState.value.running) {
+                        prefs?.edit()?.putInt("scanner_cover_fix_epoch", 601)?.apply()
+                        ThumbDiskCache.clearMemoryCache()
+                        autoInitialScanTriggered = true
+                        scanLibrary(incremental = true)
+                    } else if (!autoInitialScanTriggered &&
+                        !_scanProgressState.value.running &&
+                        !hasExistingLibrary
+                    ) {
+                        prefs?.edit()?.putInt("scanner_cover_fix_epoch", 601)?.apply()
+                        val canReadAllFiles = queryOsAllFilesAccess()
+                        _hasAllFilesAccessState.value = canReadAllFiles
+                        if (canReadAllFiles) {
+                            val hasMusicSource = withContext(Dispatchers.IO) {
+                                probeMountedStorageRoots().any {
+                                    it != "/storage/emulated/0" || File("/storage/emulated/0/Music").isDirectory
+                                }
                             }
-                        }
-                        if (hasMusicSource && !autoInitialScanTriggered) {
-                            autoInitialScanTriggered = true
-                            scanLibrary(incremental = true)
+                            if (hasMusicSource && !autoInitialScanTriggered) {
+                                autoInitialScanTriggered = true
+                                scanLibrary(incremental = true)
+                            }
                         }
                     }
                 }
+                if (initialTab != DapTab.STORAGE) {
+                    delay(120L)
+                    launch { refreshStorageSnapshotSuspend(scanJunk = false) }
+                }
             }
-            launch { refreshPlaylists() }
-            launch { refreshDownloads() }
-            launch { refreshPlaybackState() }
-            launch { refreshAbCompareState() }
-            launch { refreshHardwareCaps() }
-            launch { fetchCatalog(CatalogSection.Home, forceRefresh = false) }
         }
     }
 
@@ -3027,6 +3069,8 @@ class AppViewModel(
             .map { it.albumId }
             .toHashSet()
 
+        openAlbumJob?.cancel()
+        val reqGen = ++openAlbumReqGen
         _libraryState.update {
             it.copy(
                 selectedAlbum = album,
@@ -3035,10 +3079,11 @@ class AppViewModel(
                 selectedAlbumAlternateEditions = altEditions,
             )
         }
-        scope.launch {
+        openAlbumJob = scope.launch {
             invokeParsed(NativeCommands.LIBRARY_LIST_ALBUM_TRACKS, JSONObject().put("albumId", album.id)) { elem ->
                 DapJson.parseLocalTrackListElement(elem)
             }.onSuccess { tracks ->
+                if (reqGen != openAlbumReqGen) return@onSuccess
                 _libraryState.update { st ->
                     if (st.selectedAlbum?.id == album.id) {
                         st.copy(selectedAlbumTracks = tracks)
@@ -3046,9 +3091,12 @@ class AppViewModel(
                         st
                     }
                 }
-            }.onFailure { pushToast(it.message ?: "读取专辑曲目失败", ToastTone.ERROR) }
+            }.onFailure {
+                if (reqGen != openAlbumReqGen) return@onFailure
+                pushToast(it.message ?: "读取专辑曲目失败", ToastTone.ERROR)
+            }
 
-            if (missingAltDigestIds.isNotEmpty()) {
+            if (reqGen == openAlbumReqGen && missingAltDigestIds.isNotEmpty()) {
                 val queryArgs = JSONObject().apply {
                     put("query", album.title.trim())
                     put("offset", 0)
@@ -3057,6 +3105,7 @@ class AppViewModel(
                 invokeParsed(NativeCommands.LIBRARY_LIST_ALBUMS_PAGED, queryArgs) { elem ->
                     DapJson.parsePagedAlbumsElement(elem).first
                 }.onSuccess { fetched ->
+                    if (reqGen != openAlbumReqGen) return@onSuccess
                     val extraAlts = fetched.filter { candidate ->
                         candidate.id != album.id && (
                             candidate.id in missingAltDigestIds ||
@@ -3080,6 +3129,8 @@ class AppViewModel(
     }
 
     fun closeLocalAlbum() {
+        openAlbumJob?.cancel()
+        openAlbumReqGen++
         _libraryState.update {
             it.copy(
                 selectedAlbum = null,
@@ -5551,9 +5602,10 @@ class AppViewModel(
             return
         }
         lastLoadedMediaTrackId = trackId
+        mediaAssetsLoadJob?.cancel()
         onlineLyricsJob?.cancel()
         _onlineLyricsSearching.value = false
-        scope.launch {
+        mediaAssetsLoadJob = scope.launch {
             _mediaAssetsState.value = MediaAssetsUiState(loading = true, trackId = trackId)
             val args = JSONObject().apply {
                 put("trackId", trackId)
@@ -5710,10 +5762,18 @@ class AppViewModel(
         val effEnd = endSecs ?: curTrack?.endSecs
         val cacheKey = "$filePath|${effCue.orEmpty()}|${effStart ?: 0.0}|${effEnd ?: -1.0}"
         if (cacheKey == lastLoadedWaveformKey && (_waveformPeaks.value.isNotEmpty() || _waveformLoading.value)) return
+        val wasRunning = waveformLoadJob?.isActive == true
+        waveformLoadJob?.cancel()
+        val reqGen = ++waveformReqGen
         lastLoadedWaveformKey = cacheKey
         _waveformLoading.value = true
 
-        scope.launch {
+        waveformLoadJob = scope.launch {
+            if (wasRunning) {
+                // Micro-debounce rapid consecutive track skips so 20x skips decode only the final track.
+                delay(60L)
+                if (reqGen != waveformReqGen || lastLoadedWaveformKey != cacheKey) return@launch
+            }
             val args = JSONObject().apply {
                 put("filePath", filePath)
                 put("bars", 128)
@@ -5724,12 +5784,12 @@ class AppViewModel(
             invokeParsed(NativeCommands.FORENSIC_WAVEFORM, args) { elem ->
                 DapJson.parseWaveformEnvelope(DapJson.asJsonObject(elem)).peaks
             }.onSuccess { peaks ->
-                if (lastLoadedWaveformKey == cacheKey) {
+                if (reqGen == waveformReqGen && lastLoadedWaveformKey == cacheKey) {
                     _waveformPeaks.value = peaks
                     _waveformLoading.value = false
                 }
             }.onFailure {
-                if (lastLoadedWaveformKey == cacheKey) {
+                if (reqGen == waveformReqGen && lastLoadedWaveformKey == cacheKey) {
                     lastLoadedWaveformKey = ""
                     _waveformPeaks.value = emptyList()
                     _waveformLoading.value = false
@@ -6390,6 +6450,10 @@ class AppViewModel(
                 ?: _playbackMeta.value.currentTrack?.albumId
                 ?: ""
         }
+        purityInspectJob?.cancel()
+        purityRipLogJob?.cancel()
+        editionDiffJob?.cancel()
+        val reqGen = ++purityReqGen
         _purityState.value = PurityUiState(
             open = true,
             loading = true,
@@ -6402,19 +6466,21 @@ class AppViewModel(
             ripLogs = emptyList(),
         )
         // Concurrently load EAC / XLD `.log` rip logs for this album folder
-        scope.launch {
+        purityRipLogJob = scope.launch {
             val logTarget = folderPath.ifBlank { filePath }
             val logArgs = JSONObject().put("filePath", logTarget)
             val logs = invokeParsed(NativeCommands.FORENSIC_GET_RIP_LOGS, logArgs) { elem ->
                 val arr = elem as? JSONArray ?: JSONArray()
                 DapJson.parseRipLogList(arr)
             }.getOrDefault(emptyList())
+            if (reqGen != purityReqGen || !_purityState.value.open) return@launch
             _purityState.update { it.copy(ripLogsLoading = false, ripLogs = logs) }
         }
-        scope.launch {
+        purityInspectJob = scope.launch {
             val matchedTrack = withContext(Dispatchers.Default) {
                 findTrackForForensicRange(filePath, trackTitle)
             }
+            if (reqGen != purityReqGen || !_purityState.value.open) return@launch
             if (matchedTrack != null) {
                 _purityState.update {
                     it.copy(
@@ -6436,10 +6502,12 @@ class AppViewModel(
             invokeParsed(NativeCommands.FORENSIC_INSPECT_PURITY, args) { elem ->
                 DapJson.parseMasterPurityReport(DapJson.asJsonObject(elem))
             }.onSuccess { report ->
+                if (reqGen != purityReqGen || !_purityState.value.open) return@onSuccess
                 _purityState.update {
                     it.copy(loading = false, report = report, error = null)
                 }
             }.onFailure { err ->
+                if (reqGen != purityReqGen || !_purityState.value.open) return@onFailure
                 _purityState.update {
                     it.copy(loading = false, error = err.message ?: "音源分析失败")
                 }
@@ -6462,6 +6530,10 @@ class AppViewModel(
             )
             return
         }
+        purityInspectJob?.cancel()
+        purityRipLogJob?.cancel()
+        editionDiffJob?.cancel()
+        val reqGen = ++purityReqGen
         _purityState.value = PurityUiState(
             open = true,
             loading = false,
@@ -6473,7 +6545,7 @@ class AppViewModel(
             ripLogsLoading = true,
             ripLogs = emptyList(),
         )
-        scope.launch {
+        purityRipLogJob = scope.launch {
             val logs = invokeParsed(
                 NativeCommands.FORENSIC_GET_RIP_LOGS,
                 JSONObject().put("folderPath", album.folderPath),
@@ -6481,6 +6553,7 @@ class AppViewModel(
                 val arr = elem as? JSONArray ?: JSONArray()
                 DapJson.parseRipLogList(arr)
             }.getOrDefault(emptyList())
+            if (reqGen != purityReqGen || !_purityState.value.open) return@launch
             _purityState.update { it.copy(ripLogsLoading = false, ripLogs = logs) }
         }
     }
@@ -6791,7 +6864,9 @@ class AppViewModel(
     fun fetchPcRemoteBooklet(albumId: String) {
         val cleanId = albumId.trim()
         if (cleanId.isEmpty()) return
-        scope.launch {
+        remoteBookletJob?.cancel()
+        val reqGen = ++remoteBookletReqGen
+        remoteBookletJob = scope.launch {
             _pcLibraryState.update {
                 it.copy(
                     remoteBookletLoading = true,
@@ -6805,6 +6880,7 @@ class AppViewModel(
             ) { elem ->
                 DapJson.parsePcRemoteBookletManifest(DapJson.asJsonObject(elem))
             }.onSuccess { manifest ->
+                if (reqGen != remoteBookletReqGen) return@onSuccess
                 _pcLibraryState.update {
                     it.copy(remoteBookletLoading = false, remoteBooklet = manifest)
                 }
@@ -6814,6 +6890,7 @@ class AppViewModel(
                     fetchPcRemoteBookletFile(cleanId, firstPdf.index, firstPdf.fileName)
                 }
             }.onFailure {
+                if (reqGen != remoteBookletReqGen) return@onFailure
                 _pcLibraryState.update { it.copy(remoteBookletLoading = false) }
             }
         }
@@ -6822,7 +6899,9 @@ class AppViewModel(
     fun fetchPcRemoteBookletFile(albumId: String, index: Int, fileName: String) {
         val cleanId = albumId.trim()
         if (cleanId.isEmpty()) return
-        scope.launch {
+        remoteBookletJob?.cancel()
+        val reqGen = ++remoteBookletReqGen
+        remoteBookletJob = scope.launch {
             _pcLibraryState.update { it.copy(remoteBookletPdfDownloading = true) }
             val args = JSONObject()
                 .put("albumId", cleanId)
@@ -6831,6 +6910,7 @@ class AppViewModel(
             invokeParsed(NativeCommands.PC_HOME_FETCH_BOOKLET_FILE, args) { elem ->
                 DapJson.asJsonObject(elem)
             }.onSuccess { obj ->
+                if (reqGen != remoteBookletReqGen) return@onSuccess
                 _pcLibraryState.update {
                     it.copy(
                         remoteBookletPdfDownloading = false,
@@ -6839,6 +6919,7 @@ class AppViewModel(
                     )
                 }
             }.onFailure {
+                if (reqGen != remoteBookletReqGen) return@onFailure
                 _pcLibraryState.update { it.copy(remoteBookletPdfDownloading = false) }
             }
         }
@@ -6850,7 +6931,11 @@ class AppViewModel(
         trackB: LocalTrack,
         labelB: String,
     ) {
-        scope.launch {
+        purityInspectJob?.cancel()
+        purityRipLogJob?.cancel()
+        editionDiffJob?.cancel()
+        val reqGen = ++purityReqGen
+        editionDiffJob = scope.launch {
             _purityState.update {
                 it.copy(
                     open = true,
@@ -6882,6 +6967,7 @@ class AppViewModel(
             invokeParsed(NativeCommands.FORENSIC_COMPARE_EDITIONS, args) { elem ->
                 DapJson.parseEditionDiffReport(DapJson.asJsonObject(elem))
             }.onSuccess { rep ->
+                if (reqGen != purityReqGen || !_purityState.value.open) return@onSuccess
                 _purityState.update {
                     it.copy(
                         editionDiffLoading = false,
@@ -6890,6 +6976,7 @@ class AppViewModel(
                     )
                 }
             }.onFailure { err ->
+                if (reqGen != purityReqGen || !_purityState.value.open) return@onFailure
                 val msg = err.message ?: "双版本母带声学对比失败"
                 _purityState.update {
                     it.copy(editionDiffLoading = false, editionDiffError = msg)
@@ -7078,10 +7165,14 @@ class AppViewModel(
     }
 
     fun closePurityDialog() {
+        purityInspectJob?.cancel()
+        purityRipLogJob?.cancel()
+        editionDiffJob?.cancel()
+        purityReqGen++
         if (_purityState.value.albumDrLoading) {
             cancelAlbumDrMeasurement()
         }
-        _purityState.update { it.copy(open = false) }
+        _purityState.update { it.copy(open = false, loading = false, editionDiffLoading = false) }
     }
 
     fun openCoverManager(album: LocalAlbum) {
@@ -7813,7 +7904,16 @@ class AppViewModel(
     fun refreshStorageSnapshot(
         hasAllFilesAccess: Boolean? = null,
         scanJunk: Boolean = false,
+        force: Boolean = false,
     ) {
+        val nowMs = System.currentTimeMillis()
+        if (!scanJunk && !force && _activeTab.value != DapTab.STORAGE &&
+            (nowMs - lastStorageSnapshotAtMs) < 4_000L &&
+            _storageState.value.snapshot.volumes.isNotEmpty()
+        ) {
+            hasAllFilesAccess?.let { _hasAllFilesAccessState.value = it }
+            return
+        }
         scope.launch {
             refreshStorageSnapshotSuspend(hasAllFilesAccess = hasAllFilesAccess, scanJunk = scanJunk)
         }
@@ -7823,6 +7923,7 @@ class AppViewModel(
         hasAllFilesAccess: Boolean? = null,
         scanJunk: Boolean = false,
     ) {
+        lastStorageSnapshotAtMs = System.currentTimeMillis()
         val resolvedOsAccess = hasAllFilesAccess ?: queryOsAllFilesAccess()
         _hasAllFilesAccessState.value = resolvedOsAccess
 

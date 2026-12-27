@@ -334,12 +334,15 @@ pub fn normalize_audio_path_for_match(raw: &str) -> PathBuf {
     let mut s = raw.trim();
     const SACD_PREFIX: &str = "sacd-iso://";
     let embedded_prefix = scanner::EMBEDDED_CUE_URI_PREFIX;
-    if s.len() >= SACD_PREFIX.len()
-        && s[..SACD_PREFIX.len()].eq_ignore_ascii_case(SACD_PREFIX)
+    if s.as_bytes()
+        .get(..SACD_PREFIX.len())
+        .is_some_and(|b| b.eq_ignore_ascii_case(SACD_PREFIX.as_bytes()))
     {
         s = &s[SACD_PREFIX.len()..];
-    } else if s.len() >= embedded_prefix.len()
-        && s[..embedded_prefix.len()].eq_ignore_ascii_case(embedded_prefix)
+    } else if s
+        .as_bytes()
+        .get(..embedded_prefix.len())
+        .is_some_and(|b| b.eq_ignore_ascii_case(embedded_prefix.as_bytes()))
     {
         s = &s[embedded_prefix.len()..];
     }
@@ -363,15 +366,19 @@ fn normalize_virtual_track_path(raw: &str, allow_stat: bool) -> PathBuf {
         return PathBuf::new();
     }
     const SACD_PREFIX: &str = "sacd-iso://";
-    if trimmed.len() >= SACD_PREFIX.len()
-        && trimmed[..SACD_PREFIX.len()].eq_ignore_ascii_case(SACD_PREFIX)
+    if trimmed
+        .as_bytes()
+        .get(..SACD_PREFIX.len())
+        .is_some_and(|b| b.eq_ignore_ascii_case(SACD_PREFIX.as_bytes()))
     {
         // `extract_physical_path_from_uri_or_path` handles `sacd-iso://` purely lexically (0 stat calls).
         return extract_physical_path_from_uri_or_path(trimmed);
     }
     let embedded_prefix = scanner::EMBEDDED_CUE_URI_PREFIX;
-    if trimmed.len() >= embedded_prefix.len()
-        && trimmed[..embedded_prefix.len()].eq_ignore_ascii_case(embedded_prefix)
+    if trimmed
+        .as_bytes()
+        .get(..embedded_prefix.len())
+        .is_some_and(|b| b.eq_ignore_ascii_case(embedded_prefix.as_bytes()))
     {
         let rest = &trimmed[embedded_prefix.len()..];
         if !allow_stat {
@@ -850,7 +857,9 @@ impl AudioEngineCoordinator {
     #[inline]
     pub fn set_ui_visible(&self, visible: bool) {
         let was_visible = self.inner.ui_visible.swap(visible, Ordering::AcqRel);
-        if visible && !was_visible {
+        if !visible {
+            mark_live_meter_inactive(&self.inner);
+        } else if !was_visible {
             self.inner.telemetry_cv.notify_all();
         }
     }
@@ -893,17 +902,28 @@ impl AudioEngineCoordinator {
     /// `true` ONLY while `NowPlayingStage` or `SignalPathSheet` is open; `false` => 0 CPU overhead.
     #[inline]
     pub fn set_meter_stage_visible(&self, visible: bool) {
-        self.inner
+        let prev = self
+            .inner
             .meter_stage_visible
-            .store(visible, Ordering::Release);
+            .swap(visible, Ordering::AcqRel);
         if !visible {
             mark_live_meter_inactive(&self.inner);
+        }
+        if prev != visible {
+            tracing::info!("Meter stage telemetry gate -> visible={visible}");
         }
     }
 
     #[inline]
     pub fn is_meter_stage_visible(&self) -> bool {
         self.inner.meter_stage_visible.load(Ordering::Acquire)
+    }
+
+    /// True ONLY when both the Activity UI is foreground (`ui_visible`) AND the level-meter stage
+    /// is visible & enabled (`meter_stage_visible`). False => 0.0% bypass meter CPU overhead.
+    #[inline]
+    pub fn is_meter_telemetry_active(&self) -> bool {
+        self.is_ui_visible() && self.is_meter_stage_visible()
     }
 
     /// Record the currently staged cloud file path on `PlaybackState` for Now Playing / forensic access.
@@ -2082,7 +2102,10 @@ impl AudioEngineCoordinator {
     /// Seek to `position_secs` relative to the active track's start (automatically adds `.cue`
     /// `start_secs` and strictly clamps prefill bytes to `track.end_secs`).
     pub fn seek(&self, position_secs: f64) -> AppResult<PlaybackState> {
-        let clamped_rel = if position_secs.is_finite() && position_secs > 0.0 {
+        if !position_secs.is_finite() {
+            return Ok(self.get_state_slim());
+        }
+        let clamped_rel = if position_secs > 0.0 {
             position_secs
         } else {
             0.0

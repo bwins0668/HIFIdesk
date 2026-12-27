@@ -1478,8 +1478,10 @@ pub async fn create_cloud_dir_web(db: &Database, cloud_dir: &str) -> AppResult<(
             ));
         }
         if (errno == 102 || errno == 2)
-            && dir_prefix.len() >= 6
-            && dir_prefix[..6].eq_ignore_ascii_case("/apps/")
+            && dir_prefix
+                .as_bytes()
+                .get(..6)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"/apps/"))
         {
             return Err(AppError::Network(format!(
                 "百度网盘网页接口不支持直接写入系统保留目录 {dir_prefix} (errno={errno})，请重试以自动切换至根目录"

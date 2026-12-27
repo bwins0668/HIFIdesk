@@ -10,11 +10,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::Utc;
 use once_cell::sync::Lazy;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use uuid::Uuid;
 
 use crate::audio::pinyin_sort::{
@@ -371,9 +372,14 @@ pub struct DeletedLibraryDelta {
 
 static APP_DATA_DIR: Lazy<RwLock<Option<PathBuf>>> = Lazy::new(|| RwLock::new(None));
 
+const WAL_READER_POOL_SIZE: usize = 3;
+
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
+    readers: Arc<Vec<Mutex<Connection>>>,
+    reader_cursor: Arc<AtomicUsize>,
+    library_gen: Arc<AtomicU64>,
 }
 
 impl Database {
@@ -407,16 +413,44 @@ impl Database {
         Self::open(&db_path)
     }
 
-    /// Open or create a SQLite database at `path` with 4GB-RAM WAL tuning.
+    /// Open or create a SQLite database at `path` with 4GB-RAM WAL tuning and a dedicated
+    /// 3-connection read-only WAL pool so foreground UI queries never block behind writes.
     pub fn open(path: &Path) -> AppResult<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
-        let db = Self {
+        let mut db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            readers: Arc::new(Vec::new()),
+            reader_cursor: Arc::new(AtomicUsize::new(0)),
+            library_gen: Arc::new(AtomicU64::new(1)),
         };
         db.init_schema()?;
+
+        let mut reader_conns = Vec::with_capacity(WAL_READER_POOL_SIZE);
+        for _ in 0..WAL_READER_POOL_SIZE {
+            if let Ok(rc) = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                if rc
+                    .execute_batch(
+                        r#"
+                        PRAGMA query_only = ON;
+                        PRAGMA temp_store = MEMORY;
+                        PRAGMA mmap_size = 33554432;
+                        PRAGMA cache_size = -4000;
+                        PRAGMA busy_timeout = 5000;
+                        "#,
+                    )
+                    .is_ok()
+                {
+                    reader_conns.push(Mutex::new(rc));
+                }
+            }
+        }
+        db.readers = Arc::new(reader_conns);
         Ok(db)
     }
 
@@ -425,6 +459,9 @@ impl Database {
         let conn = Connection::open_in_memory()?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            readers: Arc::new(Vec::new()),
+            reader_cursor: Arc::new(AtomicUsize::new(0)),
+            library_gen: Arc::new(AtomicU64::new(1)),
         };
         db.init_schema()?;
         Ok(db)
@@ -441,6 +478,44 @@ impl Database {
             .map_err(|_| AppError::Database("Database mutex poisoned".to_string()))
     }
 
+    /// Acquire a read-only WAL connection from the reader pool (falls back to the writer
+    /// connection for in-memory databases). Uses non-blocking `try_lock()` probing across all
+    /// reader slots before waiting so concurrent UI reads never serialize unnecessarily.
+    fn read_lock(&self) -> AppResult<std::sync::MutexGuard<'_, Connection>> {
+        let count = self.readers.len();
+        if count == 0 {
+            return self.lock();
+        }
+        let start = self.reader_cursor.fetch_add(1, Ordering::Relaxed) % count;
+        for step in 0..count {
+            let idx = (start + step) % count;
+            if let Ok(guard) = self.readers[idx].try_lock() {
+                return Ok(guard);
+            }
+        }
+        self.readers[start]
+            .lock()
+            .map_err(|_| AppError::Database("Database reader mutex poisoned".to_string()))
+    }
+
+    /// Current monotonic library mutation generation (used for O(1) LAN manifest cache invalidation).
+    #[inline]
+    pub fn library_generation(&self) -> u64 {
+        self.library_gen.load(Ordering::Acquire)
+    }
+
+    /// Increment monotonic library mutation generation after albums/tracks/favorites/playlists change.
+    #[inline]
+    pub fn bump_library_generation(&self) {
+        self.library_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Number of active read-only WAL connections (3 for file-backed DBs, 0 for in-memory DBs).
+    #[inline]
+    pub fn wal_reader_count(&self) -> usize {
+        self.readers.len()
+    }
+
     pub fn checkpoint_wal(&self) {
         if let Ok(conn) = self.lock() {
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
@@ -451,6 +526,11 @@ impl Database {
     pub fn shrink_memory(&self) {
         if let Ok(conn) = self.lock() {
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;");
+        }
+        for reader in self.readers.iter() {
+            if let Ok(rc) = reader.try_lock() {
+                let _ = rc.execute_batch("PRAGMA shrink_memory;");
+            }
         }
     }
 
@@ -870,8 +950,9 @@ impl Database {
             r#"
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
-            PRAGMA cache_size = -4000;
             PRAGMA temp_store = MEMORY;
+            PRAGMA mmap_size = 33554432;
+            PRAGMA cache_size = -8000;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
             "#,
@@ -1565,7 +1646,7 @@ impl Database {
     // -------------------------------------------------------------------------
 
     pub fn get_settings(&self) -> AppResult<AppSettings> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let raw: Option<String> = conn
             .query_row("SELECT json FROM settings WHERE id = 1", [], |row| {
                 row.get(0)
@@ -1772,7 +1853,7 @@ impl Database {
     }
 
     pub fn list_tasks(&self) -> AppResult<Vec<DownloadTask>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut stmt = conn.prepare(
             "SELECT id, album_id, album_title, artist, cover_url, format_badge,
                     share_url, share_pwd_enc, unzip_password_enc, target_dir, output_dir,
@@ -2023,6 +2104,7 @@ impl Database {
             ],
         )
         .map_err(|e| e.to_string())?;
+        self.bump_library_generation();
         Ok(())
     }
 
@@ -2266,7 +2348,7 @@ impl Database {
 
     /// Single-row indexed album lookup for `HiResPlaybackService` (never loads entire library).
     pub fn get_album_brief(&self, album_id: &str) -> Result<Option<LocalAlbumBriefRow>, String> {
-        let conn = self.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_lock().map_err(|e| e.to_string())?;
         let sql = format!(
             "SELECT {ALBUM_BRIEF_SELECT_COLUMNS}
              FROM local_albums la
@@ -2278,7 +2360,7 @@ impl Database {
     }
 
     pub fn get_local_album(&self, id: &str) -> AppResult<Option<LocalAlbum>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let sql = format!(
             "SELECT {ALBUM_SELECT_COLUMNS}
              FROM local_albums la WHERE la.id = ?1"
@@ -2306,7 +2388,7 @@ impl Database {
 
     /// Return all albums stored at `folder_path` (supports multiple standalone `/SACD/*.iso` albums).
     pub fn list_local_albums_by_folder(&self, folder_path: &str) -> AppResult<Vec<LocalAlbum>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let sql = format!(
             "SELECT {ALBUM_SELECT_COLUMNS}
              FROM local_albums la
@@ -2613,7 +2695,7 @@ impl Database {
         query: Option<&str>,
         favorites_only: bool,
     ) -> AppResult<Vec<LocalAlbum>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let (where_sql, bind_params) =
             Self::build_album_where_clause(format_filter, query, favorites_only);
         let sql = format!(
@@ -2675,7 +2757,7 @@ impl Database {
             limit.min(MAX_PAGE_LIMIT)
         };
 
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let (where_sql, mut bind_params) = Self::build_album_where_clause_v3(
             res_tier,
             container,
@@ -2739,7 +2821,7 @@ impl Database {
             limit.min(MAX_PAGE_LIMIT)
         };
 
-        let conn = self.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_lock().map_err(|e| e.to_string())?;
         let (where_sql, mut bind_params) = Self::build_album_where_clause_v3(
             res_tier,
             container,
@@ -2793,7 +2875,7 @@ impl Database {
 
     /// Lightweight single-SELECT digest of every owned local album for O(1) online catalog ownership matching.
     pub fn list_owned_album_digests(&self) -> Result<Vec<OwnedAlbumDigest>, String> {
-        let conn = self.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, title, artist, work_key, format_badge, sample_rate, bit_depth, res_tier
@@ -4216,6 +4298,7 @@ impl Database {
         );
 
         tx.commit()?;
+        self.bump_library_generation();
         Ok(())
     }
 
@@ -4244,7 +4327,7 @@ impl Database {
     }
 
     pub fn list_album_play_stats(&self) -> AppResult<Vec<AlbumPlayStat>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut stmt = conn.prepare(
             "SELECT album_id, play_count, last_played_at
              FROM album_play_stats
@@ -4945,6 +5028,7 @@ impl Database {
             "UPDATE local_albums SET is_favorite = ?1 WHERE id = ?2",
             params![if next { 1 } else { 0 }, id],
         )?;
+        self.bump_library_generation();
         Ok(next)
     }
 
@@ -4954,6 +5038,7 @@ impl Database {
             "UPDATE local_albums SET is_favorite = ?1 WHERE id = ?2",
             params![if favorite { 1 } else { 0 }, id],
         )?;
+        self.bump_library_generation();
         Ok(())
     }
 
@@ -5152,6 +5237,7 @@ impl Database {
         }
 
         tx.commit().map_err(|e| e.to_string())?;
+        self.bump_library_generation();
         Ok(())
     }
 
@@ -5186,7 +5272,7 @@ impl Database {
     }
 
     pub fn get_album_tracks(&self, album_id: &str) -> AppResult<Vec<LocalTrack>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let sql = format!(
             "SELECT {TRACK_SELECT_COLUMNS}
              FROM local_tracks lt
@@ -5201,6 +5287,35 @@ impl Database {
             tracks.push(row?);
         }
         Ok(tracks)
+    }
+
+    /// Single-query batch fetch of every track across the entire library (eliminates N+1 loops
+    /// over 1,947+ albums during LAN manifest, journal export/merge, and PC sync).
+    pub fn list_all_local_tracks_batch(&self) -> AppResult<Vec<LocalTrack>> {
+        let conn = self.read_lock()?;
+        let sql = format!(
+            "SELECT {TRACK_SELECT_COLUMNS}
+             FROM local_tracks lt
+             LEFT JOIN local_albums la ON la.id = lt.album_id
+             ORDER BY lt.album_id ASC, lt.disc_no ASC, lt.track_no ASC, lt.title COLLATE NOCASE ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], Self::row_to_track)?;
+        let mut tracks = Vec::new();
+        for row in rows {
+            tracks.push(row?);
+        }
+        Ok(tracks)
+    }
+
+    /// Single-query batch fetch grouping all local tracks by `album_id` in memory.
+    pub fn list_all_tracks_by_album(&self) -> AppResult<HashMap<String, Vec<LocalTrack>>> {
+        let all = self.list_all_local_tracks_batch()?;
+        let mut grouped: HashMap<String, Vec<LocalTrack>> = HashMap::new();
+        for tr in all {
+            grouped.entry(tr.album_id.clone()).or_default().push(tr);
+        }
+        Ok(grouped)
     }
 
     pub fn get_local_track(&self, id: &str) -> AppResult<Option<LocalTrack>> {
@@ -5282,7 +5397,7 @@ impl Database {
     }
 
     pub fn list_favorite_tracks(&self) -> AppResult<Vec<LocalTrack>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let sql = format!(
             "SELECT {TRACK_SELECT_COLUMNS}
              FROM local_tracks lt
@@ -5480,7 +5595,7 @@ impl Database {
             limit.min(MAX_PAGE_LIMIT)
         };
 
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let (where_sql, mut bind_params) =
             Self::build_track_where_clause_v3(res_tier, container, query, format_filter);
         let order_sql = Self::track_order_by_clause(sort_mode);
@@ -5857,7 +5972,7 @@ impl Database {
         query: Option<&str>,
         limit: Option<u32>,
     ) -> AppResult<Vec<LocalTrack>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let (where_sql, mut bind_params) = Self::build_track_where_clause(query, None);
         let order_sql = Self::track_order_by_clause(Some("alpha"));
         let mut sql = format!(
@@ -5903,6 +6018,7 @@ impl Database {
             "UPDATE local_tracks SET is_favorite = ?1 WHERE id = ?2",
             params![if next { 1 } else { 0 }, id],
         )?;
+        self.bump_library_generation();
         Ok(next)
     }
 
@@ -5912,6 +6028,7 @@ impl Database {
             "UPDATE local_tracks SET is_favorite = ?1 WHERE id = ?2",
             params![if favorite { 1 } else { 0 }, id],
         )?;
+        self.bump_library_generation();
         Ok(())
     }
 
@@ -5964,11 +6081,14 @@ impl Database {
             updated += tx.execute(&sql, bind.as_slice())?;
         }
         tx.commit()?;
+        if updated > 0 {
+            self.bump_library_generation();
+        }
         Ok(updated)
     }
 
     pub fn count_library(&self) -> AppResult<(u32, u32)> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let albums: i64 =
             conn.query_row("SELECT COUNT(1) FROM local_albums", [], |r| r.get(0))?;
         let tracks: i64 =
@@ -5981,7 +6101,7 @@ impl Database {
     // -------------------------------------------------------------------------
 
     pub fn list_playlists(&self) -> AppResult<Vec<Playlist>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut stmt = conn.prepare(
             "SELECT p.id, p.name, p.created_at, COUNT(pt.track_id) AS track_count
              FROM playlists p
@@ -6017,6 +6137,7 @@ impl Database {
             "INSERT INTO playlists (id, name, created_at) VALUES (?1, ?2, ?3)",
             params![id, trimmed, now],
         )?;
+        self.bump_library_generation();
         Ok(Playlist {
             id,
             name: trimmed.to_string(),
@@ -6040,12 +6161,14 @@ impl Database {
                 "Playlist {playlist_id} not found"
             )));
         }
+        self.bump_library_generation();
         Ok(())
     }
 
     pub fn delete_playlist(&self, playlist_id: &str) -> AppResult<()> {
         let conn = self.lock()?;
         conn.execute("DELETE FROM playlists WHERE id = ?1", params![playlist_id])?;
+        self.bump_library_generation();
         Ok(())
     }
 
@@ -6062,6 +6185,7 @@ impl Database {
              VALUES (?1, ?2, ?3, ?4)",
             params![playlist_id, track_id, max_pos + 1, now],
         )?;
+        self.bump_library_generation();
         Ok(())
     }
 
@@ -6448,6 +6572,7 @@ impl Database {
         }
 
         tx.commit().map_err(|e| e.to_string())?;
+        self.bump_library_generation();
         Ok(crate::ecosystem::journal_sync::JournalMergeSummary {
             merged_favorites: merged_fav_tracks + merged_fav_albums,
             merged_favorite_tracks: merged_fav_tracks,
@@ -6469,7 +6594,7 @@ impl Database {
         if tid.is_empty() {
             return Ok(Vec::new());
         }
-        let conn = self.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, track_id, position_secs, label, created_at, updated_at
@@ -6499,7 +6624,7 @@ impl Database {
 
     /// List every persisted track bookmark across the entire library (for cross-platform journal export).
     pub fn list_all_track_bookmarks(&self) -> Result<Vec<crate::models::TrackBookmark>, String> {
-        let conn = self.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, track_id, position_secs, label, created_at, updated_at
@@ -6537,7 +6662,10 @@ impl Database {
         if tid.is_empty() {
             return Err("缺少 trackId".to_string());
         }
-        let clamped_pos = if position_secs.is_finite() && position_secs >= 0.0 {
+        if !position_secs.is_finite() {
+            return Err("非法书签时间位置 (NaN/Inf)".to_string());
+        }
+        let clamped_pos = if position_secs >= 0.0 {
             (position_secs * 1000.0).round() / 1000.0
         } else {
             0.0
@@ -6616,12 +6744,13 @@ impl Database {
             params![id, clamped],
         )
         .map_err(|e| e.to_string())?;
+        self.bump_library_generation();
         Ok(())
     }
 
     /// Load all persisted non-zero official DR values keyed by `album_id`.
     pub fn list_album_official_drs(&self) -> Result<HashMap<String, u8>, String> {
-        let conn = self.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare("SELECT id, official_dr FROM local_albums WHERE official_dr > 0")
             .map_err(|e| e.to_string())?;
@@ -7182,6 +7311,7 @@ impl Database {
             "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND track_id = ?2",
             params![playlist_id, track_id],
         )?;
+        self.bump_library_generation();
         Ok(())
     }
 
@@ -7243,7 +7373,7 @@ impl Database {
     }
 
     pub fn get_playlist_tracks(&self, playlist_id: &str) -> AppResult<Vec<LocalTrack>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let sql = format!(
             "SELECT {TRACK_SELECT_COLUMNS}
              FROM local_tracks lt
@@ -7317,7 +7447,7 @@ impl Database {
     // -------------------------------------------------------------------------
 
     pub fn load_local_probe_cache_map(&self) -> AppResult<HashMap<String, (u64, i64, String)>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut stmt = conn.prepare(
             "SELECT file_path, size_bytes, modified_at, meta_json
              FROM local_file_probe_cache",
@@ -7333,6 +7463,30 @@ impl Database {
         for row in rows {
             let (file_path, entry) = row?;
             map.insert(file_path, entry);
+        }
+        Ok(map)
+    }
+
+    /// Lightweight two-column probe-size map (`file_path -> size_bytes`) skipping 20,000+ bulky
+    /// `meta_json` allocations during LAN manifest generation. Inserts both exact and normalized
+    /// forward-slash lowercase lookup keys so Windows/Android paths resolve in O(1) without `stat()`.
+    pub fn load_probe_file_sizes_map(&self) -> AppResult<HashMap<String, u64>> {
+        let conn = self.read_lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT file_path, size_bytes
+             FROM local_file_probe_cache",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let file_path: String = row.get(0)?;
+            let size_bytes: i64 = row.get(1)?;
+            Ok((file_path, size_bytes.max(0) as u64))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (file_path, sz) = row?;
+            let norm = file_path.replace('\\', "/").to_ascii_lowercase();
+            map.insert(file_path, sz);
+            map.entry(norm).or_insert(sz);
         }
         Ok(map)
     }
@@ -7942,7 +8096,7 @@ impl Database {
 
     /// Export all aggregated per-track play statistics for `.hiresbackup` serialization.
     pub fn export_all_track_play_stats(&self) -> AppResult<Vec<TrackPlayStat>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut stmt = conn.prepare(
             "SELECT track_key, file_path, cue_path, title, artist, album_title,
                     play_count, skip_count, last_played_at, total_listened_secs
@@ -8552,7 +8706,8 @@ mod tests {
         let cache_size: i64 = conn
             .query_row("PRAGMA cache_size;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(cache_size, -4000);
+        assert_eq!(cache_size, -8000);
+        assert_eq!(db.wal_reader_count(), 3);
     }
 
     #[test]
