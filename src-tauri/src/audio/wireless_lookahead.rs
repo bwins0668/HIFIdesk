@@ -6,6 +6,7 @@
 //! at any moment and cleans up immediately on eviction, stop, queue clear, or drop.
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -77,16 +78,9 @@ fn is_remote_http_url(url: &str) -> bool {
 pub(crate) fn parse_content_range(header: &str) -> Option<(u64, u64, Option<u64>)> {
     let trimmed = header.trim();
     let rest = trimmed
-        .strip_prefix("bytes ")
-        .or_else(|| trimmed.strip_prefix("BYTES "))
-        .or_else(|| {
-            let lower = trimmed.to_ascii_lowercase();
-            if lower.starts_with("bytes ") {
-                Some(&trimmed[6..])
-            } else {
-                None
-            }
-        })?
+        .get(..6)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("bytes "))
+        .and_then(|_| trimmed.get(6..))?
         .trim();
     let (range_part, total_part) = rest.split_once('/')?;
     let (start_s, end_s) = range_part.trim().split_once('-')?;
@@ -117,10 +111,14 @@ enum ParsedHttpRange {
 
 fn parse_http_range_header(range_val: &str, total_len: Option<u64>) -> ParsedHttpRange {
     let trimmed = range_val.trim();
-    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
+    let Some(spec) = trimmed
+        .get(..6)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("bytes="))
+        .and_then(|_| trimmed.get(6..))
+        .map(str::trim)
+    else {
         return ParsedHttpRange::Unsatisfiable;
-    }
-    let spec = trimmed[6..].trim();
+    };
     // Only single byte-range requests are supported; reject multi-range or empty specs cleanly.
     if spec.is_empty() || spec.contains(',') {
         return ParsedHttpRange::Unsatisfiable;
@@ -209,11 +207,45 @@ struct LookaheadInner {
     server: Option<LoopbackServer>,
 }
 
+struct ActiveSpliceConnGuard {
+    active_conns: Arc<AtomicUsize>,
+    inner: Arc<Mutex<LookaheadInner>>,
+}
+
+impl ActiveSpliceConnGuard {
+    fn new(active_conns: Arc<AtomicUsize>, inner: Arc<Mutex<LookaheadInner>>) -> Self {
+        active_conns.fetch_add(1, Ordering::AcqRel);
+        Self {
+            active_conns,
+            inner,
+        }
+    }
+}
+
+impl Drop for ActiveSpliceConnGuard {
+    fn drop(&mut self) {
+        let prev = self.active_conns.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            if let Ok(mut guard) = self.inner.lock() {
+                if guard.entry.is_none()
+                    && guard.warming.is_none()
+                    && self.active_conns.load(Ordering::Acquire) == 0
+                {
+                    if let Some(srv) = guard.server.take() {
+                        srv.cancel.cancel();
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Thread-safe, strictly bounded (max 1 entry, `<= 2 MiB`) wireless lookahead pre-warm cache
 /// with an on-demand `127.0.0.1` HTTP/1.1 splice loopback server.
 pub struct WirelessLookaheadCache {
     client: Client,
     inner: Arc<Mutex<LookaheadInner>>,
+    active_conns: Arc<AtomicUsize>,
 }
 
 impl Default for WirelessLookaheadCache {
@@ -232,6 +264,7 @@ impl WirelessLookaheadCache {
                 generation: 0,
                 server: None,
             })),
+            active_conns: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -357,7 +390,11 @@ impl WirelessLookaheadCache {
         let port = if let Some(ref srv) = guard.server {
             srv.port
         } else {
-            match start_loopback_splice_server(Arc::clone(&self.inner), self.client.clone()) {
+            match start_loopback_splice_server(
+                Arc::clone(&self.inner),
+                self.client.clone(),
+                Arc::clone(&self.active_conns),
+            ) {
                 Some(srv) => {
                     let p = srv.port;
                     guard.server = Some(srv);
@@ -370,7 +407,8 @@ impl WirelessLookaheadCache {
         format!("http://127.0.0.1:{port}/lookahead/{token}")
     }
 
-    /// Cancel any active warm task and immediately drop cached RAM bytes (`cached_bytes() == 0`).
+    /// Cancel any active warm task, immediately drop cached RAM bytes (`cached_bytes() == 0`),
+    /// and shut down the loopback server when no splice connections are actively draining.
     pub fn clear(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             if let Some(warm) = guard.warming.take() {
@@ -378,7 +416,20 @@ impl WirelessLookaheadCache {
             }
             guard.generation = guard.generation.wrapping_add(1);
             guard.entry = None;
+            if self.active_conns.load(Ordering::Acquire) == 0 {
+                if let Some(srv) = guard.server.take() {
+                    srv.cancel.cancel();
+                }
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_active_server(&self) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|g| g.server.is_some())
     }
 
     /// Track ID currently cached in RAM, if any.
@@ -530,6 +581,7 @@ async fn fetch_head_prefix(client: &Client, remote_url: &str) -> Option<FetchedP
 fn start_loopback_splice_server(
     inner: Arc<Mutex<LookaheadInner>>,
     client: Client,
+    active_conns: Arc<AtomicUsize>,
 ) -> Option<LoopbackServer> {
     let std_listener = StdTcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).ok()?;
     let port = std_listener.local_addr().ok()?.port();
@@ -544,16 +596,22 @@ fn start_loopback_splice_server(
         };
         loop {
             tokio::select! {
+                biased;
                 _ = loop_cancel.cancelled() => break,
                 accepted = listener.accept() => {
                     let Ok((stream, _peer)) = accepted else {
                         continue;
                     };
                     let _ = stream.set_nodelay(true);
+                    let conn_guard = ActiveSpliceConnGuard::new(
+                        Arc::clone(&active_conns),
+                        Arc::clone(&inner),
+                    );
                     let conn_inner = Arc::clone(&inner);
                     let conn_client = client.clone();
                     let conn_cancel = loop_cancel.clone();
                     tokio::spawn(async move {
+                        let _conn_guard = conn_guard;
                         let _ = handle_splice_connection(stream, conn_inner, conn_client, conn_cancel).await;
                     });
                 }
@@ -1223,5 +1281,188 @@ mod tests {
         cache.clear();
         assert_eq!(cache.cached_bytes(), 0);
         cancel.cancel();
+    }
+
+    #[test]
+    fn parse_http_range_header_handles_multibyte_utf8_without_panic() {
+        // Multi-byte UTF-8 headers whose byte index 6 falls strictly inside a multi-byte codepoint.
+        let mid_codepoint_cases = [
+            "bytesÿ=0-10",    // 'ÿ' spans bytes 5..7
+            "a字节范围=0-10", // '节' spans bytes 4..7
+            "a🎵🎵=0-5",      // second '🎵' spans bytes 5..9
+        ];
+        for hdr in mid_codepoint_cases {
+            assert!(
+                !hdr.is_char_boundary(6),
+                "test fixture must cross byte index 6 mid-codepoint: {hdr}"
+            );
+            assert_eq!(
+                parse_http_range_header(hdr, Some(1000)),
+                ParsedHttpRange::Unsatisfiable
+            );
+        }
+
+        for hdr in ["字节=0-10", "bÿtes=0-10", "🎵=0-5", "字节范围=0-10", "ÿ", ""] {
+            assert_eq!(
+                parse_http_range_header(hdr, Some(1000)),
+                ParsedHttpRange::Unsatisfiable
+            );
+        }
+
+        // Valid ASCII Range headers (mixed case, bounded, open-ended, suffix, clamped, invalid).
+        assert_eq!(
+            parse_http_range_header("bytes=0-10", Some(1000)),
+            ParsedHttpRange::Satisfiable {
+                start: 0,
+                end_inclusive: Some(10),
+            }
+        );
+        assert_eq!(
+            parse_http_range_header("  BYTES=100-  ", Some(1000)),
+            ParsedHttpRange::Satisfiable {
+                start: 100,
+                end_inclusive: Some(999),
+            }
+        );
+        assert_eq!(
+            parse_http_range_header("Bytes=-50", Some(1000)),
+            ParsedHttpRange::Satisfiable {
+                start: 950,
+                end_inclusive: Some(999),
+            }
+        );
+        assert_eq!(
+            parse_http_range_header("bytes=500-9999", Some(1000)),
+            ParsedHttpRange::Satisfiable {
+                start: 500,
+                end_inclusive: Some(999),
+            }
+        );
+        assert_eq!(
+            parse_http_range_header("bytes=0-10", None),
+            ParsedHttpRange::Satisfiable {
+                start: 0,
+                end_inclusive: Some(10),
+            }
+        );
+        assert_eq!(
+            parse_http_range_header("bytes=1000-1005", Some(1000)),
+            ParsedHttpRange::Unsatisfiable
+        );
+        assert_eq!(
+            parse_http_range_header("bytes=0-1, 2-3", Some(1000)),
+            ParsedHttpRange::Unsatisfiable
+        );
+    }
+
+    fn parse_loopback_port(url: &str) -> u16 {
+        url.strip_prefix("http://127.0.0.1:")
+            .and_then(|rest| rest.split('/').next())
+            .and_then(|port_s| port_s.parse::<u16>().ok())
+            .expect("expected loopback URL with port")
+    }
+
+    #[tokio::test]
+    async fn clear_shuts_down_idle_loopback_server_immediately() {
+        let payload_a: Vec<u8> = (0..(64 * 1024)).map(|i| (i & 0xFF) as u8).collect();
+        let payload_b: Vec<u8> = (0usize..(96 * 1024))
+            .map(|i| ((i.wrapping_mul(7) ^ 0x5A) & 0xFF) as u8)
+            .collect();
+
+        let mut tracks = HashMap::new();
+        tracks.insert("/idle_a.flac".to_string(), payload_a.clone());
+        tracks.insert("/idle_b.flac".to_string(), payload_b.clone());
+        let (upstream_port, _rec, upstream_cancel) = spawn_mock_range_server(tracks).await;
+
+        let remote_a = format!("http://127.0.0.1:{upstream_port}/idle_a.flac");
+        let remote_b = format!("http://127.0.0.1:{upstream_port}/idle_b.flac");
+
+        let cache = WirelessLookaheadCache::new();
+        assert!(!cache.has_active_server());
+
+        // 1. Warm and resolve track A -> starts loopback server on `port_a`.
+        cache.maybe_warm_next("trk-idle-a", &remote_a);
+        wait_for_cached_track(&cache, "trk-idle-a").await;
+        let play_url_a = cache.resolve_play_url("trk-idle-a", &remote_a);
+        assert!(play_url_a.starts_with("http://127.0.0.1:"));
+        assert!(cache.has_active_server());
+        let port_a = parse_loopback_port(&play_url_a);
+
+        // 2. Calling clear() while idle shuts down `guard.server` immediately and exits the accept task.
+        cache.clear();
+        assert!(
+            !cache.has_active_server(),
+            "clear() must shut down idle loopback server immediately"
+        );
+        assert_eq!(cache.cached_bytes(), 0);
+
+        let mut listener_released = false;
+        for _ in 0..50 {
+            if StdTcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port_a))).is_ok() {
+                listener_released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            listener_released,
+            "loopback accept task must terminate and release 127.0.0.1:{port_a}"
+        );
+
+        // 3. Subsequent warm + resolve cleanly restarts a fresh loopback server and serves bytes.
+        cache.maybe_warm_next("trk-idle-b", &remote_b);
+        wait_for_cached_track(&cache, "trk-idle-b").await;
+        let play_url_b = cache.resolve_play_url("trk-idle-b", &remote_b);
+        assert!(play_url_b.starts_with("http://127.0.0.1:"));
+        assert!(cache.has_active_server());
+
+        let http = Client::builder().no_proxy().build().unwrap();
+        let resp = http.get(&play_url_b).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.bytes().await.unwrap();
+        assert_eq!(body.as_ref(), payload_b.as_slice());
+
+        for _ in 0..50 {
+            if cache.active_conns.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(cache.active_conns.load(Ordering::Acquire), 0);
+
+        // 4. clear() defers shutdown while a splice connection is actively draining and shuts down
+        //    automatically once that last active connection drops.
+        let port_b = parse_loopback_port(&play_url_b);
+        let active_conn = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port_b)))
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            if cache.active_conns.load(Ordering::Acquire) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(cache.active_conns.load(Ordering::Acquire), 1);
+
+        cache.clear();
+        assert_eq!(cache.cached_bytes(), 0);
+        assert!(
+            cache.has_active_server(),
+            "clear() must defer loopback shutdown while an active splice connection is draining"
+        );
+
+        drop(active_conn);
+        for _ in 0..50 {
+            if !cache.has_active_server() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !cache.has_active_server(),
+            "loopback server must shut down automatically once the last active connection drops"
+        );
+
+        upstream_cancel.cancel();
     }
 }

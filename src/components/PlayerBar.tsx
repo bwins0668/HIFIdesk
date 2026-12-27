@@ -1,4 +1,12 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -32,7 +40,13 @@ import {
   formatSpeed,
   resolveCoverSrc,
 } from '../api/tauri';
-import type { GracefulStopMode, LocalTrack, TrackBookmark } from '../types/ipc';
+import type {
+  DapAlbum,
+  GracefulStopMode,
+  LocalAlbum,
+  LocalTrack,
+  TrackBookmark,
+} from '../types/ipc';
 import { useAppStore } from '../store/useAppStore';
 import {
   TOP_MODAL_SELECTOR,
@@ -44,8 +58,63 @@ import {
   sanitizeFallbackReason,
 } from '../utils/audioFormat';
 import { VinylCoverPlaceholder } from './AlbumCard';
-import { QueueDrawer } from './QueueDrawer';
-import { UnifiedAudioOutputPopover } from './UnifiedAudioOutputPopover';
+
+const QueueDrawer = React.lazy(() =>
+  import('./QueueDrawer').then((m) => ({ default: m.QueueDrawer })),
+);
+const UnifiedAudioOutputPopover = React.lazy(() =>
+  import('./UnifiedAudioOutputPopover').then((m) => ({
+    default: m.UnifiedAudioOutputPopover,
+  })),
+);
+
+const localAlbumCoverIndexCache = new WeakMap<LocalAlbum[], Map<string, string>>();
+const dapAlbumCoverIndexCache = new WeakMap<DapAlbum[], Map<string, string>>();
+
+function encodeAlbumCoverComposite(
+  coverPath?: string | null,
+  coverUpdatedAt?: number,
+): string {
+  const path = coverPath || '';
+  const updated = coverUpdatedAt || 0;
+  if (!path && updated === 0) return '';
+  return `${path}\0${updated}`;
+}
+
+function getLocalAlbumCoverKey(albums: LocalAlbum[], albumId: string): string {
+  if (!albumId || albums.length === 0) return '';
+  let index = localAlbumCoverIndexCache.get(albums);
+  if (!index) {
+    index = new Map<string, string>();
+    for (const album of albums) {
+      const composite = encodeAlbumCoverComposite(album.coverPath, album.coverUpdatedAt);
+      if (composite) {
+        index.set(album.id, composite);
+      }
+    }
+    localAlbumCoverIndexCache.set(albums, index);
+  }
+  return index.get(albumId) || '';
+}
+
+function getDapAlbumCoverKey(albums: DapAlbum[], albumId: string): string {
+  if (!albumId || albums.length === 0) return '';
+  let index = dapAlbumCoverIndexCache.get(albums);
+  if (!index) {
+    index = new Map<string, string>();
+    for (const dapAlbum of albums) {
+      const composite = encodeAlbumCoverComposite(dapAlbum.coverPath, dapAlbum.coverUpdatedAt);
+      if (composite) {
+        index.set(dapAlbum.id, composite);
+        if (!dapAlbum.id.startsWith('dap::')) {
+          index.set(`dap::${dapAlbum.id}`, composite);
+        }
+      }
+    }
+    dapAlbumCoverIndexCache.set(albums, index);
+  }
+  return index.get(albumId) || '';
+}
 
 const SLEEP_TIMER_PRIMARY_OPTIONS: readonly { mode: GracefulStopMode; label: string }[] = [
   { mode: 'off', label: '关闭' },
@@ -618,8 +687,22 @@ LiveBitrateText.displayName = 'LiveBitrateText';
 
 export const PlayerBar: React.FC = () => {
   const playback = useAppStore((s) => s.playback);
-  const localAlbums = useAppStore((s) => s.localAlbums);
-  const dapAlbums = useAppStore((s) => s.dapSnapshot.albums);
+  const activeTrackAlbumId = !playback.isAudition
+    ? (playback.currentTrack?.albumId ?? null)
+    : null;
+  const fallbackCoverComposite = useAppStore(
+    useCallback(
+      (s) => {
+        if (!activeTrackAlbumId || activeTrackAlbumId.startsWith('optical::')) {
+          return '';
+        }
+        const loc = getLocalAlbumCoverKey(s.localAlbums, activeTrackAlbumId);
+        if (loc) return loc;
+        return getDapAlbumCoverKey(s.dapSnapshot.albums, activeTrackAlbumId);
+      },
+      [activeTrackAlbumId],
+    ),
+  );
   const dapCacheProgress = useAppStore((s) => s.dapCacheProgress);
   const opticalCoverPath = useAppStore((s) => s.opticalSnapshot?.coverPath ?? null);
   const opticalCoverUpdatedAt = useAppStore((s) => s.opticalSnapshot?.coverUpdatedAt ?? 0);
@@ -743,27 +826,26 @@ export const PlayerBar: React.FC = () => {
     void upsertTrackBookmark(livePos);
   };
 
-  // Build unified album cover lookup map for both local and portable player (dap::*) tracks
-  const albumCoverLookup = useMemo(() => {
-    const map = new Map<string, { coverPath: string | null; coverUpdatedAt?: number }>();
-    for (const album of localAlbums) {
-      map.set(album.id, {
-        coverPath: album.coverPath,
-        coverUpdatedAt: album.coverUpdatedAt,
-      });
-    }
-    for (const dapAlbum of dapAlbums) {
-      const entry = {
-        coverPath: dapAlbum.coverPath ?? null,
-        coverUpdatedAt: dapAlbum.coverUpdatedAt,
+  const fallbackAlbumCover = useMemo(() => {
+    if (!fallbackCoverComposite) {
+      return {
+        coverPath: null as string | null,
+        coverUpdatedAt: undefined as number | undefined,
       };
-      map.set(dapAlbum.id, entry);
-      if (!dapAlbum.id.startsWith('dap::')) {
-        map.set(`dap::${dapAlbum.id}`, entry);
-      }
     }
-    return map;
-  }, [localAlbums, dapAlbums]);
+    const sepIdx = fallbackCoverComposite.indexOf('\0');
+    if (sepIdx < 0) {
+      return {
+        coverPath: fallbackCoverComposite || null,
+        coverUpdatedAt: undefined as number | undefined,
+      };
+    }
+    const coverPath = fallbackCoverComposite.slice(0, sepIdx) || null;
+    const updatedRaw = Number(fallbackCoverComposite.slice(sepIdx + 1));
+    const coverUpdatedAt =
+      Number.isFinite(updatedRaw) && updatedRaw > 0 ? updatedRaw : undefined;
+    return { coverPath, coverUpdatedAt };
+  }, [fallbackCoverComposite]);
 
   const matchedAlbumCover = useMemo(() => {
     if (playback.isAudition) {
@@ -788,14 +870,13 @@ export const PlayerBar: React.FC = () => {
       return resolveCoverSrc(rawOpticalCover, cacheBust);
     }
 
-    const fromAlbum = albumCoverLookup.get(track.albumId);
-    const rawCover = track.coverPath || fromAlbum?.coverPath || null;
-    return resolveCoverSrc(rawCover, fromAlbum?.coverUpdatedAt);
+    const rawCover = track.coverPath || fallbackAlbumCover.coverPath || null;
+    return resolveCoverSrc(rawCover, fallbackAlbumCover.coverUpdatedAt);
   }, [
     playback.isAudition,
     playback.auditionTrack,
     playback.currentTrack,
-    albumCoverLookup,
+    fallbackAlbumCover,
     opticalCoverPath,
     opticalCoverUpdatedAt,
     opticalDiscId,
@@ -1178,10 +1259,14 @@ export const PlayerBar: React.FC = () => {
   return (
     <div className="relative shrink-0 z-[38] select-none">
       {/* Unified DAC & Signal Path Popover */}
-      <UnifiedAudioOutputPopover
-        open={audioPopoverOpen}
-        onClose={() => setAudioPopoverOpen(false)}
-      />
+      {audioPopoverOpen && (
+        <Suspense fallback={null}>
+          <UnifiedAudioOutputPopover
+            open={audioPopoverOpen}
+            onClose={() => setAudioPopoverOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {/* Sleep Timer Popover */}
       <SleepTimerPopover
@@ -1195,7 +1280,11 @@ export const PlayerBar: React.FC = () => {
       />
 
       {/* Virtualized Slide-Up Playback Queue Drawer */}
-      <QueueDrawer />
+      {queueDrawerOpen && (
+        <Suspense fallback={null}>
+          <QueueDrawer />
+        </Suspense>
+      )}
 
       {/* Main Player Surface */}
       <footer className="relative h-[82px] bg-[#121419]/98 backdrop-blur-xl border-t border-white/[0.07] px-5 flex items-center justify-between gap-4">
@@ -1223,6 +1312,7 @@ export const PlayerBar: React.FC = () => {
               <img
                 src={matchedAlbumCover}
                 alt={activeTitle}
+                decoding="async"
                 onError={() => setCoverErr(true)}
                 className="w-full h-full object-cover"
               />

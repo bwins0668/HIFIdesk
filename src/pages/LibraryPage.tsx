@@ -1,4 +1,12 @@
-import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  Suspense,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -73,13 +81,8 @@ import { VinylCoverPlaceholder } from '../components/AlbumCard';
 import { AlphaIndexRail } from '../components/AlphaIndexRail';
 import { BatchActionBar, type BatchActionItem } from '../components/BatchActionBar';
 import { ContextMenu, type ContextMenuItem } from '../components/ContextMenu';
-import { CoverManagerModal, type CoverManagerTarget } from '../components/CoverManagerModal';
-import { BatchCoverRematchModal } from '../components/library/BatchCoverRematchModal';
-import { BatchMetaModal } from '../components/library/BatchMetaModal';
-import { BatchPurityModal } from '../components/library/BatchPurityModal';
-import { DuplicateEditionsModal } from '../components/library/DuplicateEditionsModal';
+import type { CoverManagerTarget } from '../components/CoverManagerModal';
 import { LibraryTrackTable } from '../components/library/LibraryTrackTable';
-import { SmartPlaylistModal } from '../components/library/SmartPlaylistModal';
 import { VirtualGrid } from '../components/VirtualList';
 import { useAppStore } from '../store/useAppStore';
 import {
@@ -90,6 +93,31 @@ import {
 } from '../utils/alphaIndex';
 import { extractAlbumEditionTag } from '../utils/audioFormat';
 import { useBatchSelection } from '../utils/useBatchSelection';
+
+const CoverManagerModal = React.lazy(() =>
+  import('../components/CoverManagerModal').then((m) => ({ default: m.CoverManagerModal })),
+);
+const BatchCoverRematchModal = React.lazy(() =>
+  import('../components/library/BatchCoverRematchModal').then((m) => ({
+    default: m.BatchCoverRematchModal,
+  })),
+);
+const BatchMetaModal = React.lazy(() =>
+  import('../components/library/BatchMetaModal').then((m) => ({ default: m.BatchMetaModal })),
+);
+const BatchPurityModal = React.lazy(() =>
+  import('../components/library/BatchPurityModal').then((m) => ({ default: m.BatchPurityModal })),
+);
+const DuplicateEditionsModal = React.lazy(() =>
+  import('../components/library/DuplicateEditionsModal').then((m) => ({
+    default: m.DuplicateEditionsModal,
+  })),
+);
+const SmartPlaylistModal = React.lazy(() =>
+  import('../components/library/SmartPlaylistModal').then((m) => ({
+    default: m.SmartPlaylistModal,
+  })),
+);
 
 type LibraryTab =
   | 'albums'
@@ -123,9 +151,17 @@ function splitComposerNames(raw?: string | null): string[] {
   return out;
 }
 
-function buildAlbumSearchHaystack(album: LocalAlbum): string {
+const albumSearchHaystackCache = new WeakMap<LocalAlbum, string>();
+
+export function buildAlbumSearchHaystack(album: LocalAlbum): string {
+  const cached = albumSearchHaystackCache.get(album);
+  if (cached !== undefined) {
+    return cached;
+  }
   const yearText = album.releaseYear && album.releaseYear > 0 ? String(album.releaseYear) : '';
-  return `${album.title} ${album.artist} ${album.composer || ''} ${album.label || ''} ${album.catalogNo || ''} ${yearText} ${album.formatBadge}`.toLowerCase();
+  const haystack = `${album.title} ${album.artist} ${album.composer || ''} ${album.label || ''} ${album.catalogNo || ''} ${yearText} ${album.formatBadge}`.toLowerCase();
+  albumSearchHaystackCache.set(album, haystack);
+  return haystack;
 }
 
 interface ArtistGroup {
@@ -236,17 +272,41 @@ function getParentDir(path: string): string {
   return idx > 0 ? path.slice(0, idx) : path;
 }
 
-function isAlbumPresentOnDap(album: LocalAlbum, dapAlbums: DapAlbum[]): boolean {
-  if (!dapAlbums || dapAlbums.length === 0) return false;
-  const localTitle = album.title.trim().toLowerCase();
-  const folderBase = getPathBasename(album.folderPath).trim().toLowerCase();
-  return dapAlbums.some((da) => {
-    const dapTitle = da.title.trim().toLowerCase();
-    const dapFolder = da.folderName.trim().toLowerCase();
-    if (folderBase && dapFolder && folderBase === dapFolder) return true;
-    if (localTitle && dapTitle && localTitle === dapTitle) return true;
-    return false;
-  });
+export interface DapPresenceIndex {
+  titles: Set<string>;
+  folders: Set<string>;
+  hasAny: boolean;
+}
+
+export function buildDapPresenceIndex(dapAlbums: readonly DapAlbum[]): DapPresenceIndex {
+  const titles = new Set<string>();
+  const folders = new Set<string>();
+  if (!dapAlbums || dapAlbums.length === 0) {
+    return { titles, folders, hasAny: false };
+  }
+  for (const da of dapAlbums) {
+    const dapTitle = (da.title || '').trim().toLowerCase();
+    if (dapTitle) {
+      titles.add(dapTitle);
+    }
+    const dapFolder = (da.folderName || '').trim().toLowerCase();
+    if (dapFolder) {
+      folders.add(dapFolder);
+    }
+  }
+  return { titles, folders, hasAny: titles.size > 0 || folders.size > 0 };
+}
+
+export function isAlbumPresentOnDapIndexed(
+  album: LocalAlbum,
+  index: DapPresenceIndex,
+): boolean {
+  if (!index.hasAny) return false;
+  const folderBase = getPathBasename(album.folderPath || '').trim().toLowerCase();
+  if (folderBase && index.folders.has(folderBase)) return true;
+  const localTitle = (album.title || '').trim().toLowerCase();
+  if (localTitle && index.titles.has(localTitle)) return true;
+  return false;
 }
 
 function computeQualityScore(album: LocalAlbum): number {
@@ -400,6 +460,7 @@ export const LibraryPage: React.FC = () => {
   const isAudioPlaying = useAppStore((s) => s.playback.isPlaying);
   const abCompareActive = useAppStore((s) => s.abCompare.active);
   const dapAlbums = useAppStore((s) => s.dapSnapshot.albums);
+  const dapPresenceIndex = useMemo(() => buildDapPresenceIndex(dapAlbums), [dapAlbums]);
   const dapConnected = useAppStore((s) => Boolean(s.dapSnapshot.device));
   const dapDeviceId = useAppStore((s) => s.dapSnapshot.device?.deviceId ?? null);
   const dapDeviceName = useAppStore((s) => s.dapSnapshot.device?.name ?? null);
@@ -4317,6 +4378,7 @@ export const LibraryPage: React.FC = () => {
                       <img
                         src={heroCoverSrc}
                         alt={selectedAlbum.title}
+                        decoding="async"
                         onError={() => markCoverFailed(heroCoverSrc)}
                         className="w-full h-full object-cover"
                       />
@@ -4429,7 +4491,7 @@ export const LibraryPage: React.FC = () => {
                       onClick={() => void syncAlbumToDap(selectedAlbum.id)}
                       disabled={Boolean(dapSyncingKeys[`album:${selectedAlbum.id}`])}
                       className={`px-3 py-2 rounded-lg border text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-60 ${
-                        isAlbumPresentOnDap(selectedAlbum, dapAlbums)
+                        isAlbumPresentOnDapIndexed(selectedAlbum, dapPresenceIndex)
                           ? 'bg-emerald-500/12 hover:bg-emerald-500/20 border-emerald-500/30 text-emerald-300'
                           : 'bg-white/[0.05] hover:bg-white/[0.09] border-white/[0.08] text-zinc-200'
                       }`}
@@ -4442,7 +4504,7 @@ export const LibraryPage: React.FC = () => {
                       <span>
                         {dapSyncingKeys[`album:${selectedAlbum.id}`]
                           ? '同步中...'
-                          : isAlbumPresentOnDap(selectedAlbum, dapAlbums)
+                          : isAlbumPresentOnDapIndexed(selectedAlbum, dapPresenceIndex)
                             ? '已在播放器'
                             : '同步到播放器'}
                       </span>
@@ -5266,7 +5328,7 @@ export const LibraryPage: React.FC = () => {
                       <div className="rounded-xl bg-[#121419] border border-white/[0.07] divide-y divide-white/[0.05] overflow-hidden">
                         {smartEval.albums.map((album) => {
                           const coverSrc = resolveCoverSrc(album.coverPath, album.coverUpdatedAt);
-                          const onDap = isAlbumPresentOnDap(album, dapAlbums);
+                          const onDap = isAlbumPresentOnDapIndexed(album, dapPresenceIndex);
                           const isSyncingAlbum = Boolean(dapSyncingKeys[`album:${album.id}`]);
                           return (
                             <div
@@ -5281,6 +5343,7 @@ export const LibraryPage: React.FC = () => {
                                     src={coverSrc}
                                     alt={album.title}
                                     loading="lazy"
+                                    decoding="async"
                                     onError={() => markCoverFailed(coverSrc)}
                                     className="w-full h-full object-cover"
                                   />
@@ -5728,6 +5791,7 @@ export const LibraryPage: React.FC = () => {
                         <img
                           src={artistCover}
                           alt={selectedArtistGroup.name}
+                          decoding="async"
                           onError={() => markCoverFailed(artistCover)}
                           className="w-full h-full object-cover"
                         />
@@ -5776,7 +5840,7 @@ export const LibraryPage: React.FC = () => {
                 <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-4">
                   {selectedArtistAlbums.map((album) => {
                     const coverSrc = resolveCoverSrc(album.coverPath, album.coverUpdatedAt);
-                    const onDap = isAlbumPresentOnDap(album, dapAlbums);
+                    const onDap = isAlbumPresentOnDapIndexed(album, dapPresenceIndex);
                     const isSyncingAlbum = Boolean(dapSyncingKeys[`album:${album.id}`]);
                     const editionTag = extractAlbumEditionTag(
                       album.title,
@@ -5804,6 +5868,7 @@ export const LibraryPage: React.FC = () => {
                               src={coverSrc}
                               alt={album.title}
                               loading="lazy"
+                              decoding="async"
                               onError={() => markCoverFailed(coverSrc)}
                               className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                             />
@@ -5821,12 +5886,12 @@ export const LibraryPage: React.FC = () => {
                                 void syncAlbumToDap(album.id);
                               }}
                               disabled={isSyncingAlbum}
-                              className={`w-8 h-8 rounded-full backdrop-blur-md flex items-center justify-center transition-all ${
+                              className={`w-8 h-8 rounded-full flex items-center justify-center transition-all ${
                                 isSyncingAlbum
                                   ? 'bg-[#D4A853] text-[#111215] opacity-100'
                                   : onDap
-                                    ? 'bg-emerald-500/85 text-[#08150F] opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 hover:bg-emerald-400'
-                                    : 'bg-black/70 border border-white/[0.15] text-[#ECEEF2] opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 hover:bg-white/20'
+                                    ? 'bg-emerald-500/90 text-[#08150F] opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 hover:bg-emerald-400'
+                                    : 'bg-[#0C0D10]/90 border border-white/[0.15] text-[#ECEEF2] opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 hover:bg-[#1C2029]'
                               }`}
                               title={onDap ? `已在${dapLabel} · 重新同步` : `同步到${dapLabel}`}
                             >
@@ -6039,6 +6104,7 @@ export const LibraryPage: React.FC = () => {
                               src={coverSrc}
                               alt={group.name}
                               loading="lazy"
+                              decoding="async"
                               onError={() => markCoverFailed(coverSrc)}
                               className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                             />
@@ -6284,6 +6350,7 @@ export const LibraryPage: React.FC = () => {
                                   src={coverSrc}
                                   alt={folder.name}
                                   loading="lazy"
+                                  decoding="async"
                                   onError={() => markCoverFailed(coverSrc)}
                                   className="w-full h-full object-cover"
                                 />
@@ -6529,6 +6596,7 @@ export const LibraryPage: React.FC = () => {
                                   src={coverSrc}
                                   alt={album.title}
                                   loading="lazy"
+                                  decoding="async"
                                   onError={() => markCoverFailed(coverSrc)}
                                   className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                                 />
@@ -6986,7 +7054,7 @@ export const LibraryPage: React.FC = () => {
                         const isSelected = selectedAlbumId === album.id;
                         const isLastViewed =
                           !isSelected && !isBatchSelected && lastViewedAlbumId === album.id;
-                        const onDap = isAlbumPresentOnDap(album, dapAlbums);
+                        const onDap = isAlbumPresentOnDapIndexed(album, dapPresenceIndex);
                         const isSyncingAlbum = Boolean(dapSyncingKeys[`album:${album.id}`]);
                         const editionTag = extractAlbumEditionTag(
                           album.title,
@@ -7029,6 +7097,7 @@ export const LibraryPage: React.FC = () => {
                                   src={coverSrc}
                                   alt={album.title}
                                   loading="lazy"
+                                  decoding="async"
                                   onError={() => markCoverFailed(coverSrc)}
                                   className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                                 />
@@ -7046,10 +7115,10 @@ export const LibraryPage: React.FC = () => {
                                     e.stopPropagation();
                                     void toggleAlbumFavorite(album.id);
                                   }}
-                                  className={`p-1.5 rounded-full backdrop-blur-md transition-all ${
+                                  className={`p-1.5 rounded-full bg-[#0C0D10]/90 transition-all ${
                                     album.isFavorite
-                                      ? 'bg-black/60 text-rose-400'
-                                      : 'bg-black/50 text-white/75 opacity-0 group-hover:opacity-100 hover:text-rose-300'
+                                      ? 'text-rose-400'
+                                      : 'text-white/75 opacity-0 group-hover:opacity-100 hover:text-rose-300'
                                   }`}
                                   title={album.isFavorite ? '取消收藏' : '收藏专辑'}
                                 >
@@ -7063,7 +7132,7 @@ export const LibraryPage: React.FC = () => {
                                     e.stopPropagation();
                                     setCoverTarget({ kind: 'local', album });
                                   }}
-                                  className="p-1.5 rounded-full backdrop-blur-md bg-black/55 text-white/80 opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-[#D4A853] transition-all"
+                                  className="p-1.5 rounded-full bg-[#0C0D10]/90 text-white/80 opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-[#D4A853] transition-all"
                                   title="更换封面"
                                 >
                                   <ImageIcon className="w-3.5 h-3.5" />
@@ -7101,12 +7170,12 @@ export const LibraryPage: React.FC = () => {
                                     void syncAlbumToDap(album.id);
                                   }}
                                   disabled={isSyncingAlbum}
-                                  className={`w-8 h-8 rounded-full backdrop-blur-md flex items-center justify-center transition-all ${
+                                  className={`w-8 h-8 rounded-full flex items-center justify-center transition-all ${
                                     isSyncingAlbum
                                       ? 'bg-[#D4A853] text-[#111215] opacity-100'
                                       : onDap
-                                        ? 'bg-emerald-500/85 text-[#08150F] opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 hover:bg-emerald-400'
-                                        : 'bg-black/70 border border-white/[0.15] text-[#ECEEF2] opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 hover:bg-white/20'
+                                        ? 'bg-emerald-500/90 text-[#08150F] opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 hover:bg-emerald-400'
+                                        : 'bg-[#0C0D10]/90 border border-white/[0.15] text-[#ECEEF2] opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 hover:bg-[#1C2029]'
                                   }`}
                                   title={
                                     onDap
@@ -7232,7 +7301,7 @@ export const LibraryPage: React.FC = () => {
                         const coverSrc = resolveCoverSrc(album.coverPath, album.coverUpdatedAt);
                         const isBatchSelected = albumSelection.isSelected(album.id);
                         const isSelected = selectedAlbumId === album.id;
-                        const onDap = isAlbumPresentOnDap(album, dapAlbums);
+                        const onDap = isAlbumPresentOnDapIndexed(album, dapPresenceIndex);
                         const isSyncingAlbum = Boolean(dapSyncingKeys[`album:${album.id}`]);
                         const editionTag = extractAlbumEditionTag(
                           album.title,
@@ -7279,6 +7348,7 @@ export const LibraryPage: React.FC = () => {
                                   src={coverSrc}
                                   alt={album.title}
                                   loading="lazy"
+                                  decoding="async"
                                   onError={() => markCoverFailed(coverSrc)}
                                   className="w-full h-full object-cover"
                                 />
@@ -7413,75 +7483,103 @@ export const LibraryPage: React.FC = () => {
       )}
 
       {/* Cover Manager Modal */}
-      <CoverManagerModal target={coverTarget} onClose={() => setCoverTarget(null)} />
+      {coverTarget && (
+        <Suspense fallback={null}>
+          <CoverManagerModal target={coverTarget} onClose={() => setCoverTarget(null)} />
+        </Suspense>
+      )}
 
       {/* v4.0 Batch Metadata & Folder Template Modal */}
-      <BatchMetaModal
-        open={batchMetaModalOpen}
-        albums={batchMetaTargetAlbums}
-        onClose={() => setBatchMetaModalOpen(false)}
-        onCompleted={() => {
-          albumSelection.clearSelection();
-          setAlbumBatchMode(false);
-          if (tab === 'tracks') {
-            void refreshAllLocalTracks();
-          }
-        }}
-      />
+      {batchMetaModalOpen && (
+        <Suspense fallback={null}>
+          <BatchMetaModal
+            open={batchMetaModalOpen}
+            albums={batchMetaTargetAlbums}
+            onClose={() => setBatchMetaModalOpen(false)}
+            onCompleted={() => {
+              albumSelection.clearSelection();
+              setAlbumBatchMode(false);
+              if (tab === 'tracks') {
+                void refreshAllLocalTracks();
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Batch Audio Inspection Modal */}
-      <BatchPurityModal
-        open={batchPurityModalOpen}
-        albumIds={purityScopeAlbumIds}
-        titleHint={
-          purityScopeAlbumIds && purityScopeAlbumIds.length > 0
-            ? `已选 ${purityScopeAlbumIds.length} 张专辑`
-            : undefined
-        }
-        onClose={() => {
-          setBatchPurityModalOpen(false);
-          setPurityScopeAlbumIds(null);
-        }}
-        onLocateAlbum={(albumId) => {
-          setBatchPurityModalOpen(false);
-          setPurityScopeAlbumIds(null);
-          setFocusLibraryAlbumId(albumId);
-        }}
-      />
+      {batchPurityModalOpen && (
+        <Suspense fallback={null}>
+          <BatchPurityModal
+            open={batchPurityModalOpen}
+            albumIds={purityScopeAlbumIds}
+            titleHint={
+              purityScopeAlbumIds && purityScopeAlbumIds.length > 0
+                ? `已选 ${purityScopeAlbumIds.length} 张专辑`
+                : undefined
+            }
+            onClose={() => {
+              setBatchPurityModalOpen(false);
+              setPurityScopeAlbumIds(null);
+            }}
+            onLocateAlbum={(albumId) => {
+              setBatchPurityModalOpen(false);
+              setPurityScopeAlbumIds(null);
+              setFocusLibraryAlbumId(albumId);
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Library Deduplication Modal */}
-      <DuplicateEditionsModal
-        open={duplicateEditionsModalOpen}
-        onClose={() => setDuplicateEditionsModalOpen(false)}
-        onLocateAlbum={(albumId) => {
-          setDuplicateEditionsModalOpen(false);
-          setFocusLibraryAlbumId(albumId);
-        }}
-      />
+      {duplicateEditionsModalOpen && (
+        <Suspense fallback={null}>
+          <DuplicateEditionsModal
+            open={duplicateEditionsModalOpen}
+            onClose={() => {
+              void tauriApi.libraryCancelDedupScan().catch(() => {});
+              setDuplicateEditionsModalOpen(false);
+            }}
+            onLocateAlbum={(albumId) => {
+              void tauriApi.libraryCancelDedupScan().catch(() => {});
+              setDuplicateEditionsModalOpen(false);
+              setFocusLibraryAlbumId(albumId);
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Batch Album Cover Match Modal */}
-      <BatchCoverRematchModal
-        open={coverRematchModalOpen}
-        onClose={() => setCoverRematchModalOpen(false)}
-        selectedAlbums={selectedAlbumsList}
-        totalAlbumCount={localAlbums.length}
-        missingCoverCount={missingCoverCount}
-      />
+      {coverRematchModalOpen && (
+        <Suspense fallback={null}>
+          <BatchCoverRematchModal
+            open={coverRematchModalOpen}
+            onClose={() => setCoverRematchModalOpen(false)}
+            selectedAlbums={selectedAlbumsList}
+            totalAlbumCount={localAlbums.length}
+            missingCoverCount={missingCoverCount}
+          />
+        </Suspense>
+      )}
 
       {/* Dynamic Smart Collection Modal */}
-      <SmartPlaylistModal
-        open={smartModalOpen}
-        editingPlaylist={editingSmartPlaylist}
-        onClose={() => {
-          setSmartModalOpen(false);
-          setEditingSmartPlaylist(null);
-        }}
-        onSaved={(saved) => {
-          setSelectedSmartId(saved.id);
-          setSelectedPlaylistId(null);
-          setSmartEvalTick((t) => t + 1);
-        }}
-      />
+      {smartModalOpen && (
+        <Suspense fallback={null}>
+          <SmartPlaylistModal
+            open={smartModalOpen}
+            editingPlaylist={editingSmartPlaylist}
+            onClose={() => {
+              setSmartModalOpen(false);
+              setEditingSmartPlaylist(null);
+            }}
+            onSaved={(saved) => {
+              setSelectedSmartId(saved.id);
+              setSelectedPlaylistId(null);
+              setSmartEvalTick((t) => t + 1);
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Quick Batch Add-To-Playlist Modal */}
       {playlistPickerTrackIds && (

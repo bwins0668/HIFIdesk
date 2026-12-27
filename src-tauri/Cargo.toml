@@ -1,6 +1,6 @@
 [package]
 name = "hires-desk"
-version = "13.0.0"
+version = "14.0.0"
 description = "HiResDesk — Audiophile Hi-Res Lossless Music Desktop Client"
 authors = ["HiResDesk"]
 edition = "2021"
@@ -75,4 +75,6 @@ tempfile = "3"
 
 [profile.release]
 opt-level = 3
+lto = "thin"
+codegen-units = 1
 strip = "symbols"

@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -60,24 +60,43 @@ pub(crate) async fn wait_musicbrainz_rate_slot() {
     *guard = Some(tokio::time::Instant::now());
 }
 
-static SQUARE_BRACKET_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)[\[【][^\]】]*[\]】]").unwrap());
-static PAREN_NOISE_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(
+pub(crate) fn regex_or_none(
+    slot: &'static OnceLock<Option<Regex>>,
+    pattern: &str,
+) -> Option<&'static Regex> {
+    slot.get_or_init(|| Regex::new(pattern).ok()).as_ref()
+}
+
+fn square_bracket_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    regex_or_none(&RE, r"(?i)[\[【][^\]】]*[\]】]")
+}
+
+fn paren_noise_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    regex_or_none(
+        &RE,
         r"(?i)[\(（][^)）]*(?:flac|wav|dsd\d*|mqa|sacd|xrcd|hi-?res|hires|alac|ape|mp3|bit|khz|mhz|remaster\w*|deluxe|edition|version|limited|anniversary|mono|stereo|母带|无损|分轨|\b(?:19|20)\d{2}\b)[^)）]*[\)）]",
     )
-    .unwrap()
-});
-static FORMAT_TOKENS_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(
+}
+
+fn format_tokens_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    regex_or_none(
+        &RE,
         r"(?i)(?:^|[\s_\-/|·])(?:flac|wav|alac|ape|aiff|mqa|sacd|xrcd|hqcd|shm-?cd|k2hd|hi-?res|hires|dsd\s*(?:64|128|256|512|1024)?|(?:16|24|32)\s*bit(?:\s*[/\-_]\s*\d+(?:\.\d+)?\s*k?hz)?|\d+(?:\.\d+)?\s*(?:khz|mhz)|(?:super\s+)?deluxe\s*(?:edition|version)?|(?:special|limited|anniversary|expanded|collector'?s?)\s*(?:edition|version)|remastered|remaster|reissue)(?:$|[\s_\-/|·])",
     )
-    .unwrap()
-});
-static TRAILING_YEAR_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?:^|[\s\-–—/|·])(?:19|20)\d{2}(?:$|[\s\-–—/|·])").unwrap());
-static ITUNES_DIM_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)\d+x\d+bb(?:\.[a-z0-9]+)?$").unwrap());
+}
+
+fn trailing_year_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    regex_or_none(&RE, r"(?:^|[\s\-–—/|·])(?:19|20)\d{2}(?:$|[\s\-–—/|·])")
+}
+
+fn itunes_dim_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    regex_or_none(&RE, r"(?i)\d+x\d+bb(?:\.[a-z0-9]+)?$")
+}
 
 struct AutoRunningGuard(Arc<AtomicBool>);
 
@@ -1397,21 +1416,33 @@ pub(crate) fn strip_audio_noise(input: &str) -> String {
     if input.trim().is_empty() {
         return String::new();
     }
-    let mut s = SQUARE_BRACKET_RE.replace_all(input, " ").into_owned();
-    s = PAREN_NOISE_RE.replace_all(&s, " ").into_owned();
+    let mut s = if let Some(re) = square_bracket_re() {
+        re.replace_all(input, " ").into_owned()
+    } else {
+        input.to_string()
+    };
+    if let Some(re) = paren_noise_re() {
+        s = re.replace_all(&s, " ").into_owned();
+    }
 
     // Run format token pass to fixed point so consecutive tokens sharing spaces/separators
     // (e.g. "Hi-Res DSD64 MQA SACD Deluxe Edition Remastered") are all cleanly removed.
-    for _ in 0..10 {
-        let next = FORMAT_TOKENS_RE.replace_all(&s, " ");
-        if next == s {
-            break;
+    if let Some(re) = format_tokens_re() {
+        for _ in 0..10 {
+            let next = re.replace_all(&s, " ");
+            if next == s {
+                break;
+            }
+            s = next.into_owned();
         }
-        s = next.into_owned();
     }
 
     // Only remove standalone 4-digit years when meaningful non-year title text remains
-    let without_year = TRAILING_YEAR_RE.replace_all(&s, " ").into_owned();
+    let without_year = if let Some(re) = trailing_year_re() {
+        re.replace_all(&s, " ").into_owned()
+    } else {
+        s.clone()
+    };
     let without_year_clean = cleanup_delimiters(&without_year);
     if !without_year_clean.is_empty() {
         s = without_year_clean;
@@ -1887,11 +1918,12 @@ fn tokenize_for_similarity(input: &str) -> HashSet<String> {
 }
 
 pub(crate) fn rewrite_itunes_artwork_url(raw_url: &str, target_suffix: &str) -> String {
-    if ITUNES_DIM_RE.is_match(raw_url) {
-        ITUNES_DIM_RE.replace(raw_url, target_suffix).into_owned()
-    } else {
-        raw_url.replace("100x100bb", target_suffix.trim_end_matches(".jpg"))
+    if let Some(re) = itunes_dim_re() {
+        if re.is_match(raw_url) {
+            return re.replace(raw_url, target_suffix).into_owned();
+        }
     }
+    raw_url.replace("100x100bb", target_suffix.trim_end_matches(".jpg"))
 }
 
 fn sanitize_lucene(input: &str) -> String {

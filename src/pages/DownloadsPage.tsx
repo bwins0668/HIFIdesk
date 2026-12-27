@@ -858,6 +858,8 @@ export const DownloadsPage: React.FC = () => {
                 <img
                   src={coverSrc}
                   alt={task.albumTitle}
+                  loading="lazy"
+                  decoding="async"
                   className="w-full h-full object-cover"
                 />
               ) : (

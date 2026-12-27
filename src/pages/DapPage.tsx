@@ -1,4 +1,12 @@
-import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  Suspense,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -81,12 +89,8 @@ import { VinylCoverPlaceholder } from '../components/AlbumCard';
 import { AlphaIndexRail } from '../components/AlphaIndexRail';
 import { BatchActionBar, type BatchActionItem } from '../components/BatchActionBar';
 import { ContextMenu, type ContextMenuItem } from '../components/ContextMenu';
-import { CoverManagerModal, type CoverManagerTarget } from '../components/CoverManagerModal';
-import { DapBatchCoverRematchModal } from '../components/dap/DapBatchCoverRematchModal';
-import { DapDedupModal } from '../components/dap/DapDedupModal';
-import { DapDiffSyncModal } from '../components/dap/DapDiffSyncModal';
+import type { CoverManagerTarget } from '../components/CoverManagerModal';
 import { DapMaintenancePopover } from '../components/dap/DapMaintenancePopover';
-import { WirelessRemoteDrawer } from '../components/dap/WirelessRemoteDrawer';
 import { VirtualGrid, VirtualTable } from '../components/VirtualList';
 import { useAppStore } from '../store/useAppStore';
 import {
@@ -97,6 +101,26 @@ import {
 } from '../utils/alphaIndex';
 import { extractAlbumEditionTag } from '../utils/audioFormat';
 import { useBatchSelection } from '../utils/useBatchSelection';
+
+const CoverManagerModal = React.lazy(() =>
+  import('../components/CoverManagerModal').then((m) => ({ default: m.CoverManagerModal })),
+);
+const DapBatchCoverRematchModal = React.lazy(() =>
+  import('../components/dap/DapBatchCoverRematchModal').then((m) => ({
+    default: m.DapBatchCoverRematchModal,
+  })),
+);
+const DapDedupModal = React.lazy(() =>
+  import('../components/dap/DapDedupModal').then((m) => ({ default: m.DapDedupModal })),
+);
+const DapDiffSyncModal = React.lazy(() =>
+  import('../components/dap/DapDiffSyncModal').then((m) => ({ default: m.DapDiffSyncModal })),
+);
+const WirelessRemoteDrawer = React.lazy(() =>
+  import('../components/dap/WirelessRemoteDrawer').then((m) => ({
+    default: m.WirelessRemoteDrawer,
+  })),
+);
 
 type DapSubTab = 'albums' | 'tracks' | 'folders';
 type FormatFilter = 'ALL' | 'FLAC' | 'WAV' | 'DSD';
@@ -4887,6 +4911,7 @@ export const DapPage: React.FC = () => {
                             <img
                               src={selectedHeroCoverSrc!}
                               alt={selectedAlbum.title}
+                              decoding="async"
                               onError={() => markCoverFailed(selectedHeroCoverSrc!)}
                               className="w-full h-full object-cover"
                             />
@@ -5374,6 +5399,7 @@ export const DapPage: React.FC = () => {
                                     src={coverSrc}
                                     alt={album.title}
                                     loading="lazy"
+                                    decoding="async"
                                     onError={() => markCoverFailed(coverSrc)}
                                     className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                                   />
@@ -5401,7 +5427,7 @@ export const DapPage: React.FC = () => {
                                     className={`absolute top-2.5 left-2.5 z-10 w-6 h-6 rounded-md flex items-center justify-center border transition-colors ${
                                       isBatchChecked
                                         ? 'bg-[#D4A853] border-[#D4A853] text-[#111215] shadow-md'
-                                        : 'bg-[#0C0D10]/80 backdrop-blur-md border-white/25 hover:border-[#D4A853]/70 text-transparent'
+                                        : 'bg-[#0C0D10]/90 border-white/25 hover:border-[#D4A853]/70 text-transparent'
                                     }`}
                                   >
                                     <Check className="w-3.5 h-3.5 stroke-[2.6]" />
@@ -5418,7 +5444,7 @@ export const DapPage: React.FC = () => {
                                       });
                                     }}
                                     title="更换封面"
-                                    className="absolute top-2 left-2 p-1.5 rounded-full backdrop-blur-md bg-black/55 text-white/80 opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-[#D4A853] transition-all"
+                                    className="absolute top-2 left-2 p-1.5 rounded-full bg-[#0C0D10]/90 text-white/80 opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-[#D4A853] transition-all"
                                   >
                                     <ImageIcon className="w-3.5 h-3.5" />
                                   </button>
@@ -5833,6 +5859,7 @@ export const DapPage: React.FC = () => {
                                     src={coverThumbSrc!}
                                     alt={parentAlbum?.title || track.title}
                                     loading="lazy"
+                                    decoding="async"
                                     onError={() => markCoverFailed(coverThumbSrc!)}
                                     className="w-full h-full object-cover"
                                   />
@@ -6369,38 +6396,58 @@ export const DapPage: React.FC = () => {
       )}
 
       {/* Diff Sync Modal */}
-      <DapDiffSyncModal open={diffSyncOpen} onClose={() => setDiffSyncOpen(false)} />
+      {diffSyncOpen && (
+        <Suspense fallback={null}>
+          <DapDiffSyncModal open={diffSyncOpen} onClose={() => setDiffSyncOpen(false)} />
+        </Suspense>
+      )}
 
       {/* Wireless Remote Control Drawer */}
-      <WirelessRemoteDrawer
-        open={remoteDrawerOpen}
-        deviceId={device?.deviceId ?? null}
-        deviceName={device?.name ?? '无线播放器'}
-        onClose={() => setRemoteDrawerOpen(false)}
-      />
+      {remoteDrawerOpen && (
+        <Suspense fallback={null}>
+          <WirelessRemoteDrawer
+            open={remoteDrawerOpen}
+            deviceId={device?.deviceId ?? null}
+            deviceName={device?.name ?? '无线播放器'}
+            onClose={() => setRemoteDrawerOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {/* DAP Deduplication Modal */}
-      <DapDedupModal
-        open={dapDedupOpen}
-        deviceId={device?.deviceId ?? null}
-        deviceName={deviceLabel}
-        onClose={() => setDapDedupOpen(false)}
-        onLocateAlbum={handleLocateDapAlbumFromModal}
-      />
+      {dapDedupOpen && (
+        <Suspense fallback={null}>
+          <DapDedupModal
+            open={dapDedupOpen}
+            deviceId={device?.deviceId ?? null}
+            deviceName={deviceLabel}
+            onClose={() => setDapDedupOpen(false)}
+            onLocateAlbum={handleLocateDapAlbumFromModal}
+          />
+        </Suspense>
+      )}
 
       {/* Batch DAP Album Cover Match Modal */}
-      <DapBatchCoverRematchModal
-        open={dapCoverRematchOpen}
-        deviceId={device?.deviceId ?? null}
-        deviceName={deviceLabel}
-        onClose={() => setDapCoverRematchOpen(false)}
-        selectedAlbums={selectedDapAlbums}
-        totalAlbumCount={dapSnapshot.totalAlbums || dapSnapshot.albums.length}
-        missingCoverCount={missingCoverCount}
-      />
+      {dapCoverRematchOpen && (
+        <Suspense fallback={null}>
+          <DapBatchCoverRematchModal
+            open={dapCoverRematchOpen}
+            deviceId={device?.deviceId ?? null}
+            deviceName={deviceLabel}
+            onClose={() => setDapCoverRematchOpen(false)}
+            selectedAlbums={selectedDapAlbums}
+            totalAlbumCount={dapSnapshot.totalAlbums || dapSnapshot.albums.length}
+            missingCoverCount={missingCoverCount}
+          />
+        </Suspense>
+      )}
 
       {/* Cover Manager Modal (Portable Player) */}
-      <CoverManagerModal target={coverTarget} onClose={() => setCoverTarget(null)} />
+      {coverTarget && (
+        <Suspense fallback={null}>
+          <CoverManagerModal target={coverTarget} onClose={() => setCoverTarget(null)} />
+        </Suspense>
+      )}
 
       {/* Right-Click Context Menu */}
       {contextMenu && (

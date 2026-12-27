@@ -122,6 +122,14 @@ pub trait PcLanBridge: Send + Sync + 'static {
 
 type CoverExistenceCache = Arc<RwLock<HashMap<String, (i64, u32, bool)>>>;
 
+struct CachedLibraryResponse {
+    db_gen: u64,
+    server_gen: u64,
+    json_bytes: Arc<Vec<u8>>,
+}
+
+type LibrarySnapshotCache = Arc<RwLock<Option<CachedLibraryResponse>>>;
+
 struct ServerRuntimeState {
     enabled: bool,
     running: bool,
@@ -140,6 +148,8 @@ struct ConnectionContext {
     pin: Arc<RwLock<String>>,
     bridge: Arc<RwLock<Option<Arc<dyn PcLanBridge>>>>,
     cover_exists_cache: CoverExistenceCache,
+    server_library_gen: Arc<AtomicU64>,
+    library_snapshot_cache: LibrarySnapshotCache,
     upload_sem: Arc<Semaphore>,
     scan_debounce: Arc<AsyncMutex<HashMap<PathBuf, u64>>>,
     scan_debounce_ms: Arc<AtomicU64>,
@@ -155,6 +165,8 @@ pub struct PcLanServer {
     db: Database,
     pin: Arc<RwLock<String>>,
     bridge: Arc<RwLock<Option<Arc<dyn PcLanBridge>>>>,
+    server_library_gen: Arc<AtomicU64>,
+    library_snapshot_cache: LibrarySnapshotCache,
     upload_sem: Arc<Semaphore>,
     scan_debounce: Arc<AsyncMutex<HashMap<PathBuf, u64>>>,
     scan_debounce_ms: Arc<AtomicU64>,
@@ -197,6 +209,8 @@ impl PcLanServer {
             db,
             pin: Arc::new(RwLock::new(pin)),
             bridge: Arc::new(RwLock::new(None)),
+            server_library_gen: Arc::new(AtomicU64::new(1)),
+            library_snapshot_cache: Arc::new(RwLock::new(None)),
             upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_REVERSE_UPLOADS)),
             scan_debounce: Arc::new(AsyncMutex::new(HashMap::new())),
             scan_debounce_ms: Arc::new(AtomicU64::new(DEFAULT_REVERSE_SCAN_DEBOUNCE_MS)),
@@ -216,6 +230,12 @@ impl PcLanServer {
                 udp_task: None,
             })),
         }
+    }
+
+    /// Invalidate the pre-serialized `/api/library` snapshot cache so the next request rebuilds
+    /// fresh JSON from SQLite and cover caches.
+    pub fn invalidate_library_cache(&self) {
+        invalidate_library_cache_parts(&self.server_library_gen, &self.library_snapshot_cache);
     }
 
     #[cfg(test)]
@@ -354,12 +374,17 @@ impl PcLanServer {
             .await;
         });
 
+        // Ensure a fresh server start never serves a stale pre-serialized library snapshot.
+        self.invalidate_library_cache();
+
         let http_cancel = cancel.child_token();
         let ctx = ConnectionContext {
             db: self.db.clone(),
             pin: Arc::clone(&self.pin),
             bridge: Arc::clone(&self.bridge),
             cover_exists_cache: Arc::new(RwLock::new(HashMap::new())),
+            server_library_gen: Arc::clone(&self.server_library_gen),
+            library_snapshot_cache: Arc::clone(&self.library_snapshot_cache),
             upload_sem: Arc::clone(&self.upload_sem),
             scan_debounce: Arc::clone(&self.scan_debounce),
             scan_debounce_ms: Arc::clone(&self.scan_debounce_ms),
@@ -529,6 +554,38 @@ fn read_bridge(lock: &RwLock<Option<Arc<dyn PcLanBridge>>>) -> Option<Arc<dyn Pc
     lock.read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
+}
+
+fn invalidate_library_cache_parts(
+    server_library_gen: &AtomicU64,
+    library_snapshot_cache: &LibrarySnapshotCache,
+) {
+    server_library_gen.fetch_add(1, Ordering::AcqRel);
+    let mut guard = library_snapshot_cache
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = None;
+}
+
+fn invalidate_ctx_library_cache(ctx: &ConnectionContext) {
+    invalidate_library_cache_parts(&ctx.server_library_gen, &ctx.library_snapshot_cache);
+}
+
+fn lookup_cached_library_snapshot(
+    library_snapshot_cache: &LibrarySnapshotCache,
+    db_gen: u64,
+    server_gen: u64,
+) -> Option<Arc<Vec<u8>>> {
+    let guard = library_snapshot_cache
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.as_ref().and_then(|entry| {
+        if entry.db_gen == db_gen && entry.server_gen == server_gen {
+            Some(Arc::clone(&entry.json_bytes))
+        } else {
+            None
+        }
+    })
 }
 
 fn normalize_peer_ip(peer: SocketAddr) -> String {
@@ -985,13 +1042,12 @@ async fn write_cors_preflight(stream: &mut TcpStream) -> AppResult<()> {
     finish_response(stream).await
 }
 
-async fn write_json_response<T: Serialize>(
+async fn write_raw_json_bytes_response(
     stream: &mut TcpStream,
     status_line: &str,
-    body: &T,
+    payload: &[u8],
     head_only: bool,
 ) -> AppResult<()> {
-    let payload = serde_json::to_vec(body)?;
     let header = format!(
         "HTTP/1.1 {status_line}\r\n\
          Content-Type: application/json; charset=utf-8\r\n\
@@ -1004,9 +1060,19 @@ async fn write_json_response<T: Serialize>(
     );
     write_all_with_timeout(stream, header.as_bytes()).await?;
     if !head_only {
-        write_all_with_timeout(stream, &payload).await?;
+        write_all_with_timeout(stream, payload).await?;
     }
     finish_response(stream).await
+}
+
+async fn write_json_response<T: Serialize>(
+    stream: &mut TcpStream,
+    status_line: &str,
+    body: &T,
+    head_only: bool,
+) -> AppResult<()> {
+    let payload = serde_json::to_vec(body)?;
+    write_raw_json_bytes_response(stream, status_line, &payload, head_only).await
 }
 
 async fn write_error_json(
@@ -2025,6 +2091,15 @@ async fn handle_api_library(
     ctx: &ConnectionContext,
     head_only: bool,
 ) -> AppResult<()> {
+    let db_gen = ctx.db.library_generation();
+    let server_gen = ctx.server_library_gen.load(Ordering::Acquire);
+
+    if let Some(json_bytes) =
+        lookup_cached_library_snapshot(&ctx.library_snapshot_cache, db_gen, server_gen)
+    {
+        return write_raw_json_bytes_response(stream, "200 OK", &json_bytes, head_only).await;
+    }
+
     let db = ctx.db.clone();
     let cover_cache = Arc::clone(&ctx.cover_exists_cache);
     let (albums, total_tracks) =
@@ -2087,7 +2162,27 @@ async fn handle_api_library(
         track_count: total_tracks,
         albums,
     };
-    write_json_response(stream, "200 OK", &payload, head_only).await
+    let bytes = Arc::new(serde_json::to_vec(&payload)?);
+
+    if ctx.db.library_generation() == db_gen
+        && ctx.server_library_gen.load(Ordering::Acquire) == server_gen
+    {
+        let mut guard = ctx
+            .library_snapshot_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if ctx.db.library_generation() == db_gen
+            && ctx.server_library_gen.load(Ordering::Acquire) == server_gen
+        {
+            *guard = Some(CachedLibraryResponse {
+                db_gen,
+                server_gen,
+                json_bytes: Arc::clone(&bytes),
+            });
+        }
+    }
+
+    write_raw_json_bytes_response(stream, "200 OK", &bytes, head_only).await
 }
 
 async fn handle_api_album(
@@ -2472,6 +2567,7 @@ async fn handle_api_favorites_sync(
             .map_err(|e| AppError::Internal(format!("同步桌面收藏失败: {e}")))??;
 
     if added_tracks > 0 || added_albums > 0 {
+        invalidate_ctx_library_cache(ctx);
         if let Some(bridge) = read_bridge(&ctx.bridge) {
             bridge.notify_library_changed();
         }
@@ -2942,6 +3038,7 @@ async fn handle_api_playlists_sync(
     .map_err(|e| AppError::Internal(format!("同步桌面歌单失败: {e}")))??;
 
     if !synced.is_empty() {
+        invalidate_ctx_library_cache(ctx);
         if let Some(bridge) = read_bridge(&ctx.bridge) {
             bridge.notify_library_changed();
         }
@@ -3045,6 +3142,7 @@ async fn handle_api_journal_sync(
     };
 
     if journal_summary_has_changes(&summary) {
+        invalidate_ctx_library_cache(ctx);
         if let Some(bridge) = read_bridge(&ctx.bridge) {
             bridge.notify_library_changed();
         }
@@ -5266,6 +5364,8 @@ async fn schedule_debounced_album_scan(ctx: &ConnectionContext, scan_dir: PathBu
 
     let debounce_map = Arc::clone(&ctx.scan_debounce);
     let bridge_lock = Arc::clone(&ctx.bridge);
+    let server_library_gen = Arc::clone(&ctx.server_library_gen);
+    let library_snapshot_cache = Arc::clone(&ctx.library_snapshot_cache);
     let cancel = ctx.cancel.clone();
 
     tokio::spawn(async move {
@@ -5321,6 +5421,7 @@ async fn schedule_debounced_album_scan(ctx: &ConnectionContext, scan_dir: PathBu
                 }
             }
         }
+        invalidate_library_cache_parts(&server_library_gen, &library_snapshot_cache);
     });
 }
 
@@ -9903,6 +10004,266 @@ mod tests {
         assert!(
             disk_files.is_empty(),
             "rejected & 507 uploads must leave zero files or .syncpart behind (found: {disk_files:?})"
+        );
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn api_library_generation_cache_hits_under_5ms_and_invalidates_on_mutation() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Database::new_in_memory().expect("in-memory db");
+        let now = Utc::now().timestamp();
+
+        const ALBUM_COUNT: usize = 500;
+        const TRACKS_PER_ALBUM: usize = 5;
+        const EXPECTED_TRACKS: u64 = (ALBUM_COUNT * TRACKS_PER_ALBUM) as u64;
+
+        let mut first_album: Option<LocalAlbum> = None;
+        for alb_idx in 0..ALBUM_COUNT {
+            let album_id = format!("bench-alb-{alb_idx:04}");
+            let album_dir = tmp.path().join(format!("Bench_Album_{alb_idx:04}"));
+            let album = LocalAlbum {
+                id: album_id.clone(),
+                title: format!("Benchmark Album {alb_idx:04}"),
+                artist: format!("Benchmark Ensemble {:02}", alb_idx % 25),
+                format_badge: "FLAC 24bit/96kHz".to_string(),
+                sample_rate: 96_000,
+                bit_depth: 24,
+                cover_path: None,
+                cover_updated_at: 0,
+                folder_path: album_dir.to_string_lossy().into_owned(),
+                track_count: TRACKS_PER_ALBUM as u32,
+                total_duration_secs: (TRACKS_PER_ALBUM as f64) * 240.0,
+                is_favorite: false,
+                added_at: now - (alb_idx as i64),
+                ..Default::default()
+            };
+            db.upsert_local_album(&album).expect("upsert bench album");
+            if alb_idx == 0 {
+                first_album = Some(album);
+            }
+
+            let mut tracks = Vec::with_capacity(TRACKS_PER_ALBUM);
+            for tr_idx in 1..=TRACKS_PER_ALBUM {
+                let file_path = album_dir.join(format!("{tr_idx:02}_track.flac"));
+                tracks.push(LocalTrack {
+                    id: format!("bench-trk-{alb_idx:04}-{tr_idx:02}"),
+                    album_id: album_id.clone(),
+                    disc_no: 1,
+                    track_no: tr_idx as u32,
+                    title: format!("Movement {tr_idx:02}"),
+                    artist: format!("Benchmark Ensemble {:02}", alb_idx % 25),
+                    file_path: file_path.to_string_lossy().into_owned(),
+                    cue_path: None,
+                    start_secs: 0.0,
+                    end_secs: None,
+                    duration_secs: 240.0,
+                    format: "FLAC".to_string(),
+                    sample_rate: 96_000,
+                    bit_depth: 24,
+                    channels: 2,
+                    bitrate_kbps: 2800,
+                    is_favorite: false,
+                    cover_path: None,
+                    ..Default::default()
+                });
+            }
+            db.replace_album_tracks(&album_id, &tracks)
+                .expect("insert bench tracks");
+        }
+
+        let server = PcLanServer::new(db.clone());
+        let status = server.start_on_ports(0, 0).await.expect("start server");
+        assert_eq!(status.album_count, ALBUM_COUNT as u32);
+        assert_eq!(status.track_count, EXPECTED_TRACKS as u32);
+
+        let base = format!("http://127.0.0.1:{}", status.http_port);
+        let client = test_http_client();
+
+        // Fresh server start must hold an empty snapshot cache
+        assert!(
+            lookup_cached_library_snapshot(
+                &server.library_snapshot_cache,
+                db.library_generation(),
+                server.server_library_gen.load(Ordering::Acquire),
+            )
+            .is_none(),
+            "fresh server start must have an empty library snapshot cache"
+        );
+
+        // 1. Cold GET /api/library
+        let cold_start = std::time::Instant::now();
+        let cold_resp = client
+            .get(format!("{base}/api/library"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("cold GET /api/library");
+        assert_eq!(cold_resp.status().as_u16(), 200);
+        let cold_body = cold_resp.bytes().await.expect("cold body bytes");
+        let cold_ms = cold_start.elapsed().as_secs_f64() * 1_000.0;
+
+        let cold_json: Value = serde_json::from_slice(&cold_body).expect("parse cold library json");
+        let cold_albums = cold_json["albums"].as_array().expect("cold albums array");
+        assert_eq!(cold_albums.len(), ALBUM_COUNT);
+        assert_eq!(cold_json["trackCount"].as_u64(), Some(EXPECTED_TRACKS));
+        let cold_first = cold_albums
+            .iter()
+            .find(|a| a["id"] == "bench-alb-0000")
+            .expect("bench-alb-0000 in cold response");
+        assert_eq!(cold_first["title"], "Benchmark Album 0000");
+        assert_eq!(cold_first["isFavorite"], false);
+
+        // 2. Direct in-process cache lookup timing (< 1 ms)
+        let lookup_start = std::time::Instant::now();
+        let cached_arc = lookup_cached_library_snapshot(
+            &server.library_snapshot_cache,
+            db.library_generation(),
+            server.server_library_gen.load(Ordering::Acquire),
+        )
+        .expect("library snapshot cache should be populated after cold GET");
+        let lookup_elapsed = lookup_start.elapsed();
+        assert_eq!(cached_arc.as_slice(), cold_body.as_ref());
+        assert!(
+            lookup_elapsed < Duration::from_millis(1),
+            "in-process cache lookup should take < 1ms, got {:?}",
+            lookup_elapsed
+        );
+
+        // 3. 5 warm cached GET /api/library requests -> byte-identical payload & fast response
+        let mut warm_times_ms = Vec::with_capacity(5);
+        for run in 0..5 {
+            let warm_start = std::time::Instant::now();
+            let warm_resp = client
+                .get(format!("{base}/api/library"))
+                .header(PC_LAN_PIN_HEADER, &status.pin)
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("warm GET /api/library #{run} failed: {e}"));
+            assert_eq!(warm_resp.status().as_u16(), 200);
+            let warm_body = warm_resp.bytes().await.expect("warm body bytes");
+            let elapsed_ms = warm_start.elapsed().as_secs_f64() * 1_000.0;
+            assert_eq!(
+                warm_body.as_ref(),
+                cold_body.as_ref(),
+                "warm cached GET /api/library #{run} must return byte-identical JSON"
+            );
+            warm_times_ms.push(elapsed_ms);
+        }
+
+        let warm_avg_ms = warm_times_ms.iter().sum::<f64>() / (warm_times_ms.len() as f64);
+        let mut sorted_warm = warm_times_ms.clone();
+        sorted_warm.sort_by(|a, b| a.total_cmp(b));
+        let warm_median_ms = sorted_warm[sorted_warm.len() / 2];
+
+        eprintln!(
+            "[bench] GET /api/library ({ALBUM_COUNT} albums / {EXPECTED_TRACKS} tracks): cold={cold_ms:.2}ms, warm_median={warm_median_ms:.2}ms, warm_avg={warm_avg_ms:.2}ms, in_process_cache_lookup={:.3}ms",
+            lookup_elapsed.as_secs_f64() * 1_000.0
+        );
+
+        assert!(
+            warm_median_ms < 50.0,
+            "warm cached GET /api/library median must stay well under 50ms in debug, got {warm_median_ms:.2}ms (cold={cold_ms:.2}ms)"
+        );
+        assert!(
+            warm_median_ms < cold_ms || warm_median_ms <= 25.0,
+            "warm cached GET /api/library ({warm_median_ms:.2}ms) must beat cold ({cold_ms:.2}ms) or stay <= 25ms"
+        );
+
+        // Verify HEAD /api/library on warm cache returns identical Content-Length and empty body
+        let head_resp = client
+            .head(format!("{base}/api/library"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("HEAD /api/library");
+        assert_eq!(head_resp.status().as_u16(), 200);
+        assert_eq!(
+            head_resp
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
+            Some(cold_body.len().to_string().as_str())
+        );
+        assert!(head_resp.bytes().await.expect("head body").is_empty());
+
+        // 4. Direct DB mutation advances db.library_generation() -> automatic invalidation
+        let gen_before_mutation = db.library_generation();
+        let fav_now = db
+            .toggle_album_favorite("bench-alb-0000")
+            .expect("toggle favorite on bench-alb-0000");
+        assert!(fav_now);
+        let mut first_album = first_album.expect("first bench album captured");
+        first_album.title = "Benchmark Album 0000 (Remastered)".to_string();
+        db.upsert_local_album(&first_album)
+            .expect("update title on bench-alb-0000");
+        let gen_after_mutation = db.library_generation();
+        assert!(
+            gen_after_mutation > gen_before_mutation,
+            "direct DB mutation must increment db.library_generation() ({gen_before_mutation} -> {gen_after_mutation})"
+        );
+
+        let after_mut_resp = client
+            .get(format!("{base}/api/library"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("GET /api/library after DB mutation");
+        assert_eq!(after_mut_resp.status().as_u16(), 200);
+        let after_mut_body = after_mut_resp.bytes().await.expect("after mutation body");
+        assert_ne!(after_mut_body.as_ref(), cold_body.as_ref());
+        let after_mut_json: Value =
+            serde_json::from_slice(&after_mut_body).expect("parse mutated library json");
+        let mutated_album = after_mut_json["albums"]
+            .as_array()
+            .expect("mutated albums array")
+            .iter()
+            .find(|a| a["id"] == "bench-alb-0000")
+            .expect("bench-alb-0000 in post-mutation response");
+        assert_eq!(mutated_album["isFavorite"], true);
+        assert_eq!(mutated_album["title"], "Benchmark Album 0000 (Remastered)");
+
+        // 5. Explicit server.invalidate_library_cache() advances server_gen & clears snapshot
+        assert!(
+            lookup_cached_library_snapshot(
+                &server.library_snapshot_cache,
+                db.library_generation(),
+                server.server_library_gen.load(Ordering::Acquire),
+            )
+            .is_some(),
+            "cache should be warm again after post-mutation GET /api/library"
+        );
+        let server_gen_before = server.server_library_gen.load(Ordering::Acquire);
+        server.invalidate_library_cache();
+        let server_gen_after = server.server_library_gen.load(Ordering::Acquire);
+        assert!(server_gen_after > server_gen_before);
+        assert!(
+            server
+                .library_snapshot_cache
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_none(),
+            "invalidate_library_cache() must clear cached snapshot bytes"
+        );
+
+        let post_inval_resp = client
+            .get(format!("{base}/api/library"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("GET /api/library after explicit invalidation");
+        assert_eq!(post_inval_resp.status().as_u16(), 200);
+        let post_inval_body = post_inval_resp.bytes().await.expect("post invalidation body");
+        assert_eq!(post_inval_body.as_ref(), after_mut_body.as_ref());
+        assert!(
+            lookup_cached_library_snapshot(
+                &server.library_snapshot_cache,
+                db.library_generation(),
+                server.server_library_gen.load(Ordering::Acquire),
+            )
+            .is_some(),
+            "cache should repopulate under new server_gen after GET /api/library"
         );
 
         server.stop().await;

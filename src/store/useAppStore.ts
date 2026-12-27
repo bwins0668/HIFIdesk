@@ -317,6 +317,9 @@ let allTracksRequestSeq = 0;
 let purityRequestSeq = 0;
 let dacCapsRequestSeq = 0;
 let cuePreviewRequestSeq = 0;
+let catalogFetchSeq = 0;
+let albumDetailFetchSeq = 0;
+let libraryRefreshSeq = 0;
 let lastWaveformFilePath: string | null = null;
 let lastPlayStatTrackId: string | null = null;
 let lastAnnouncedOpticalDiscId: string | null = null;
@@ -1491,6 +1494,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const trimmedFolder = (folderPath || '').trim();
     const cleanTitle = title?.trim() || null;
     purityRequestSeq += 1;
+    if (get().integrityProgress?.running) {
+      void tauriApi.libraryCancelIntegrityVerify().catch(() => {});
+    }
     set({
       purityModalOpen: true,
       purityModalTab: 'albumDr',
@@ -1500,6 +1506,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       purityLoading: false,
       purityReport: null,
       purityError: null,
+      integrityProgress: null,
     });
   },
 
@@ -1508,6 +1515,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const trimmedFolder = (folderPath || '').trim();
     const cleanTitle = title?.trim() || null;
     purityRequestSeq += 1;
+    const prev = get();
+    const sameActiveTarget =
+      prev.purityModalOpen &&
+      prev.purityModalTab === 'integrity' &&
+      prev.integrityProgress?.running &&
+      prev.integrityProgress.albumId === trimmedAlbumId;
+    if (prev.integrityProgress?.running && !sameActiveTarget) {
+      void tauriApi.libraryCancelIntegrityVerify().catch(() => {});
+    }
     set((s) => ({
       purityModalOpen: true,
       purityModalTab: 'integrity',
@@ -1518,13 +1534,21 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       purityReport: null,
       purityError: null,
       integrityProgress:
-        s.integrityProgress?.running && s.integrityProgress.albumId === trimmedAlbumId
+        sameActiveTarget &&
+        s.integrityProgress?.running &&
+        s.integrityProgress.albumId === trimmedAlbumId
           ? s.integrityProgress
           : null,
     }));
   },
 
   handleIntegrityProgress: (ev) => {
+    if (!get().purityModalOpen) {
+      if (get().integrityProgress !== null) {
+        set({ integrityProgress: null });
+      }
+      return;
+    }
     set({ integrityProgress: ev.running ? ev : null });
   },
 
@@ -1536,6 +1560,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         ? albumId?.trim() || null
         : resolveLocalAlbumIdForPath(get(), trimmed);
     purityRequestSeq += 1;
+    if (get().integrityProgress?.running) {
+      void tauriApi.libraryCancelIntegrityVerify().catch(() => {});
+    }
     set({
       purityModalOpen: true,
       purityModalTab: 'riplog',
@@ -1545,6 +1572,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       purityLoading: false,
       purityReport: null,
       purityError: null,
+      integrityProgress: null,
     });
   },
 
@@ -1555,6 +1583,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       albumId !== undefined
         ? albumId?.trim() || null
         : resolveLocalAlbumIdForPath(get(), trimmed);
+
+    if (get().integrityProgress?.running) {
+      void tauriApi.libraryCancelIntegrityVerify().catch(() => {});
+    }
 
     if (!isReadableLocalPath(trimmed)) {
       purityRequestSeq += 1;
@@ -1567,6 +1599,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         purityReport: null,
         purityError: '仅支持检测本地音频文件',
         purityTrackTitle: cleanTitle,
+        integrityProgress: null,
       });
       return;
     }
@@ -1582,6 +1615,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         purityReport: null,
         purityError: '请在桌面客户端中运行音源检测',
         purityTrackTitle: cleanTitle,
+        integrityProgress: null,
       });
       return;
     }
@@ -1596,6 +1630,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       purityReport: null,
       purityError: null,
       purityTrackTitle: cleanTitle,
+      integrityProgress: null,
     });
 
     try {
@@ -1619,6 +1654,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   closePurityModal: () => {
     purityRequestSeq += 1;
+    if (get().integrityProgress?.running) {
+      void tauriApi.libraryCancelIntegrityVerify().catch(() => {});
+    }
     set({
       purityModalOpen: false,
       purityModalTab: 'analysis',
@@ -1628,6 +1666,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       purityReport: null,
       purityError: null,
       purityTrackTitle: null,
+      integrityProgress: null,
     });
   },
 
@@ -1747,45 +1786,65 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         });
     }
 
+    // Stage 1: Hydrate critical local state immediately (no network / USB / optical wait)
     await Promise.allSettled([
       get().refreshSettings(),
-      get().refreshSiteAuth(),
-      get().refreshBaiduStatus(),
-      get().refreshTasks(),
       get().refreshLibrary(),
       get().refreshPlayHistory(),
       get().refreshFavoriteTracks(),
       get().refreshPlaylists(),
       get().loadSmartPlaylists(),
-      get().refreshDapSnapshot(),
       get().refreshPlayerState(),
       get().refreshAudioDevices(),
+      get().refreshTasks(),
       tauriApi
         .abCompareGetState()
         .then((abCompare) => set({ abCompare: { ...DEFAULT_AB_COMPARE, ...abCompare } }))
         .catch(() => {}),
     ]);
 
-    // Hydrate optical drive and PC LAN server status non-blocking after settings are loaded
-    void get().refreshOpticalStatus(false);
-    void get()
-      .refreshPcLanStatus()
-      .catch(() => null);
-
-    const { settings: loadedSettings, localAlbums: loadedAlbums } = get();
-    if (
-      loadedSettings.autoFetchOnlineCovers !== false &&
-      loadedAlbums.some((a) => !a.coverPath)
-    ) {
-      void tauriApi.libraryAutoFetchMissingCovers(false).catch(() => {
-        // Silent background cover backfill
-      });
-    }
-
-    await get().fetchCatalog({ section: get().activeSection, forceRefresh: false });
-    void get().checkNewReleases(true);
+    // Stage 2: Defer peripheral hardware & network probes off the startup critical path
     window.setTimeout(() => {
-      void get().checkUpdateSilent();
+      void get()
+        .refreshSiteAuth()
+        .catch(() => {});
+      void get()
+        .refreshBaiduStatus()
+        .catch(() => {});
+      void get()
+        .refreshDapSnapshot()
+        .catch(() => {});
+      void get()
+        .refreshOpticalStatus(false)
+        .catch(() => null);
+      void get()
+        .refreshPcLanStatus()
+        .catch(() => null);
+
+      const { settings: loadedSettings, localAlbums: loadedAlbums } = get();
+      if (
+        loadedSettings.autoFetchOnlineCovers !== false &&
+        loadedAlbums.some((a) => !a.coverPath)
+      ) {
+        void tauriApi.libraryAutoFetchMissingCovers(false).catch(() => {
+          // Silent background cover backfill
+        });
+      }
+
+      if (!get().catalogPage && !get().catalogLoading) {
+        void get()
+          .fetchCatalog({ section: get().activeSection, forceRefresh: false })
+          .catch(() => {});
+      }
+      void get()
+        .checkNewReleases(true)
+        .catch(() => {});
+    }, 0);
+
+    window.setTimeout(() => {
+      void get()
+        .checkUpdateSilent()
+        .catch(() => {});
     }, 5000);
   },
 
@@ -1809,6 +1868,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       opts?.filterParamValue !== undefined ? opts.filterParamValue : state.activeFilterParamValue;
     const label = opts?.label !== undefined ? opts.label : state.activeLabel;
 
+    const seq = ++catalogFetchSeq;
     set({
       activeSection: section,
       searchQuery: query,
@@ -1828,6 +1888,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         labelId: section === 'Chanpai' && label ? label.id : null,
         forceRefresh: opts?.forceRefresh ?? false,
       });
+      if (seq !== catalogFetchSeq) return;
       set({
         catalogPage: page,
         catalogLoading: false,
@@ -1835,6 +1896,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         catalogError: null,
       });
     } catch (err) {
+      if (seq !== catalogFetchSeq) return;
       const parsed = parseIpcError(err);
       if (parsed.isSiteAuthRequired) {
         set({
@@ -2005,6 +2067,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   openAlbumDetail: async (card) => {
+    const seq = ++albumDetailFetchSeq;
     set({
       detailOpen: true,
       detailLoading: true,
@@ -2014,8 +2077,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     });
     try {
       const detail = await tauriApi.siteFetchAlbumDetail(card.id, false);
+      if (seq !== albumDetailFetchSeq) return;
       set({ albumDetail: detail, detailLoading: false, detailError: null });
     } catch (err) {
+      if (seq !== albumDetailFetchSeq) return;
       const parsed = parseIpcError(err);
       if (parsed.isSiteAuthRequired) {
         set({
@@ -2031,6 +2096,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   openAlbumDetailById: async (albumId) => {
+    const seq = ++albumDetailFetchSeq;
     set({
       detailOpen: true,
       detailLoading: true,
@@ -2040,8 +2106,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     });
     try {
       const detail = await tauriApi.siteFetchAlbumDetail(albumId, false);
+      if (seq !== albumDetailFetchSeq) return;
       set({ albumDetail: detail, detailLoading: false, detailError: null });
     } catch (err) {
+      if (seq !== albumDetailFetchSeq) return;
       const parsed = parseIpcError(err);
       if (parsed.isSiteAuthRequired) {
         set({
@@ -2057,6 +2125,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   closeAlbumDetail: () => {
+    ++albumDetailFetchSeq;
     set({
       detailOpen: false,
       detailLoading: false,
@@ -2384,11 +2453,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   refreshLibrary: async (opts) => {
+    const seq = ++libraryRefreshSeq;
     set({ localLoading: true });
     try {
       const albums = await tauriApi.libraryListAlbums(opts);
+      if (seq !== libraryRefreshSeq) return;
       set({ localAlbums: albums, localLoading: false });
     } catch {
+      if (seq !== libraryRefreshSeq) return;
       set({ localLoading: false });
     }
   },

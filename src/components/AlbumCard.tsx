@@ -255,7 +255,7 @@ const AlbumCardInner: React.FC<AlbumCardProps> = ({
                     ? `分曲下载进行中（已选 ${partialTrackCount} 首）`
                     : '专辑下载进行中'
                 }
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium bg-[#121419]/90 backdrop-blur-md text-[#D4A853] border border-[#D4A853]/35"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium bg-[#0C0D10]/90 text-[#D4A853] border border-[#D4A853]/35"
               >
                 {isPartialTask ? (
                   <ListChecks className="w-2.5 h-2.5 shrink-0" />
@@ -269,7 +269,7 @@ const AlbumCardInner: React.FC<AlbumCardProps> = ({
             ) : effectiveOwnership === 'upgradeable' ? (
               <span
                 title={upgradePillTitle}
-                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-medium bg-[#121419]/90 backdrop-blur-md text-[#D4A853] border border-[#D4A853]/40"
+                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-medium bg-[#0C0D10]/90 text-[#D4A853] border border-[#D4A853]/40"
               >
                 <ArrowUp className="w-2.5 h-2.5 stroke-[2.5] shrink-0" />
                 <span>可升级</span>
@@ -277,7 +277,7 @@ const AlbumCardInner: React.FC<AlbumCardProps> = ({
             ) : effectiveOwnership === 'owned' ? (
               <span
                 title={ownedPillTitle}
-                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-medium bg-[#121419]/88 backdrop-blur-md text-emerald-300 border border-emerald-500/30"
+                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-medium bg-[#0C0D10]/90 text-emerald-300 border border-emerald-500/30"
               >
                 <Check className="w-2.5 h-2.5 stroke-[2.5] shrink-0" />
                 <span>已入库</span>
@@ -293,7 +293,7 @@ const AlbumCardInner: React.FC<AlbumCardProps> = ({
               type="button"
               onClick={handleViewDownloads}
               title="查看下载进度"
-              className="w-full px-2.5 py-1 rounded-lg bg-[#0C0D10]/90 backdrop-blur-md border border-[#D4A853]/35 text-[#D4A853] text-[11px] font-mono font-medium flex items-center justify-between gap-1.5"
+              className="w-full px-2.5 py-1 rounded-lg bg-[#0C0D10]/90 border border-[#D4A853]/35 text-[#D4A853] text-[11px] font-mono font-medium flex items-center justify-between gap-1.5"
             >
               <span className="inline-flex items-center gap-1.5 truncate">
                 <Loader2 className="w-3 h-3 animate-spin shrink-0" />
@@ -324,7 +324,7 @@ const AlbumCardInner: React.FC<AlbumCardProps> = ({
                     : '播放本地现有版本'
                 }
                 aria-label="播放本地现有版本"
-                className="w-7 h-7 rounded-full flex items-center justify-center bg-[#121419]/92 hover:bg-[#161920] text-emerald-300 border border-emerald-500/35 shadow-panel backdrop-blur-md transition-all duration-150 active:scale-95"
+                className="w-7 h-7 rounded-full flex items-center justify-center bg-[#0C0D10]/90 hover:bg-[#161920] text-emerald-300 border border-emerald-500/35 shadow-panel transition-all duration-150 active:scale-95"
               >
                 <Play className="w-3 h-3 fill-current ml-0.5" />
               </button>

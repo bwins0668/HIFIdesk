@@ -587,6 +587,20 @@ function formatTrackMd5FramesTooltip(track: TrackIntegrityEntry): string {
   return parts.join('\n');
 }
 
+let pendingIntegrityCancel: Promise<unknown> | null = null;
+
+function cancelIntegrityVerifySerialized(): void {
+  const promise = tauriApi
+    .libraryCancelIntegrityVerify()
+    .catch(() => {})
+    .finally(() => {
+      if (pendingIntegrityCancel === promise) {
+        pendingIntegrityCancel = null;
+      }
+    });
+  pendingIntegrityCancel = promise;
+}
+
 const MasterPurityModalContent: React.FC = () => {
   const purityModalTab = useAppStore((s) => s.purityModalTab);
   const purityAlbumId = useAppStore((s) => s.purityAlbumId);
@@ -636,6 +650,9 @@ const MasterPurityModalContent: React.FC = () => {
   const [integrityReloadTick, setIntegrityReloadTick] = useState(0);
   const [integrityCancelling, setIntegrityCancelling] = useState(false);
 
+  const integrityRunningRef = useRef(false);
+  integrityRunningRef.current = integrityLoading;
+
   const showAlbumDrTab = Boolean(purityAlbumId) || purityModalTab === 'albumDr';
   const showIntegrityTab = Boolean(purityAlbumId) || purityModalTab === 'integrity';
 
@@ -653,6 +670,10 @@ const MasterPurityModalContent: React.FC = () => {
       }
       if (drCopyTimerRef.current !== null) {
         window.clearTimeout(drCopyTimerRef.current);
+      }
+      if (integrityRunningRef.current) {
+        integrityRunningRef.current = false;
+        cancelIntegrityVerifySerialized();
       }
     };
   }, []);
@@ -757,7 +778,11 @@ const MasterPurityModalContent: React.FC = () => {
   ]);
 
   useEffect(() => {
-    if (purityModalTab !== 'integrity') return;
+    if (purityModalTab !== 'integrity') {
+      setIntegrityLoading(false);
+      setIntegrityCancelling(false);
+      return;
+    }
     if (!purityAlbumId) {
       setIntegrityReport(null);
       setIntegrityLoading(false);
@@ -770,30 +795,42 @@ const MasterPurityModalContent: React.FC = () => {
     if (integrityLoadedKey === cacheKey) return;
 
     let cancelled = false;
+    integrityRunningRef.current = true;
     setIntegrityLoading(true);
     setIntegrityError(null);
     setIntegrityCancelling(false);
 
-    void tauriApi
-      .libraryVerifyAlbumIntegrity(purityAlbumId)
-      .then((report) => {
-        if (cancelled) return;
-        setIntegrityReport(report);
-        setIntegrityLoading(false);
-        setIntegrityError(null);
-        setIntegrityLoadedKey(cacheKey);
-        setIntegrityCancelling(false);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setIntegrityReport(null);
-        setIntegrityLoading(false);
-        setIntegrityError(parseIpcError(err).message);
-        setIntegrityCancelling(false);
-      });
+    const run = async () => {
+      const pendingCancel = pendingIntegrityCancel;
+      if (pendingCancel) {
+        await pendingCancel;
+      }
+      if (cancelled) return;
+      const report = await tauriApi.libraryVerifyAlbumIntegrity(purityAlbumId);
+      if (cancelled) return;
+      integrityRunningRef.current = false;
+      setIntegrityReport(report);
+      setIntegrityLoading(false);
+      setIntegrityError(null);
+      setIntegrityLoadedKey(cacheKey);
+      setIntegrityCancelling(false);
+    };
+
+    void run().catch((err) => {
+      if (cancelled) return;
+      integrityRunningRef.current = false;
+      setIntegrityReport(null);
+      setIntegrityLoading(false);
+      setIntegrityError(parseIpcError(err).message);
+      setIntegrityCancelling(false);
+    });
 
     return () => {
       cancelled = true;
+      if (integrityRunningRef.current) {
+        integrityRunningRef.current = false;
+        cancelIntegrityVerifySerialized();
+      }
     };
   }, [purityModalTab, purityAlbumId, integrityLoadedKey, integrityReloadTick]);
 

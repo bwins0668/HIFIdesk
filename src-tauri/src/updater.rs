@@ -14,7 +14,7 @@ use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{AppUpdateCheckResult, AppUpdateProgressEvent};
 
-pub const CURRENT_APP_VERSION: &str = "13.0.0";
+pub const CURRENT_APP_VERSION: &str = "14.0.0";
 pub const GITHUB_OWNER: &str = "bwins0668";
 pub const GITHUB_REPO: &str = "HIFIdesk";
 pub const GITHUB_LATEST_RELEASE_API: &str =

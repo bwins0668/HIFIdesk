@@ -118,10 +118,28 @@ pub fn sanitize_disc_id(disc_id: &str) -> String {
     }
 
     if cleaned.len() > 96 {
-        format!("{}_{}", &cleaned[..64], short_md5(trimmed))
+        format!(
+            "{}_{}",
+            truncate_utf8_bytes(&cleaned, 64),
+            short_md5(trimmed)
+        )
     } else {
         cleaned
     }
+}
+
+/// Return the longest valid UTF-8 prefix of `input` whose byte length is `<= max_bytes`.
+fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let cut = input
+        .char_indices()
+        .take_while(|&(idx, ch)| idx + ch.len_utf8() <= max_bytes)
+        .last()
+        .map(|(idx, ch)| idx + ch.len_utf8())
+        .unwrap_or(0);
+    &input[..cut]
 }
 
 /// 4-tier `1200x1200` large cover resolver & local cache persistence engine for physical optical discs:
@@ -789,6 +807,59 @@ mod tests {
         assert!(!sanitized_traversal.ends_with('.'));
         assert_eq!(sanitize_disc_id("CON"), "disc_CON");
         assert_eq!(sanitize_disc_id("nul.txt"), "disc_nul.txt");
+    }
+
+    #[test]
+    fn sanitize_disc_cache_stem_handles_long_cjk_titles_without_utf8_panic() {
+        let cjk_mid_codepoint_cases = [
+            // 34 pure 3-byte Japanese City Pop chars (102 UTF-8 bytes; byte 64 lands at +1 inside 'ク')
+            "山下達郎真夜中のドア竹内まりやプラスティックラブ杏里タイムリー初回盤",
+            // 2 ASCII + 34 3-byte Chinese classical chars (104 UTF-8 bytes; byte 64 lands at +2 inside '埋')
+            "CD中央民族乐团春江花月夜高山流水广陵散十面埋伏渔舟唱晚梅花三弄古琴名曲",
+            // Mixed ASCII + Japanese City Pop (>96 chars & >200 bytes; byte 64 lands at +2 inside '竹')
+            "CityPop_山下達郎_ビッグウェイブ_真夜中のドア_竹内まりや_プラスティックラブ_大貫妙子_サンシャワー_杏里_タイムリー_角松敏生_1984_SACD_Edition_Remastered_Bonus_Disc",
+        ];
+
+        for title in cjk_mid_codepoint_cases {
+            assert!(
+                title.len() > 96,
+                "test fixture must exceed 96 UTF-8 bytes: {title}"
+            );
+            assert!(
+                !title.is_char_boundary(64),
+                "byte index 64 must fall strictly inside a multi-byte UTF-8 char for: {title}"
+            );
+
+            let prefix = truncate_utf8_bytes(title, 64);
+            assert!(prefix.len() <= 64);
+            assert!(prefix.len() >= 61);
+            assert!(title.is_char_boundary(prefix.len()));
+            assert!(title.starts_with(prefix));
+
+            let next_ch = title[prefix.len()..].chars().next().unwrap();
+            assert!(prefix.len() + next_ch.len_utf8() > 64);
+
+            let stem = sanitize_disc_id(title);
+            assert!(!stem.is_empty());
+            assert!(stem.len() <= 96);
+            assert!(!stem.contains(".."));
+            assert!(!stem.starts_with('.'));
+            assert!(!stem.ends_with('.'));
+        }
+
+        // Exact 64-byte char boundary (1 ASCII + 33 3-byte CJK chars = 100 bytes; 1 + 21*3 == 64)
+        let exact_boundary = "A春江花月夜高山流水广陵散十面埋伏渔舟唱晚梅花三弄古琴名曲平沙落雁阳";
+        assert!(exact_boundary.len() > 96);
+        assert!(exact_boundary.is_char_boundary(64));
+        assert_eq!(truncate_utf8_bytes(exact_boundary, 64).len(), 64);
+
+        // Distinct >96-char CJK titles get distinct MD5-suffixed stems without panicking.
+        let long_a = format!("{}甲", "高山流水春江花月夜".repeat(12));
+        let long_b = format!("{}乙", "高山流水春江花月夜".repeat(12));
+        let stem_a = sanitize_disc_id(&long_a);
+        let stem_b = sanitize_disc_id(&long_b);
+        assert_eq!(stem_a.len(), 64 + 1 + 12);
+        assert_ne!(stem_a, stem_b);
     }
 
     #[test]

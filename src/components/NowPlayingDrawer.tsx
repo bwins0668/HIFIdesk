@@ -1086,6 +1086,7 @@ const BookletGalleryViewport = React.memo<BookletGalleryViewportProps>(
                 <img
                   src={currentSrc}
                   alt={currentItem.fileName}
+                  decoding="async"
                   onClick={() => setZoomed(false)}
                   onError={() =>
                     setFailedPaths((prev) => ({ ...prev, [currentItem.path]: true }))
@@ -1097,6 +1098,7 @@ const BookletGalleryViewport = React.memo<BookletGalleryViewportProps>(
                   <img
                     src={currentSrc}
                     alt={currentItem.fileName}
+                    decoding="async"
                     onClick={() => setZoomed(true)}
                     onError={() =>
                       setFailedPaths((prev) => ({ ...prev, [currentItem.path]: true }))
@@ -1193,6 +1195,7 @@ const BookletGalleryViewport = React.memo<BookletGalleryViewportProps>(
                       src={thumbSrc}
                       alt={item.fileName}
                       loading="lazy"
+                      decoding="async"
                       onError={() =>
                         setFailedPaths((prev) => ({ ...prev, [item.path]: true }))
                       }
@@ -2088,7 +2091,7 @@ const NowPlayingDrawerContent: React.FC = () => {
       onMouseMove={handleStageMouseMove}
       className={`fixed inset-x-0 top-0 ${
         abCompareActive ? 'bottom-[138px]' : 'bottom-[82px]'
-      } z-[35] backdrop-blur-2xl flex flex-col overflow-hidden select-none transition-colors duration-500 ${
+      } z-[35] flex flex-col overflow-hidden select-none transition-colors duration-500 ${
         pureFocusMode ? 'bg-[#090A0D]' : 'bg-[#0C0D10]/[0.98]'
       }`}
     >
@@ -2302,6 +2305,7 @@ const NowPlayingDrawerContent: React.FC = () => {
                 <img
                   src={coverSrc}
                   alt={activeTitle}
+                  decoding="async"
                   onError={() => setCoverErr(true)}
                   className="w-full h-full object-cover"
                 />

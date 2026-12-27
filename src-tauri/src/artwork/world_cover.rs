@@ -2,11 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt};
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,7 +19,7 @@ use crate::site::parser::decode_html_entities;
 use super::{
     has_cjk_or_korean, has_hangul, has_kana, is_cross_script_artist_pair,
     is_derivative_cover_or_karaoke, is_generic_compilation_or_short_title,
-    is_various_artists_label, normalize_album_query, rewrite_itunes_artwork_url,
+    is_various_artists_label, normalize_album_query, regex_or_none, rewrite_itunes_artwork_url,
     score_cover_candidate, short_md5, source_rank, strip_audio_noise, text_similarity,
     wait_musicbrainz_rate_slot, ArtworkService, NETEASE_BROWSER_UA,
 };
@@ -72,34 +71,44 @@ pub struct BatchCoverRematchSummary {
     pub cancelled: bool,
 }
 
-static CATALOG_NO_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(?:^|[^A-Za-z0-9])([A-Z]{2,6}|\d{2}[A-Z]{1,4})-(\d{3,6}[A-Z]?)(?:$|[^A-Za-z0-9])")
-        .unwrap()
-});
+fn catalog_no_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    regex_or_none(
+        &RE,
+        r"(?i)(?:^|[^A-Za-z0-9])([A-Z]{2,6}|\d{2}[A-Z]{1,4})-(\d{3,6}[A-Z]?)(?:$|[^A-Za-z0-9])",
+    )
+}
 
-static RELEASE_YEAR_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?:^|[^0-9])(19[5-9]\d|20[0-3]\d)(?:$|[^0-9])").unwrap()
-});
+fn release_year_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    regex_or_none(&RE, r"(?:^|[^0-9])(19[5-9]\d|20[0-3]\d)(?:$|[^0-9])")
+}
 
-static DISC_OR_FORMAT_LEAF_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(
+fn disc_or_format_leaf_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    regex_or_none(
+        &RE,
         r"(?i)^[\[\(【（]?\s*(?:(?:bonus\s+)?(?:cd|disc|disk|dvd|bd|sacd)\s*[-_#.]?\s*(?:\d{1,2}|[a-d]|[ivx]{1,4})?|flac|wav|dsd\d*|mqa|alac|ape|aiff|iso|hi-?res|hires|(?:16|24|32)\s*bit|lossless|无损|母带|分轨)\s*[\]\)】）]?$",
     )
-    .unwrap()
-});
+}
 
-static INLINE_DISC_MARKER_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(
+fn inline_disc_marker_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    regex_or_none(
+        &RE,
         r"(?i)(?:[\[\(【（]\s*(?:bonus\s+)?(?:cd|disc|disk)\s*[-_#.]?\s*(?:\d{1,2}|[a-d])\s*[\]\)】）]|(?:\s+[-–—/|]\s*|\s+)(?:cd|disc|disk)\s*[-_#.]?\s*(?:\d{1,2}|[a-d])\s*$)",
     )
-    .unwrap()
-});
+}
 
-static LEADING_TRACK_NO_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^(?:\d{1,2}-)?\d{1,3}\s*[.\-_]\s+(.+)$").unwrap());
+fn leading_track_no_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    regex_or_none(&RE, r"^(?:\d{1,2}-)?\d{1,3}\s*[.\-_]\s+(.+)$")
+}
 
-static FEAT_SPLIT_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)\s+(?:feat\.?|ft\.?|featuring)\s+").unwrap());
+fn feat_split_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    regex_or_none(&RE, r"(?i)\s+(?:feat\.?|ft\.?|featuring)\s+")
+}
 
 struct RematchRunningGuard(Arc<AtomicBool>);
 
@@ -308,7 +317,8 @@ impl AlbumForensics {
         // 2. Disc-subfolder & missing metadata recovery
         let leaf_is_disc_noise = is_generic_disc_or_format_folder(leaf_dir);
         let title_is_disc_noise = is_generic_disc_or_format_folder(&norm_raw_title);
-        let title_has_disc_marker = INLINE_DISC_MARKER_RE.is_match(&norm_raw_title);
+        let title_has_disc_marker =
+            inline_disc_marker_re().is_some_and(|re| re.is_match(&norm_raw_title));
 
         let mut working_artist = if is_unknown_artist_label(&norm_raw_artist) {
             String::new()
@@ -316,10 +326,11 @@ impl AlbumForensics {
             norm_raw_artist.clone()
         };
 
-        let mut working_title = INLINE_DISC_MARKER_RE
-            .replace_all(&norm_raw_title, " ")
-            .trim()
-            .to_string();
+        let mut working_title = if let Some(re) = inline_disc_marker_re() {
+            re.replace_all(&norm_raw_title, " ").trim().to_string()
+        } else {
+            norm_raw_title.clone()
+        };
         if let Some(ref cat) = catalog_no {
             working_title = strip_catalog_token(&working_title, cat);
         }
@@ -335,9 +346,11 @@ impl AlbumForensics {
             && !parent_dir.is_empty()
             && !is_root_bucket_folder(parent_dir)
         {
-            let mut clean_parent = INLINE_DISC_MARKER_RE
-                .replace_all(parent_dir, " ")
-                .into_owned();
+            let mut clean_parent = if let Some(re) = inline_disc_marker_re() {
+                re.replace_all(parent_dir, " ").into_owned()
+            } else {
+                parent_dir.to_string()
+            };
             if let Some(ref cat) = catalog_no {
                 clean_parent = strip_catalog_token(&clean_parent, cat);
             }
@@ -473,9 +486,15 @@ pub fn extract_catalog_number(raw: &str) -> Option<String> {
     let normalized = normalize_fullwidth_ascii(raw)
         .replace(['–', '—', '‐', '‑'], "-");
 
-    for cap in CATALOG_NO_RE.captures_iter(&normalized) {
-        let prefix = cap[1].to_ascii_uppercase();
-        let number = cap[2].to_ascii_uppercase();
+    let Some(re) = catalog_no_re() else {
+        return None;
+    };
+    for cap in re.captures_iter(&normalized) {
+        let (Some(prefix_m), Some(number_m)) = (cap.get(1), cap.get(2)) else {
+            continue;
+        };
+        let prefix = prefix_m.as_str().to_ascii_uppercase();
+        let number = number_m.as_str().to_ascii_uppercase();
         let is_codec_noise = matches!(
             prefix.as_str(),
             "DSD"
@@ -516,10 +535,13 @@ pub fn extract_catalog_number(raw: &str) -> Option<String> {
 
 fn extract_release_year(raw: &str) -> Option<u16> {
     let norm = normalize_fullwidth_ascii(raw);
-    for cap in RELEASE_YEAR_RE.captures_iter(&norm) {
-        if let Ok(yr) = cap[1].parse::<u16>() {
-            if (1950..=2035).contains(&yr) {
-                return Some(yr);
+    let re = release_year_re()?;
+    for cap in re.captures_iter(&norm) {
+        if let Some(m) = cap.get(1) {
+            if let Ok(yr) = m.as_str().parse::<u16>() {
+                if (1950..=2035).contains(&yr) {
+                    return Some(yr);
+                }
             }
         }
     }
@@ -538,9 +560,8 @@ pub fn split_primary_artist(artist: &str) -> (String, String) {
         return (String::new(), String::new());
     }
 
-    let without_feat = FEAT_SPLIT_RE
-        .split(&full)
-        .next()
+    let without_feat = feat_split_re()
+        .and_then(|re| re.split(&full).next())
         .unwrap_or(&full)
         .trim();
 
@@ -601,7 +622,7 @@ fn is_generic_disc_or_format_folder(name: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    DISC_OR_FORMAT_LEAF_RE.is_match(trimmed)
+    disc_or_format_leaf_re().is_some_and(|re| re.is_match(trimmed))
 }
 
 fn is_root_bucket_folder(name: &str) -> bool {
@@ -753,8 +774,8 @@ fn collect_representative_track_titles(
 
     for track in tracks {
         let raw = normalize_fullwidth_ascii(&decode_html_entities(track.title.trim()));
-        let stripped = if let Some(cap) = LEADING_TRACK_NO_RE.captures(&raw) {
-            let rest = cap[1].trim();
+        let stripped = if let Some(cap) = leading_track_no_re().and_then(|re| re.captures(&raw)) {
+            let rest = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
             if rest.chars().any(|c| c.is_alphabetic() || has_cjk_or_korean(&c.to_string())) {
                 rest.to_string()
             } else {

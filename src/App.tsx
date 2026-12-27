@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, useEffect, useState } from 'react';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import {
   AlertCircle,
@@ -9,28 +9,10 @@ import {
   X,
 } from 'lucide-react';
 import { isTauriRuntime, tauriApi } from './api/tauri';
-import { AbCompareBar } from './components/AbCompareBar';
-import { AlbumDetailModal } from './components/AlbumDetailModal';
-import { BaiduSetupWizard } from './components/BaiduSetupWizard';
-import { CommandPaletteModal } from './components/CommandPaletteModal';
-import { CueSplitModal } from './components/CueSplitModal';
-import { EditionDiffModal } from './components/EditionDiffModal';
-import { LoginModal } from './components/LoginModal';
-import { MasterPurityModal } from './components/MasterPurityModal';
-import { MiniTransportBar } from './components/MiniTransportBar';
-import { NowPlayingDrawer } from './components/NowPlayingDrawer';
-import { OpticalRipModal } from './components/optical/OpticalRipModal';
-import { PasswordPromptModal } from './components/PasswordPromptModal';
 import { PlayerBar } from './components/PlayerBar';
-import { RepackageModal } from './components/RepackageModal';
 import { Sidebar } from './components/Sidebar';
-import { TagFilenameModal } from './components/TagFilenameModal';
 import { CatalogPage } from './pages/CatalogPage';
-import { DapPage } from './pages/DapPage';
-import { DownloadsPage } from './pages/DownloadsPage';
 import { LibraryPage } from './pages/LibraryPage';
-import { OpticalPage } from './pages/OpticalPage';
-import { SettingsPage } from './pages/SettingsPage';
 import { useAppStore } from './store/useAppStore';
 import {
   TOP_MODAL_SELECTOR,
@@ -38,6 +20,88 @@ import {
   isVirtualCueTrack,
   resolveEffectiveTrackDuration,
 } from './utils/audioFormat';
+
+// Code-split secondary workspaces (loaded on demand)
+const DapPage = React.lazy(() =>
+  import('./pages/DapPage').then((m) => ({ default: m.DapPage })),
+);
+const DownloadsPage = React.lazy(() =>
+  import('./pages/DownloadsPage').then((m) => ({ default: m.DownloadsPage })),
+);
+const OpticalPage = React.lazy(() =>
+  import('./pages/OpticalPage').then((m) => ({ default: m.OpticalPage })),
+);
+const SettingsPage = React.lazy(() =>
+  import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })),
+);
+
+// Code-split global overlays & modals (strictly mounted only when open)
+const MiniTransportBar = React.lazy(() =>
+  import('./components/MiniTransportBar').then((m) => ({
+    default: m.MiniTransportBar,
+  })),
+);
+const AbCompareBar = React.lazy(() =>
+  import('./components/AbCompareBar').then((m) => ({ default: m.AbCompareBar })),
+);
+const NowPlayingDrawer = React.lazy(() =>
+  import('./components/NowPlayingDrawer').then((m) => ({
+    default: m.NowPlayingDrawer,
+  })),
+);
+const AlbumDetailModal = React.lazy(() =>
+  import('./components/AlbumDetailModal').then((m) => ({
+    default: m.AlbumDetailModal,
+  })),
+);
+const LoginModal = React.lazy(() =>
+  import('./components/LoginModal').then((m) => ({ default: m.LoginModal })),
+);
+const PasswordPromptModal = React.lazy(() =>
+  import('./components/PasswordPromptModal').then((m) => ({
+    default: m.PasswordPromptModal,
+  })),
+);
+const CommandPaletteModal = React.lazy(() =>
+  import('./components/CommandPaletteModal').then((m) => ({
+    default: m.CommandPaletteModal,
+  })),
+);
+const MasterPurityModal = React.lazy(() =>
+  import('./components/MasterPurityModal').then((m) => ({
+    default: m.MasterPurityModal,
+  })),
+);
+const EditionDiffModal = React.lazy(() =>
+  import('./components/EditionDiffModal').then((m) => ({
+    default: m.EditionDiffModal,
+  })),
+);
+const RepackageModal = React.lazy(() =>
+  import('./components/RepackageModal').then((m) => ({
+    default: m.RepackageModal,
+  })),
+);
+const TagFilenameModal = React.lazy(() =>
+  import('./components/TagFilenameModal').then((m) => ({
+    default: m.TagFilenameModal,
+  })),
+);
+const CueSplitModal = React.lazy(() =>
+  import('./components/CueSplitModal').then((m) => ({
+    default: m.CueSplitModal,
+  })),
+);
+const OpticalRipModal = React.lazy(() =>
+  import('./components/optical/OpticalRipModal').then((m) => ({
+    default: m.OpticalRipModal,
+  })),
+);
+const BaiduSetupWizard = React.lazy(() =>
+  import('./components/BaiduSetupWizard').then((m) => ({
+    default: m.BaiduSetupWizard,
+  })),
+);
 
 const INTERACTIVE_SPACE_SELECTOR =
   'button, a, summary, input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="button"], [role="checkbox"], [role="switch"], [role="menuitem"], [role="option"], [role="tab"], [role="slider"], [role="radio"]';
@@ -84,6 +148,17 @@ export const App: React.FC = () => {
   const abCompareHasSlot = useAppStore((s) =>
     Boolean(s.abCompare.slotA || s.abCompare.slotB),
   );
+  const nowPlayingOpen = useAppStore((s) => s.nowPlayingOpen);
+  const detailOpen = useAppStore((s) => s.detailOpen);
+  const loginModalOpen = useAppStore((s) => s.loginModalOpen);
+  const passwordPromptOpen = useAppStore((s) => Boolean(s.passwordPromptTask));
+  const commandPaletteOpen = useAppStore((s) => s.commandPaletteOpen);
+  const purityModalOpen = useAppStore((s) => s.purityModalOpen);
+  const editionDiffModalOpen = useAppStore((s) => s.editionDiffModalOpen);
+  const repackageModalOpen = useAppStore((s) => s.repackageModalOpen);
+  const tagFilenameModalOpen = useAppStore((s) => s.tagFilenameModalOpen);
+  const cueSplitModalOpen = useAppStore((s) => s.cueSplitModalOpen);
+  const opticalRipModalOpen = useAppStore((s) => s.opticalRipModalOpen);
   const baiduWizardModalOpen = useAppStore((s) => s.baiduWizardModalOpen);
   const setBaiduWizardModalOpen = useAppStore((s) => s.setBaiduWizardModalOpen);
   const toasts = useAppStore((s) => s.toasts);
@@ -551,7 +626,11 @@ export const App: React.FC = () => {
   }, []);
 
   if (miniMode) {
-    return <MiniTransportBar />;
+    return (
+      <Suspense fallback={<div className="h-screen w-screen bg-[#0C0D10]" />}>
+        <MiniTransportBar />
+      </Suspense>
+    );
   }
 
   return (
@@ -564,37 +643,103 @@ export const App: React.FC = () => {
           className="flex-1 min-w-0 h-full overflow-y-auto scroll-smooth"
         >
           {activeWorkspace === 'catalog' && <CatalogPage />}
-          {activeWorkspace === 'downloads' && <DownloadsPage />}
+          {activeWorkspace === 'downloads' && (
+            <Suspense fallback={<div className="h-full w-full bg-[#0C0D10]" />}>
+              <DownloadsPage />
+            </Suspense>
+          )}
           {activeWorkspace === 'library' && <LibraryPage />}
-          {activeWorkspace === 'dap' && <DapPage />}
-          {activeWorkspace === 'optical' && <OpticalPage />}
-          {activeWorkspace === 'settings' && <SettingsPage />}
+          {activeWorkspace === 'dap' && (
+            <Suspense fallback={<div className="h-full w-full bg-[#0C0D10]" />}>
+              <DapPage />
+            </Suspense>
+          )}
+          {activeWorkspace === 'optical' && (
+            <Suspense fallback={<div className="h-full w-full bg-[#0C0D10]" />}>
+              <OpticalPage />
+            </Suspense>
+          )}
+          {activeWorkspace === 'settings' && (
+            <Suspense fallback={<div className="h-full w-full bg-[#0C0D10]" />}>
+              <SettingsPage />
+            </Suspense>
+          )}
         </main>
       </div>
 
       {/* Reference Master A/B Comparator Bar (docked above PlayerBar when active) */}
-      <AbCompareBar />
+      {(abCompareActive || abCompareHasSlot) && (
+        <Suspense fallback={null}>
+          <AbCompareBar />
+        </Suspense>
+      )}
 
       {/* Persistent Bottom Hi-Res Player */}
       <PlayerBar />
 
-      {/* Global Overlays & Modals */}
-      <NowPlayingDrawer />
-      <AlbumDetailModal />
-      <LoginModal />
-      <PasswordPromptModal />
-      <CommandPaletteModal />
-      <MasterPurityModal />
-      <EditionDiffModal />
-      <RepackageModal />
-      <TagFilenameModal />
-      <CueSplitModal />
-      {activeWorkspace !== 'optical' && <OpticalRipModal />}
+      {/* Global Overlays & Modals (strictly mounted only when open) */}
+      {nowPlayingOpen && (
+        <Suspense fallback={null}>
+          <NowPlayingDrawer />
+        </Suspense>
+      )}
+      {detailOpen && (
+        <Suspense fallback={null}>
+          <AlbumDetailModal />
+        </Suspense>
+      )}
+      {loginModalOpen && (
+        <Suspense fallback={null}>
+          <LoginModal />
+        </Suspense>
+      )}
+      {passwordPromptOpen && (
+        <Suspense fallback={null}>
+          <PasswordPromptModal />
+        </Suspense>
+      )}
+      {commandPaletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPaletteModal />
+        </Suspense>
+      )}
+      {purityModalOpen && (
+        <Suspense fallback={null}>
+          <MasterPurityModal />
+        </Suspense>
+      )}
+      {editionDiffModalOpen && (
+        <Suspense fallback={null}>
+          <EditionDiffModal />
+        </Suspense>
+      )}
+      {repackageModalOpen && (
+        <Suspense fallback={null}>
+          <RepackageModal />
+        </Suspense>
+      )}
+      {tagFilenameModalOpen && (
+        <Suspense fallback={null}>
+          <TagFilenameModal />
+        </Suspense>
+      )}
+      {cueSplitModalOpen && (
+        <Suspense fallback={null}>
+          <CueSplitModal />
+        </Suspense>
+      )}
+      {opticalRipModalOpen && activeWorkspace !== 'optical' && (
+        <Suspense fallback={null}>
+          <OpticalRipModal />
+        </Suspense>
+      )}
       {baiduWizardModalOpen && (
-        <BaiduSetupWizard
-          mode="modal"
-          onClose={() => setBaiduWizardModalOpen(false)}
-        />
+        <Suspense fallback={null}>
+          <BaiduSetupWizard
+            mode="modal"
+            onClose={() => setBaiduWizardModalOpen(false)}
+          />
+        </Suspense>
       )}
 
       {/* Drag-and-Drop Local Folder Import Overlay */}
