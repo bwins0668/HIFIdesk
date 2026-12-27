@@ -369,6 +369,7 @@ impl AppCore {
 
     /// 4GB RAM Android `ComponentCallbacks2.onTrimMemory(level)` handler.
     pub fn on_trim_memory(&self, level: i32) -> RingTrimReport {
+        self.cloud_stager.cancel_prestage();
         let report = self.audio.on_trim_memory(level);
         self.db.shrink_memory();
         crate::forensic::waveform::clear_waveform_cache();
@@ -912,26 +913,26 @@ impl AppCore {
                 )?)
             }
             "library_list_artists_summary" => {
+                let dimension = opt_str(&args, &["dimension", "dim"]);
                 let query = opt_str(&args, &["query"]);
                 let sort = opt_str(&args, &["sort", "sortMode"]);
                 let offset = opt_u64(&args, &["offset"]).unwrap_or(0) as usize;
                 let limit = opt_u64(&args, &["limit"]).unwrap_or(120) as usize;
-                let (items, total) = if sort.is_some() {
-                    self.db
-                        .list_artists_summary_sorted_with_total(
-                            query.as_deref(),
-                            sort.as_deref(),
-                            offset,
-                            limit,
-                        )
-                        .map_err(AppError::Internal)?
-                } else {
-                    self.db
-                        .list_artists_summary_paged_with_total(query.as_deref(), offset, limit)
-                        .map_err(AppError::Internal)?
-                };
-                let alpha_buckets = self.db.compute_artist_alpha_buckets(query.as_deref())?;
+                let (items, total) = self
+                    .db
+                    .list_dimension_summary_sorted_with_total(
+                        dimension.as_deref(),
+                        query.as_deref(),
+                        sort.as_deref(),
+                        offset,
+                        limit,
+                    )
+                    .map_err(AppError::Internal)?;
+                let alpha_buckets = self
+                    .db
+                    .compute_dimension_alpha_buckets(dimension.as_deref(), query.as_deref())?;
                 Ok(json!({
+                    "dimension": dimension.unwrap_or_else(|| "artist".to_string()),
                     "items": items,
                     "total": total,
                     "offset": offset,
@@ -940,10 +941,11 @@ impl AppCore {
                 }))
             }
             "library_list_artist_albums" => {
+                let dimension = opt_str(&args, &["dimension", "dim"]);
                 let artist = req_str(&args, &["artist", "name"])?;
                 let mut albums = self
                     .db
-                    .list_artist_albums_enriched(&artist)
+                    .list_dimension_albums_enriched(dimension.as_deref(), &artist)
                     .map_err(AppError::Internal)?;
                 if let Some(offset) = opt_u64(&args, &["offset"]).map(|n| n as usize) {
                     if offset > 0 {
@@ -962,12 +964,13 @@ impl AppCore {
                 to_json(albums)
             }
             "library_list_artist_tracks" => {
+                let dimension = opt_str(&args, &["dimension", "dim"]);
                 let artist = req_str(&args, &["artist", "name"])?;
                 let offset = opt_u64(&args, &["offset"]).unwrap_or(0) as usize;
                 let limit = opt_u64(&args, &["limit"]).unwrap_or(500) as usize;
                 let tracks = self
                     .db
-                    .list_artist_tracks(&artist, offset, limit)
+                    .list_dimension_tracks(dimension.as_deref(), &artist, offset, limit)
                     .map_err(AppError::Internal)?;
                 to_json(tracks)
             }
@@ -987,6 +990,34 @@ impl AppCore {
                 self.sync_uac2_stream_state();
                 let _ = self.audio.save_session();
                 to_json(state)
+            }
+            "library_preview_tag_filename_norm" => {
+                let album_id = req_str(&args, &["albumId", "id"])?;
+                let dir_str = opt_str(&args, &["direction", "mode"])
+                    .unwrap_or_else(|| "tags_to_filename".to_string());
+                let direction = crate::audio::tag_filename_norm::NormDirection::parse(&dir_str)?;
+                let template = opt_str(&args, &["template"]);
+                let preview = crate::audio::tag_filename_norm::preview_album_normalization(
+                    &self.db,
+                    &album_id,
+                    direction,
+                    template.as_deref(),
+                )?;
+                to_json(preview)
+            }
+            "library_apply_tag_filename_norm" => {
+                let album_id = req_str(&args, &["albumId", "id"])?;
+                let dir_str = opt_str(&args, &["direction", "mode"])
+                    .unwrap_or_else(|| "tags_to_filename".to_string());
+                let direction = crate::audio::tag_filename_norm::NormDirection::parse(&dir_str)?;
+                let template = opt_str(&args, &["template"]);
+                let res = crate::audio::tag_filename_norm::apply_album_normalization(
+                    &self.db,
+                    &album_id,
+                    direction,
+                    template.as_deref(),
+                )?;
+                to_json(res)
             }
             "library_find_alternate_masterings" => {
                 let track_id = opt_str(&args, &["trackId", "id"]).unwrap_or_default();
@@ -1350,6 +1381,8 @@ impl AppCore {
                 to_json(state)
             }
             "playback_clear_queue" => {
+                self.cloud_stager.cancel_prestage();
+                crate::audio::progressive_source::clear_wireless_track_sources();
                 let state = self.audio.clear_queue();
                 self.sync_uac2_stream_state();
                 let _ = self.audio.save_session();
@@ -1376,6 +1409,7 @@ impl AppCore {
                 to_json(state)
             }
             "playback_stop" => {
+                self.cloud_stager.cancel_prestage();
                 let state = self.audio.stop();
                 self.sync_uac2_stream_state();
                 let _ = self.audio.save_session();
@@ -1597,6 +1631,28 @@ impl AppCore {
             "pc_library_play_playlist" => self.cmd_pc_library_play_playlist(&args),
             "pc_library_handoff_to_pc" => self.cmd_pc_library_handoff_to_pc(&args),
             "pc_library_handoff_from_pc" => self.cmd_pc_library_handoff_from_pc(&args),
+            "pc_remote_get_now_playing" => {
+                let snap = self
+                    .runtime
+                    .block_on(self.pc_home.fetch_pc_now_playing_enriched())?;
+                to_json(snap)
+            }
+            "pc_remote_transport" => {
+                let cmd: crate::ecosystem::LanTransportCommandWire =
+                    serde_json::from_value(args.clone())
+                        .map_err(|e| AppError::InvalidInput(format!("无效的遥控指令参数: {e}")))?;
+                if cmd.action.trim().is_empty() {
+                    return Err(AppError::InvalidInput("缺少 action 参数".to_string()));
+                }
+                let snap = self.runtime.block_on(self.pc_home.send_pc_transport(&cmd))?;
+                to_json(snap)
+            }
+            "pc_library_sync_journal" => {
+                let dev_name = opt_str(&args, &["deviceName"])
+                    .unwrap_or_else(|| "HiResDesk DAP".to_string());
+                self.runtime
+                    .block_on(self.pc_home.sync_journal_with_pc(&dev_name))
+            }
 
             // ================================================================
             // 8. Offline Read-Only Forensic Analysis (`forensic_*`)
@@ -2342,6 +2398,34 @@ impl AppCore {
                 }
                 to_json(summary)
             }
+            "backup_export_journal_snapshot" => {
+                let dest_path = req_str(&args, &["destPath", "path"])?;
+                let dev_name = opt_str(&args, &["deviceName"])
+                    .unwrap_or_else(|| "HiResDesk DAP".to_string());
+                let bytes_written = crate::ecosystem::export_journal_snapshot_to_path(
+                    &self.db,
+                    &dev_name,
+                    Path::new(&dest_path),
+                )?;
+                Ok(json!({
+                    "ok": true,
+                    "bytesWritten": bytes_written,
+                    "destPath": dest_path,
+                }))
+            }
+            "backup_import_journal_snapshot" => {
+                let src_path = req_str(&args, &["srcPath", "path"])?;
+                let summary = crate::ecosystem::import_journal_snapshot_from_path(
+                    &self.db,
+                    Path::new(&src_path),
+                )?;
+                emit_event(
+                    self.event_sink.as_ref(),
+                    crate::ecosystem::LIBRARY_JOURNAL_SYNCED_EVENT,
+                    &serde_json::json!({ "summary": summary, "source": "snapshot_file" }),
+                );
+                to_json(summary)
+            }
             "updater_check" => {
                 let check = if let Some(ver) = opt_str(&args, &["currentVersion", "version"]) {
                     let custom = UpdaterService::new(
@@ -2526,31 +2610,56 @@ impl AppCore {
             .or(start_index_opt)
             .unwrap_or(0)
             .min(detail.tracks.len() - 1);
-        let track = detail.tracks[start_idx].clone();
-        let filename = infer_pc_stream_filename(&track.file_name, &track.format, track.track_no);
-        let cache_key = format!("pc_home_{}_{}", detail.album.id, track.id);
 
-        let audition = AuditionTrack {
-            title: track.title.clone(),
-            artist: track.artist.clone(),
-            url: track.stream_url.clone(),
-            cover_url: detail.album.cover_url.clone(),
-            share_url: None,
-            share_pwd: None,
-            fs_id: None,
-            is_cloud_stream: true,
-        };
+        let client = self.pc_home.lan_http_client();
+        let mut queue_items: Vec<WirelessQueueItem> = Vec::with_capacity(detail.tracks.len());
+        for (i, tr) in detail.tracks.iter().enumerate() {
+            let filename = infer_pc_stream_filename(&tr.file_name, &tr.format, tr.track_no.max((i + 1) as u32));
+            let cache_key = format!("pc_home_{}_{}", detail.album.id, tr.id);
+            let planned = self.cloud_stager.planned_cache_path(&cache_key, Some(&filename));
+            let mut req = ProgressiveStageRequest::new(cache_key.clone(), tr.stream_url.clone())
+                .with_filename(filename.clone())
+                .with_http_client(client.clone());
+            if tr.size_bytes > 0 {
+                req = req.with_expected_size(tr.size_bytes);
+            }
+            let local_tr = LocalTrack {
+                id: format!("pc_{}", tr.id),
+                album_id: format!("pc_alb_{}", detail.album.id),
+                disc_no: tr.disc_no.max(1),
+                track_no: if tr.track_no > 0 { tr.track_no } else { (i + 1) as u32 },
+                title: tr.title.clone(),
+                artist: if tr.artist.trim().is_empty() {
+                    detail.album.artist.clone()
+                } else {
+                    tr.artist.clone()
+                },
+                file_path: planned.to_string_lossy().into_owned(),
+                cue_path: None,
+                start_secs: 0.0,
+                end_secs: None,
+                duration_secs: tr.duration_secs,
+                format: tr.format.clone(),
+                sample_rate: tr.sample_rate,
+                bit_depth: tr.bit_depth,
+                channels: 2,
+                bitrate_kbps: tr.bitrate_kbps,
+                is_favorite: tr.is_favorite,
+                cover_path: detail.album.cover_url.clone(),
+            };
+            queue_items.push(WirelessQueueItem {
+                track: local_tr,
+                stage_req: Some((planned, req, filename)),
+            });
+        }
 
-        let initial_state = launch_progressive_lan_stream(
+        let initial_state = launch_wireless_queue_playback(
             self.runtime.handle(),
             &self.audio,
             &self.cloud_stager,
             &self.uac2,
-            self.pc_home.lan_http_client(),
-            audition,
-            cache_key,
-            filename,
-            track.size_bytes,
+            queue_items,
+            start_idx,
             None,
             true,
         )?;
@@ -2571,58 +2680,83 @@ impl AppCore {
         if pl.tracks.is_empty() {
             return Err(AppError::InvalidInput("该电脑歌单为空".to_string()));
         }
-        let idx = start_index.min(pl.tracks.len() - 1);
-        let track = &pl.tracks[idx];
-
         let target_root = self.resolve_primary_music_root();
-        let wire = HandoffTrackWire {
-            id: track.id.clone(),
-            album_id: track.album_id.clone(),
-            title: track.title.clone(),
-            artist: track.artist.clone(),
-            album: track.album.clone(),
-            track_no: track.track_no,
-            disc_no: track.disc_no,
-            relative_path: track.relative_path.clone(),
-            file_name: track.file_name.clone(),
-            format: track.format.clone(),
-            sample_rate: track.sample_rate,
-            bit_depth: track.bit_depth,
-            duration_secs: track.duration_secs,
-            size_bytes: track.size_bytes,
-            stream_url: track.stream_url.clone(),
-            cover_url: None,
-        };
-        if let Some(local_tr) = resolve_handoff_track_locally(&self.db, &target_root, &wire) {
-            let st = self.audio.play_queue(vec![local_tr], 0)?;
-            return to_json(st);
+        let client = self.pc_home.lan_http_client();
+        let mut queue_items: Vec<WirelessQueueItem> = Vec::with_capacity(pl.tracks.len());
+
+        for (i, tr) in pl.tracks.iter().enumerate() {
+            let wire = HandoffTrackWire {
+                id: tr.id.clone(),
+                album_id: tr.album_id.clone(),
+                title: tr.title.clone(),
+                artist: tr.artist.clone(),
+                album: tr.album.clone(),
+                track_no: tr.track_no,
+                disc_no: tr.disc_no,
+                relative_path: tr.relative_path.clone(),
+                file_name: tr.file_name.clone(),
+                format: tr.format.clone(),
+                sample_rate: tr.sample_rate,
+                bit_depth: tr.bit_depth,
+                duration_secs: tr.duration_secs,
+                size_bytes: tr.size_bytes,
+                stream_url: tr.stream_url.clone(),
+                cover_url: None,
+            };
+            if let Some(local_tr) = resolve_handoff_track_locally(&self.db, &target_root, &wire) {
+                queue_items.push(WirelessQueueItem {
+                    track: local_tr,
+                    stage_req: None,
+                });
+            } else if !tr.stream_url.trim().is_empty() {
+                let filename =
+                    infer_pc_stream_filename(&tr.file_name, &tr.format, tr.track_no.max((i + 1) as u32));
+                let cache_key = format!("pc_pl_{}_{}", pl.id, tr.id);
+                let planned = self.cloud_stager.planned_cache_path(&cache_key, Some(&filename));
+                let mut req = ProgressiveStageRequest::new(cache_key, tr.stream_url.clone())
+                    .with_filename(filename.clone())
+                    .with_http_client(client.clone());
+                if tr.size_bytes > 0 {
+                    req = req.with_expected_size(tr.size_bytes);
+                }
+                let local_tr = LocalTrack {
+                    id: format!("pc_pl_{}_{}", pl.id, tr.id),
+                    album_id: format!("pc_alb_{}", tr.album_id),
+                    disc_no: tr.disc_no.max(1),
+                    track_no: if tr.track_no > 0 { tr.track_no } else { (i + 1) as u32 },
+                    title: tr.title.clone(),
+                    artist: tr.artist.clone(),
+                    file_path: planned.to_string_lossy().into_owned(),
+                    cue_path: None,
+                    start_secs: 0.0,
+                    end_secs: None,
+                    duration_secs: tr.duration_secs,
+                    format: tr.format.clone(),
+                    sample_rate: tr.sample_rate,
+                    bit_depth: tr.bit_depth,
+                    channels: 2,
+                    bitrate_kbps: tr.bitrate_kbps,
+                    is_favorite: tr.is_favorite,
+                    cover_path: None,
+                };
+                queue_items.push(WirelessQueueItem {
+                    track: local_tr,
+                    stage_req: Some((planned, req, filename)),
+                });
+            }
         }
 
-        if track.stream_url.trim().is_empty() {
+        if queue_items.is_empty() {
             return Err(AppError::InvalidInput("该歌单曲目缺少无线流地址且本机未缓存".to_string()));
         }
-        let filename = infer_pc_stream_filename(&track.file_name, &track.format, track.track_no);
-        let cache_key = format!("pc_pl_{}_{}", pl.id, track.id);
-        let audition = AuditionTrack {
-            title: track.title.clone(),
-            artist: track.artist.clone(),
-            url: track.stream_url.clone(),
-            cover_url: None,
-            share_url: None,
-            share_pwd: None,
-            fs_id: None,
-            is_cloud_stream: true,
-        };
-        let initial_state = launch_progressive_lan_stream(
+        let idx = start_index.min(queue_items.len() - 1);
+        let initial_state = launch_wireless_queue_playback(
             self.runtime.handle(),
             &self.audio,
             &self.cloud_stager,
             &self.uac2,
-            self.pc_home.lan_http_client(),
-            audition,
-            cache_key,
-            filename,
-            track.size_bytes,
+            queue_items,
+            idx,
             None,
             true,
         )?;
@@ -4295,6 +4429,93 @@ impl LanHandoffBridge for CoreLanHandoffBridge {
         let _ = self.audio.pause();
         Ok(())
     }
+
+    fn execute_transport(
+        &self,
+        cmd: crate::ecosystem::LanTransportCommandWire,
+        target_root: &Path,
+        device_name: &str,
+    ) -> AppResult<NowPlayingWireSnapshot> {
+        let action = cmd.action.trim().to_ascii_lowercase();
+        match action.as_str() {
+            "play" | "resume" => {
+                let _ = self.audio.resume()?;
+            }
+            "pause" => {
+                let _ = self.audio.pause();
+            }
+            "toggle" | "toggle_play" | "toggleplay" => {
+                let _ = self.audio.toggle_play()?;
+            }
+            "next" => {
+                let _ = self.audio.next_track()?;
+            }
+            "prev" | "previous" => {
+                let _ = self.audio.prev_track()?;
+            }
+            "seek" => {
+                let pos = cmd
+                    .position_secs
+                    .filter(|p| p.is_finite() && *p >= 0.0)
+                    .ok_or_else(|| AppError::InvalidInput("seek 指令缺少有效 positionSecs".to_string()))?;
+                let _ = self.audio.seek(pos)?;
+            }
+            "playqueueindex" | "play_queue_index" | "jump" => {
+                let idx = cmd
+                    .queue_index
+                    .ok_or_else(|| AppError::InvalidInput("缺少 queueIndex 参数".to_string()))?;
+                let _ = self.audio.jump_to_queue_index(idx)?;
+            }
+            "setloopmode" | "set_loop_mode" | "loop" => {
+                let mode = cmd.loop_mode.as_deref().unwrap_or("list");
+                let _ = self.audio.set_loop_mode(mode);
+            }
+            "playalbum" | "play_album" => {
+                let album_id = cmd
+                    .album_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| AppError::InvalidInput("playAlbum 缺少 albumId 参数".to_string()))?;
+                let tracks = self.db.get_album_tracks(album_id)?;
+                if tracks.is_empty() {
+                    return Err(AppError::NotFound(format!("未找到专辑曲目: {album_id}")));
+                }
+                let start_idx = cmd
+                    .track_id
+                    .as_deref()
+                    .and_then(|tid| tracks.iter().position(|t| t.id == tid))
+                    .or(cmd.start_index)
+                    .unwrap_or(0)
+                    .min(tracks.len() - 1);
+                let _ = self.audio.play_queue(tracks, start_idx)?;
+            }
+            other => {
+                return Err(AppError::InvalidInput(format!("不支持的遥控动作: {other}")));
+            }
+        }
+
+        if self.uac2.is_attached() {
+            let cfg = self.audio.active_stream_config();
+            let mode = stream_mode_from_config(&cfg);
+            let audio_pull = self.audio.clone();
+            let _ = self.uac2.sync_active_stream(
+                self.audio.is_playing_fast() && cfg.active,
+                cfg.sample_rate,
+                cfg.bit_depth,
+                cfg.channels,
+                mode,
+                move |out| audio_pull.pull_audio_bytes(out),
+            );
+        }
+
+        Ok(build_now_playing_wire_snapshot(
+            &self.db,
+            &self.audio,
+            target_root,
+            device_name,
+        ))
+    }
 }
 
 fn infer_pc_stream_filename(file_name: &str, format: &str, track_no: u32) -> String {
@@ -4321,112 +4542,220 @@ fn infer_pc_stream_filename(file_name: &str, format: &str, track_no: u32) -> Str
     format!("pc_track_{}.{ext}", track_no.max(1))
 }
 
+struct WirelessQueueItem {
+    track: LocalTrack,
+    stage_req: Option<(PathBuf, ProgressiveStageRequest, String)>,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn launch_progressive_lan_stream(
+fn launch_wireless_queue_playback(
     runtime_handle: &tokio::runtime::Handle,
     audio: &AudioEngineCoordinator,
     stager: &Arc<ProgressiveCloudStager>,
     uac2: &Arc<Uac2Driver>,
-    client: reqwest::Client,
-    audition: AuditionTrack,
-    cache_key: String,
-    filename: String,
-    expected_size: u64,
+    items: Vec<WirelessQueueItem>,
+    start_index: usize,
     initial_seek_secs: Option<f64>,
     auto_play: bool,
 ) -> AppResult<crate::models::PlaybackState> {
+    if items.is_empty() {
+        return Err(AppError::InvalidInput("无线播放队列为空".to_string()));
+    }
+    let start_idx = start_index.min(items.len() - 1);
+    stager.cancel_prestage();
+    crate::audio::progressive_source::clear_wireless_track_sources();
+
+    let mut stage_lookup: std::collections::HashMap<String, ProgressiveStageRequest> =
+        std::collections::HashMap::with_capacity(items.len());
+    let mut queue_tracks: Vec<LocalTrack> = Vec::with_capacity(items.len());
+    for item in &items {
+        if let Some((ref planned_path, ref req, _)) = item.stage_req {
+            crate::audio::progressive_source::register_wireless_track_source(
+                planned_path.clone(),
+                stager,
+                runtime_handle.clone(),
+                req.clone(),
+            );
+            stage_lookup.insert(item.track.id.clone(), req.clone());
+        }
+        queue_tracks.push(item.track.clone());
+    }
+
+    // If the starting item is already a local TF-card track, play immediately and still spawn the
+    // background wireless pre-stage watcher for any subsequent wireless items in the queue!
+    let start_stage = items[start_idx].stage_req.clone();
     let gen = audio.next_cloud_stream_generation();
-    let initial_state = audio.play_audition(audition.clone())?;
-    let _ = audio.update_cloud_buffering_text(gen, "正在连接无线无损流...".to_string());
 
-    let stager_c = Arc::clone(stager);
-    let audio_c = audio.clone();
-    let audio_err = audio.clone();
-    let uac2_c = Arc::clone(uac2);
-    // Only raw SACD `.iso` waits for full file; FLAC/WAV/AIFF/ALAC/MP3/OGG AND `.dsf`/`.dff`
-    // now stream directly from `ProgressiveFileReader` once the initial head window arrives!
-    let is_raw_iso = filename.to_ascii_lowercase().ends_with(".iso");
-
-    runtime_handle.spawn(async move {
-        let mut req = ProgressiveStageRequest::new(cache_key, audition.url.clone())
-            .with_filename(filename.clone())
-            .with_http_client(client);
-        if expected_size > 0 {
-            req = req.with_expected_size(expected_size);
-        }
-        let session = match stager_c.start_or_attach(req).await {
-            Ok(s) => s,
-            Err(err) => {
-                audio_err.fail_or_cancel_buffering(gen, Some(err.to_string()));
-                return;
-            }
-        };
-        if audio_c.current_cloud_stream_generation() != gen {
-            session.cancel();
-            return;
-        }
-
-        if is_raw_iso {
-            let mut last_bytes = session.downloaded_bytes();
-            let mut last_progress = Instant::now();
-            while !session.is_complete() {
-                if audio_c.current_cloud_stream_generation() != gen {
-                    session.cancel();
-                    return;
-                }
-                if let Some(err) = session.error() {
-                    audio_err.fail_or_cancel_buffering(gen, Some(err));
-                    return;
-                }
-                let dl = session.downloaded_bytes();
-                if dl > last_bytes {
-                    last_bytes = dl;
-                    last_progress = Instant::now();
-                } else if last_progress.elapsed() >= Duration::from_secs(20) {
-                    session.cancel();
-                    audio_err.fail_or_cancel_buffering(gen, Some("无线镜像流缓冲超时".to_string()));
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(40)).await;
-            }
-        } else if let Err(err) = session.wait_ready_timeout(Duration::from_secs(15)).await {
-            session.cancel();
-            audio_err.fail_or_cancel_buffering(gen, Some(err.to_string()));
-            return;
-        }
-
-        if audio_c.current_cloud_stream_generation() != gen {
-            session.cancel();
-            return;
-        }
-
-        let staged_path = session.staged_path();
-        let staged_str = staged_path.to_string_lossy().into_owned();
-        audio_c.set_cloud_staged_file_path(Some(staged_str.clone()));
-        let mut ready_aud = audition;
-        ready_aud.url = staged_str;
-        if let Err(err) = audio_c.play_audition(ready_aud) {
-            audio_err.fail_or_cancel_buffering(gen, Some(err.to_string()));
-            return;
-        }
+    let initial_state = if start_stage.is_none() {
+        let st = audio.play_queue(queue_tracks.clone(), start_idx)?;
         if let Some(seek_pos) = initial_seek_secs.filter(|&p| p.is_finite() && p > 0.05) {
-            let _ = audio_c.seek(seek_pos);
+            let _ = audio.seek(seek_pos);
         }
         if !auto_play {
-            let _ = audio_c.pause();
+            let _ = audio.pause();
         }
-        if uac2_c.is_attached() {
-            let cfg = audio_c.active_stream_config();
+        if uac2.is_attached() {
+            let cfg = audio.active_stream_config();
             let mode = stream_mode_from_config(&cfg);
-            let audio_pull = audio_c.clone();
-            let _ = uac2_c.sync_active_stream(
-                audio_c.is_playing_fast() && cfg.active,
+            let audio_pull = audio.clone();
+            let _ = uac2.sync_active_stream(
+                audio.is_playing_fast() && cfg.active,
                 cfg.sample_rate,
                 cfg.bit_depth,
                 cfg.channels,
                 mode,
                 move |out| audio_pull.pull_audio_bytes(out),
             );
+        }
+        st
+    } else {
+        let first_tr = &items[start_idx].track;
+        let placeholder = AuditionTrack {
+            title: first_tr.title.clone(),
+            artist: first_tr.artist.clone(),
+            url: start_stage
+                .as_ref()
+                .map(|(_, req, _)| req.url.clone())
+                .unwrap_or_default(),
+            cover_url: first_tr.cover_path.clone(),
+            share_url: None,
+            share_pwd: None,
+            fs_id: None,
+            is_cloud_stream: true,
+        };
+        let st = audio.play_audition(placeholder)?;
+        let _ = audio.update_cloud_buffering_text(gen, "正在连接无线无损流...".to_string());
+        st
+    };
+
+    let stager_c = Arc::clone(stager);
+    let audio_c = audio.clone();
+    let audio_err = audio.clone();
+    let uac2_c = Arc::clone(uac2);
+
+    runtime_handle.spawn(async move {
+        if let Some((_planned, req, filename)) = start_stage {
+            let is_raw_iso = filename.to_ascii_lowercase().ends_with(".iso");
+            let session = match stager_c.start_or_attach(req).await {
+                Ok(s) => s,
+                Err(err) => {
+                    audio_err.fail_or_cancel_buffering(gen, Some(err.to_string()));
+                    return;
+                }
+            };
+            if audio_c.current_cloud_stream_generation() != gen {
+                session.cancel();
+                return;
+            }
+            if is_raw_iso {
+                let mut last_bytes = session.downloaded_bytes();
+                let mut last_progress = Instant::now();
+                while !session.is_complete() {
+                    if audio_c.current_cloud_stream_generation() != gen {
+                        session.cancel();
+                        return;
+                    }
+                    if let Some(err) = session.error() {
+                        audio_err.fail_or_cancel_buffering(gen, Some(err));
+                        return;
+                    }
+                    let dl = session.downloaded_bytes();
+                    if dl > last_bytes {
+                        last_bytes = dl;
+                        last_progress = Instant::now();
+                    } else if last_progress.elapsed() >= Duration::from_secs(20) {
+                        session.cancel();
+                        audio_err.fail_or_cancel_buffering(gen, Some("无线镜像流缓冲超时".to_string()));
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            } else if let Err(err) = session.wait_ready_timeout(Duration::from_secs(15)).await {
+                session.cancel();
+                audio_err.fail_or_cancel_buffering(gen, Some(err.to_string()));
+                return;
+            }
+            if audio_c.current_cloud_stream_generation() != gen {
+                session.cancel();
+                return;
+            }
+
+            let staged_str = session.staged_path().to_string_lossy().into_owned();
+            audio_c.set_cloud_staged_file_path(Some(staged_str));
+            if let Err(err) = audio_c.play_queue(queue_tracks.clone(), start_idx) {
+                audio_err.fail_or_cancel_buffering(gen, Some(err.to_string()));
+                return;
+            }
+            if let Some(seek_pos) = initial_seek_secs.filter(|&p| p.is_finite() && p > 0.05) {
+                let _ = audio_c.seek(seek_pos);
+            }
+            if !auto_play {
+                let _ = audio_c.pause();
+            }
+            if uac2_c.is_attached() {
+                let cfg = audio_c.active_stream_config();
+                let mode = stream_mode_from_config(&cfg);
+                let audio_pull = audio_c.clone();
+                let _ = uac2_c.sync_active_stream(
+                    audio_c.is_playing_fast() && cfg.active,
+                    cfg.sample_rate,
+                    cfg.bit_depth,
+                    cfg.channels,
+                    mode,
+                    move |out| audio_pull.pull_audio_bytes(out),
+                );
+            }
+        }
+
+        // Bounded `< 5ms` gapless next-track pre-staging watcher (max 1 next track).
+        if stage_lookup.is_empty() {
+            return;
+        }
+        let mut last_prestaged_key: Option<String> = None;
+        loop {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            if audio_c.current_cloud_stream_generation() != gen {
+                return;
+            }
+            let slim = audio_c.get_state_slim();
+            let Some(ref cur_track) = slim.current_track else {
+                stager_c.cancel_prestage();
+                return;
+            };
+            // If current track is no longer part of this wireless queue, stop watching.
+            let Some(cur_pos_in_list) = queue_tracks.iter().position(|t| t.id == cur_track.id)
+            else {
+                return;
+            };
+
+            // If we just seamlessly transitioned onto the pre-staged track, promote it atomically.
+            if let Some(cur_req) = stage_lookup.get(&cur_track.id) {
+                let _ = stager_c.promote_prestage_if_matches(&cur_req.cache_key);
+            }
+
+            let next_idx = cur_pos_in_list + 1;
+            if next_idx >= queue_tracks.len() {
+                continue;
+            }
+            let next_track = &queue_tracks[next_idx];
+            let Some(next_req) = stage_lookup.get(&next_track.id) else {
+                continue;
+            };
+
+            let current_done = stager_c
+                .active_session()
+                .map(|s| s.is_complete())
+                .unwrap_or(true);
+            let remaining_secs = (slim.duration_secs - slim.position_secs).max(0.0);
+            let within_prestage_window =
+                current_done || (slim.duration_secs > 1.0 && remaining_secs <= 15.0);
+
+            if within_prestage_window
+                && last_prestaged_key.as_deref() != Some(next_req.cache_key.as_str())
+            {
+                last_prestaged_key = Some(next_req.cache_key.clone());
+                let _ = stager_c.prestage_next(next_req.clone()).await;
+            }
         }
     });
 
@@ -4527,13 +4856,46 @@ fn build_now_playing_wire_snapshot(
         None
     };
 
+    let cover_url = current_track.as_ref().and_then(|t| t.cover_url.clone());
+    let sp = &st.signal_path;
+    let signal_summary = if sp.source_sample_rate > 0 {
+        let rate_str = if sp.source_sample_rate >= 2_800_000 {
+            format!("{:.1} MHz", sp.source_sample_rate as f64 / 1_000_000.0)
+        } else if sp.source_sample_rate % 1000 == 0 {
+            format!("{} kHz", sp.source_sample_rate / 1000)
+        } else {
+            format!("{:.1} kHz", sp.source_sample_rate as f64 / 1000.0)
+        };
+        let codec = if sp.source_codec.trim().is_empty() {
+            "PCM"
+        } else {
+            sp.source_codec.trim()
+        };
+        let depth = if sp.source_bit_depth > 0 {
+            format!("{}-bit / ", sp.source_bit_depth)
+        } else {
+            String::new()
+        };
+        let mode_str = if sp.bit_perfect_active { "硬件直通" } else { "系统混音" };
+        format!("{codec} · {depth}{rate_str} · {mode_str}")
+    } else {
+        String::new()
+    };
+
     NowPlayingWireSnapshot {
         ok: true,
         is_playing: st.is_playing,
         position_secs: st.position_secs,
+        duration_secs: st.duration_secs,
         loop_mode: st.loop_mode,
         queue_index: rel_queue_idx,
         device_name: device_name.to_string(),
+        output_device: sp.output_device_name.clone(),
+        bit_perfect: sp.bit_perfect_active,
+        signal_summary,
+        cover_url,
+        volume_scalar: Some(1.0),
+        volume_locked_bit_perfect: true,
         current_track,
         queue: queue_wire,
     }
@@ -4768,56 +5130,110 @@ fn execute_incoming_handoff(
         return Ok(payload);
     }
 
-    // 2. Wireless HTTP 206 progressive stream fallback (supports FLAC/WAV/AIFF/ALAC/MP3/OGG + DSF/DFF!)
-    let stream_url = build_authenticated_handoff_url(
-        req.source_base_url.as_deref(),
-        &target_wire.stream_url,
-        &target_wire.id,
-        req.source_pin.as_deref(),
-    )
-    .ok_or_else(|| {
-        AppError::NotFound(format!(
+    // 2. Wireless HTTP 206 progressive multi-track queue fallback (with `< 5ms` gapless pre-staging!)
+    let mut queue_wires: Vec<HandoffTrackWire> = if !req.queue.is_empty() {
+        req.queue.clone()
+    } else {
+        vec![target_wire.clone()]
+    };
+    let mut start_idx = req
+        .queue_index
+        .filter(|&i| i < queue_wires.len())
+        .or_else(|| {
+            (!target_wire.id.is_empty())
+                .then(|| queue_wires.iter().position(|w| w.id == target_wire.id))
+                .flatten()
+        })
+        .unwrap_or(0);
+    if queue_wires.is_empty() {
+        queue_wires.push(target_wire.clone());
+        start_idx = 0;
+    }
+
+    let mut queue_items: Vec<WirelessQueueItem> = Vec::with_capacity(queue_wires.len());
+    for (i, w) in queue_wires.iter().enumerate() {
+        if let Some(local_tr) = resolve_handoff_track_locally(db, target_root, w) {
+            queue_items.push(WirelessQueueItem {
+                track: local_tr,
+                stage_req: None,
+            });
+            continue;
+        }
+        let Some(stream_url) = build_authenticated_handoff_url(
+            req.source_base_url.as_deref(),
+            &w.stream_url,
+            &w.id,
+            req.source_pin.as_deref(),
+        ) else {
+            if i == start_idx {
+                return Err(AppError::NotFound(format!(
+                    "本机未找到同名无损曲目「{}」且缺少对端无线流地址",
+                    w.title
+                )));
+            }
+            continue;
+        };
+        let cover_url = w.cover_url.as_deref().and_then(|c| {
+            build_authenticated_handoff_url(req.source_base_url.as_deref(), c, "", req.source_pin.as_deref())
+        });
+        let filename =
+            infer_pc_stream_filename(&w.file_name, &w.format, w.track_no.max((i + 1) as u32));
+        let cache_key = format!(
+            "handoff_{}_{}",
+            if w.id.is_empty() {
+                norm_handoff_token(&w.title)
+            } else {
+                w.id.clone()
+            },
+            w.size_bytes
+        );
+        let planned = cloud_stager.planned_cache_path(&cache_key, Some(&filename));
+        let mut stage_req = ProgressiveStageRequest::new(cache_key, stream_url)
+            .with_filename(filename.clone())
+            .with_http_client(lan_http.clone());
+        if w.size_bytes > 0 {
+            stage_req = stage_req.with_expected_size(w.size_bytes);
+        }
+        let local_tr = LocalTrack {
+            id: format!("handoff_{}_{}", if w.id.is_empty() { i.to_string() } else { w.id.clone() }, i),
+            album_id: format!("handoff_alb_{}", w.album_id),
+            disc_no: w.disc_no.max(1),
+            track_no: if w.track_no > 0 { w.track_no } else { (i + 1) as u32 },
+            title: w.title.clone(),
+            artist: w.artist.clone(),
+            file_path: planned.to_string_lossy().into_owned(),
+            cue_path: None,
+            start_secs: 0.0,
+            end_secs: None,
+            duration_secs: w.duration_secs,
+            format: w.format.clone(),
+            sample_rate: w.sample_rate,
+            bit_depth: w.bit_depth,
+            channels: 2,
+            bitrate_kbps: 0,
+            is_favorite: false,
+            cover_path: cover_url,
+        };
+        queue_items.push(WirelessQueueItem {
+            track: local_tr,
+            stage_req: Some((planned, stage_req, filename)),
+        });
+    }
+
+    if queue_items.is_empty() {
+        return Err(AppError::NotFound(format!(
             "本机未找到同名无损曲目「{}」且缺少对端无线流地址",
             target_wire.title
-        ))
-    })?;
-
-    let cover_url = target_wire.cover_url.as_deref().and_then(|c| {
-        build_authenticated_handoff_url(req.source_base_url.as_deref(), c, "", req.source_pin.as_deref())
-    });
-    let filename =
-        infer_pc_stream_filename(&target_wire.file_name, &target_wire.format, target_wire.track_no);
-    let cache_key = format!(
-        "handoff_{}_{}",
-        if target_wire.id.is_empty() {
-            norm_handoff_token(&target_wire.title)
-        } else {
-            target_wire.id.clone()
-        },
-        target_wire.size_bytes
-    );
-
-    let audition = AuditionTrack {
-        title: target_wire.title.clone(),
-        artist: target_wire.artist.clone(),
-        url: stream_url,
-        cover_url,
-        share_url: None,
-        share_pwd: None,
-        fs_id: None,
-        is_cloud_stream: true,
-    };
-
-    let _ = launch_progressive_lan_stream(
+        )));
+    }
+    let adjusted_start = start_idx.min(queue_items.len() - 1);
+    let _ = launch_wireless_queue_playback(
         runtime_handle,
         audio,
         cloud_stager,
         uac2,
-        lan_http,
-        audition,
-        cache_key,
-        filename,
-        target_wire.size_bytes,
+        queue_items,
+        adjusted_start,
         Some(pos_secs),
         req.auto_play,
     )?;
@@ -5550,7 +5966,7 @@ mod wave2_hub_tests {
         .unwrap();
 
         let core = AppCore::new_in_memory(files_dir, cache_dir, Arc::new(NoopEventSink)).unwrap();
-        assert_eq!(crate::ecosystem::updater::CURRENT_APP_VERSION, "10.0.0");
+        assert_eq!(crate::ecosystem::updater::CURRENT_APP_VERSION, "11.0.0");
 
         let expanded: Vec<LocalTrack> = serde_json::from_value(
             core.dispatch_command(

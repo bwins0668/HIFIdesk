@@ -368,6 +368,9 @@ data class LocalAlbum(
     val sourceType: String = "folder",
     val resTier: String = "",
     val container: String = "",
+    val composer: String = "",
+    val label: String = "",
+    val catalogNo: String = "",
     val lastPlayedAt: Long = 0L,
 )
 
@@ -653,6 +656,7 @@ data class OmniSearchUiState(
     val query: String = "",
     val loading: Boolean = false,
     val artists: List<LibraryArtistSummary> = emptyList(),
+    val artistDimension: String = "artist",
     val artistsTotal: Int = 0,
     val albums: List<LocalAlbum> = emptyList(),
     val albumsTotal: Int = 0,
@@ -1446,6 +1450,7 @@ data class LibraryUiState(
     val hasMoreAlbums: Boolean = false,
     val albumAlphaBuckets: Map<String, Int> = emptyMap(),
     val artists: List<LibraryArtistSummary> = emptyList(),
+    val artistDimension: String = "artist",
     val artistsTotal: Int = 0,
     val artistsLoading: Boolean = false,
     val hasMoreArtists: Boolean = false,
@@ -1573,6 +1578,7 @@ data class PcRemoteTrack(
     val sizeBytes: Long = 0L,
     val isFavorite: Boolean = false,
     val streamUrl: String = "",
+    val coverUrl: String? = null,
 )
 
 @Immutable
@@ -1581,6 +1587,25 @@ data class PcRemotePlaylist(
     val name: String = "",
     val trackCount: Int = 0,
     val tracks: List<PcRemoteTrack> = emptyList(),
+)
+
+@Immutable
+data class PcRemoteNowPlaying(
+    val ok: Boolean = false,
+    val isPlaying: Boolean = false,
+    val positionSecs: Double = 0.0,
+    val durationSecs: Double = 0.0,
+    val loopMode: String = "list",
+    val queueIndex: Int = 0,
+    val deviceName: String = "",
+    val outputDevice: String = "",
+    val bitPerfect: Boolean = true,
+    val signalSummary: String = "",
+    val coverUrl: String? = null,
+    val volumeScalar: Double? = null,
+    val volumeLockedBitPerfect: Boolean = true,
+    val currentTrack: PcRemoteTrack? = null,
+    val queue: List<PcRemoteTrack> = emptyList(),
 )
 
 @Immutable
@@ -1596,7 +1621,13 @@ data class PcLibraryUiState(
     val loadingDetail: Boolean = false,
     val syncingFavorites: Boolean = false,
     val syncingPlaylists: Boolean = false,
+    val syncingJournal: Boolean = false,
     val handoffBusy: Boolean = false,
+    val remoteSheetOpen: Boolean = false,
+    val remoteLoading: Boolean = false,
+    val remoteSending: Boolean = false,
+    val remoteNowPlaying: PcRemoteNowPlaying? = null,
+    val remoteError: String? = null,
     val discoveredHosts: List<PcDiscoveredHost> = emptyList(),
     val albums: List<PcRemoteAlbum> = emptyList(),
     val playlists: List<PcRemotePlaylist> = emptyList(),
@@ -1611,12 +1642,39 @@ data class PcLibraryUiState(
 )
 
 @Immutable
+data class TagFilenameNormItem(
+    val trackId: String = "",
+    val discNo: Int = 1,
+    val trackNo: Int = 1,
+    val beforeLabel: String = "",
+    val afterLabel: String = "",
+    val oldPath: String = "",
+    val newPath: String = "",
+    val willChange: Boolean = false,
+    val skippedReason: String? = null,
+)
+
+@Immutable
+data class TagFilenameNormPreview(
+    val albumId: String = "",
+    val direction: String = "tags_to_filename",
+    val template: String = "{track:02} {title}",
+    val totalTracks: Int = 0,
+    val changedCount: Int = 0,
+    val skippedCount: Int = 0,
+    val conflictCount: Int = 0,
+    val items: List<TagFilenameNormItem> = emptyList(),
+)
+
+@Immutable
 data class CoverManagerUiState(
     val open: Boolean = false,
     val album: LocalAlbum? = null,
     val targetTrack: LocalTrack? = null,
     val searching: Boolean = false,
     val applying: Boolean = false,
+    val normLoading: Boolean = false,
+    val normPreview: TagFilenameNormPreview? = null,
     val query: String = "",
     val candidates: List<OnlineCoverCandidate> = emptyList(),
     val error: String? = null,
@@ -2187,6 +2245,9 @@ object DapJson {
             sourceType = obj.optString("sourceType", "folder"),
             resTier = obj.optString("resTier", ""),
             container = obj.optString("container", ""),
+            composer = obj.optString("composer", ""),
+            label = obj.optString("label", ""),
+            catalogNo = obj.optString("catalogNo", ""),
             lastPlayedAt = obj.optLong("lastPlayedAt", 0L),
         )
     }
@@ -2907,6 +2968,7 @@ object DapJson {
         sizeBytes = obj.optLong("sizeBytes", 0L),
         isFavorite = obj.optBoolean("isFavorite", false),
         streamUrl = obj.optString("streamUrl", ""),
+        coverUrl = obj.optStringOrNull("coverUrl"),
     )
 
     fun parsePcRemotePlaylist(obj: JSONObject): PcRemotePlaylist {
@@ -2921,6 +2983,39 @@ object DapJson {
             name = obj.optString("name", "未命名歌单"),
             trackCount = obj.optInt("trackCount", tracks.size),
             tracks = tracks,
+        )
+    }
+
+    fun parsePcRemoteNowPlaying(obj: JSONObject): PcRemoteNowPlaying {
+        val currentTrack = obj.optJSONObject("currentTrack")?.let(::parsePcRemoteTrack)
+        val queueArr = obj.optJSONArray("queue")
+        val queue = if (queueArr != null) {
+            (0 until queueArr.length()).mapNotNull { queueArr.optJSONObject(it)?.let(::parsePcRemoteTrack) }
+        } else {
+            emptyList()
+        }
+        val rawDur = obj.optDouble("durationSecs", 0.0)
+        val dur = if (rawDur > 0.0) rawDur else (currentTrack?.durationSecs ?: 0.0)
+        return PcRemoteNowPlaying(
+            ok = obj.optBoolean("ok", true),
+            isPlaying = obj.optBoolean("isPlaying", false),
+            positionSecs = obj.optDouble("positionSecs", 0.0).coerceAtLeast(0.0),
+            durationSecs = dur.coerceAtLeast(0.0),
+            loopMode = obj.optString("loopMode", "list").ifBlank { "list" },
+            queueIndex = obj.optInt("queueIndex", 0).coerceAtLeast(0),
+            deviceName = obj.optString("deviceName", ""),
+            outputDevice = obj.optString("outputDevice", ""),
+            bitPerfect = obj.optBoolean("bitPerfect", true),
+            signalSummary = obj.optString("signalSummary", ""),
+            coverUrl = obj.optStringOrNull("coverUrl"),
+            volumeScalar = if (obj.has("volumeScalar") && !obj.isNull("volumeScalar")) {
+                obj.optDouble("volumeScalar", 1.0)
+            } else {
+                null
+            },
+            volumeLockedBitPerfect = obj.optBoolean("volumeLockedBitPerfect", true),
+            currentTrack = currentTrack,
+            queue = queue,
         )
     }
 
@@ -2949,6 +3044,38 @@ object DapJson {
             trackCount = obj.optInt("trackCount", albums.sumOf { it.trackCount }),
             connecting = false,
             error = null,
+        )
+    }
+
+    fun parseTagFilenameNormPreview(obj: JSONObject): TagFilenameNormPreview {
+        val arr = obj.optJSONArray("items")
+        val items = if (arr != null) {
+            (0 until arr.length()).mapNotNull { idx ->
+                val it = arr.optJSONObject(idx) ?: return@mapNotNull null
+                TagFilenameNormItem(
+                    trackId = it.optString("trackId", ""),
+                    discNo = it.optInt("discNo", 1),
+                    trackNo = it.optInt("trackNo", 1),
+                    beforeLabel = it.optString("beforeLabel", ""),
+                    afterLabel = it.optString("afterLabel", ""),
+                    oldPath = it.optString("oldPath", ""),
+                    newPath = it.optString("newPath", ""),
+                    willChange = it.optBoolean("willChange", false),
+                    skippedReason = it.optStringOrNull("skippedReason"),
+                )
+            }
+        } else {
+            emptyList()
+        }
+        return TagFilenameNormPreview(
+            albumId = obj.optString("albumId", ""),
+            direction = obj.optString("direction", "tags_to_filename"),
+            template = obj.optString("template", "{track:02} {title}"),
+            totalTracks = obj.optInt("totalTracks", items.size),
+            changedCount = obj.optInt("changedCount", 0),
+            skippedCount = obj.optInt("skippedCount", 0),
+            conflictCount = obj.optInt("conflictCount", 0),
+            items = items,
         )
     }
 

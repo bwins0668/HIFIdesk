@@ -431,6 +431,12 @@ pub struct EnrichedLocalAlbum {
     pub source_type: String,
     pub res_tier: String,
     pub container: String,
+    #[serde(default)]
+    pub composer: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub catalog_no: String,
 }
 
 /// Lightweight owned-album digest for fast online catalog ownership & upgrade badge matching.
@@ -1754,6 +1760,7 @@ mod tests {
             source_type: "sacd_iso".to_string(),
             res_tier: "sacd_iso".to_string(),
             container: "sacd_dst".to_string(),
+            ..Default::default()
         };
         let val = serde_json::to_value(&enriched).unwrap();
         assert_eq!(val["id"], "alb-v4");

@@ -34,9 +34,17 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.LinkOff
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Repeat
+import androidx.compose.material.icons.rounded.RepeatOne
+import androidx.compose.material.icons.rounded.SettingsRemote
+import androidx.compose.material.icons.rounded.Shuffle
+import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.CircularProgressIndicator
@@ -45,11 +53,14 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -57,7 +68,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -67,10 +77,12 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
 import net.cnhifi.hiresdap.state.AppViewModel
 import net.cnhifi.hiresdap.state.PcDiscoveredHost
 import net.cnhifi.hiresdap.state.PcLibraryUiState
 import net.cnhifi.hiresdap.state.PcRemoteAlbum
+import net.cnhifi.hiresdap.state.PcRemoteNowPlaying
 import net.cnhifi.hiresdap.state.PcRemotePlaylist
 import net.cnhifi.hiresdap.state.PcRemoteTrack
 import net.cnhifi.hiresdap.ui.components.AlbumThumbImage
@@ -110,9 +122,11 @@ fun PcHomeLibrarySubView(
             downloadCompleted = pcState.downloadCompletedTracks,
             downloadTotal = pcState.downloadTotalTracks,
             downloadBytes = pcState.downloadBytes,
+            remoteBusy = pcState.remoteSending,
             bottomContentPadding = bottomContentPadding,
             onBack = viewModel::closePcAlbumDetail,
             onPlayAlbum = { viewModel.playPcAlbum(selectedAlbum.id, null, 0) },
+            onPlayOnPc = { viewModel.playPcAlbumOnPc(selectedAlbum.id, null, 0) },
             onPlayTrack = { idx, tr -> viewModel.playPcAlbum(selectedAlbum.id, tr.id, idx) },
             onDownloadAlbum = { viewModel.downloadPcAlbumToLocal(selectedAlbum.id) },
         )
@@ -136,13 +150,35 @@ fun PcHomeLibrarySubView(
                 draftDeviceName = host.deviceName
                 showConnectDialog = true
             },
+            onOpenRemote = viewModel::openPcRemoteSheet,
             onSyncFavorites = viewModel::syncFavoritesWithPc,
             onSyncPlaylists = viewModel::syncPlaylistsWithPc,
+            onSyncJournal = viewModel::syncJournalWithPc,
             onHandoffFromPc = viewModel::handoffPlaybackFromPc,
             onHandoffToPc = viewModel::handoffPlaybackToPc,
             onPlayPlaylist = { plId, idx -> viewModel.playPcPlaylist(plId, idx) },
             onDisconnect = { viewModel.disconnectPcLibrary(forgetSaved = false) },
             onOpenAlbum = viewModel::openPcAlbumDetail,
+        )
+    }
+
+    if (pcState.remoteSheetOpen && pcState.connected) {
+        PcHiResRemoteSheet(
+            pcState = pcState,
+            onRefresh = { viewModel.refreshPcRemoteNowPlaying(silent = true) },
+            onTransport = { action, pos, qIdx, loop ->
+                viewModel.sendPcRemoteTransport(
+                    action = action,
+                    positionSecs = pos,
+                    queueIndex = qIdx,
+                    loopMode = loop,
+                )
+            },
+            onHandoffFromPc = {
+                viewModel.closePcRemoteSheet()
+                viewModel.handoffPlaybackFromPc()
+            },
+            onDismiss = viewModel::closePcRemoteSheet,
         )
     }
 
@@ -179,8 +215,10 @@ private fun PcLibraryOverview(
     onDiscover: () -> Unit,
     onOpenManualConnect: () -> Unit,
     onSelectDiscoveredHost: (PcDiscoveredHost) -> Unit,
+    onOpenRemote: () -> Unit,
     onSyncFavorites: () -> Unit,
     onSyncPlaylists: () -> Unit,
+    onSyncJournal: () -> Unit,
     onHandoffFromPc: () -> Unit,
     onHandoffToPc: () -> Unit,
     onPlayPlaylist: (String, Int) -> Unit,
@@ -189,7 +227,7 @@ private fun PcLibraryOverview(
 ) {
     var activeSection by rememberSaveable { mutableStateOf("albums") }
     Column(modifier = Modifier.fillMaxSize()) {
-        // Compact Connection Status Strip
+        // Compact Two-Tier Connection Status Strip (Zero Narrow-Screen Truncation)
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
@@ -208,125 +246,58 @@ private fun PcLibraryOverview(
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.weight(1f),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Icon(
-                            imageVector = if (pcState.connected) Icons.Rounded.Wifi else Icons.Rounded.Computer,
-                            contentDescription = null,
-                            tint = if (pcState.connected) DapColors.gold else DapColors.textSecondary,
-                            modifier = Modifier.size(18.dp),
+                    Icon(
+                        imageVector = if (pcState.connected) Icons.Rounded.Wifi else Icons.Rounded.Computer,
+                        contentDescription = null,
+                        tint = if (pcState.connected) DapColors.gold else DapColors.textSecondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (pcState.connected) {
+                                pcState.deviceName?.ifBlank { pcState.host } ?: "电脑家庭曲库"
+                            } else {
+                                "电脑家庭曲库"
+                            },
+                            color = DapColors.textPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = if (pcState.connected) {
-                                    pcState.deviceName?.ifBlank { pcState.host } ?: "电脑家庭曲库"
-                                } else {
-                                    "电脑家庭曲库"
-                                },
-                                color = DapColors.textPrimary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = if (pcState.connected) {
-                                    "${pcState.host}:${pcState.httpPort} · ${pcState.albums.size} 张专辑 · ${pcState.trackCount} 首"
-                                } else if (pcState.discovering) {
-                                    "正在扫描局域网电脑曲库..."
-                                } else {
-                                    "同一 Wi-Fi 下免线直连电脑无损曲库"
-                                },
-                                color = DapColors.textSecondary,
-                                fontSize = 11.sp,
-                                style = DapTypography.tabularClock.copy(fontSize = 11.sp),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                        Text(
+                            text = if (pcState.connected) {
+                                "${pcState.host}:${pcState.httpPort} · ${pcState.albums.size} 专辑 · ${pcState.trackCount} 首"
+                            } else if (pcState.discovering) {
+                                "正在扫描局域网电脑曲库..."
+                            } else {
+                                "同一 Wi-Fi 下免线直连电脑无损曲库"
+                            },
+                            color = DapColors.textSecondary,
+                            fontSize = 11.sp,
+                            style = DapTypography.tabularClock.copy(fontSize = 11.sp),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
 
                     if (pcState.connected) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Surface(
-                                onClick = onSyncFavorites,
-                                enabled = !pcState.syncingFavorites,
-                                modifier = Modifier.heightIn(min = 36.dp),
-                                shape = RoundedCornerShape(7.dp),
-                                color = DapColors.elevated,
-                                border = BorderStroke(0.75.dp, DapColors.border),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Favorite,
-                                        contentDescription = null,
-                                        tint = DapColors.gold,
-                                        modifier = Modifier.size(13.dp),
-                                    )
-                                    Text(
-                                        text = if (pcState.syncingFavorites) "同步中" else "收藏",
-                                        color = DapColors.textPrimary,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 1,
-                                    )
-                                }
-                            }
-                            Surface(
-                                onClick = onSyncPlaylists,
-                                enabled = !pcState.syncingPlaylists,
-                                modifier = Modifier.heightIn(min = 36.dp),
-                                shape = RoundedCornerShape(7.dp),
-                                color = DapColors.elevated,
-                                border = BorderStroke(0.75.dp, DapColors.border),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Rounded.PlaylistPlay,
-                                        contentDescription = null,
-                                        tint = DapColors.gold,
-                                        modifier = Modifier.size(14.dp),
-                                    )
-                                    Text(
-                                        text = if (pcState.syncingPlaylists) "同步中" else "同步歌单",
-                                        color = DapColors.textPrimary,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 1,
-                                    )
-                                }
-                            }
-                            Surface(
-                                onClick = onDisconnect,
-                                modifier = Modifier.heightIn(min = 36.dp),
-                                shape = RoundedCornerShape(7.dp),
-                                color = DapColors.elevated,
-                                border = BorderStroke(0.75.dp, DapColors.border),
-                            ) {
-                                Box(
-                                    modifier = Modifier.padding(horizontal = 8.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.LinkOff,
-                                        contentDescription = "断开连接",
-                                        tint = DapColors.textSecondary,
-                                        modifier = Modifier.size(15.dp),
-                                    )
-                                }
+                        Surface(
+                            onClick = onDisconnect,
+                            modifier = Modifier.size(38.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            color = DapColors.elevated,
+                            border = BorderStroke(0.75.dp, DapColors.border),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.LinkOff,
+                                    contentDescription = "断开连接",
+                                    tint = DapColors.textSecondary,
+                                    modifier = Modifier.size(16.dp),
+                                )
                             }
                         }
                     } else {
@@ -381,7 +352,47 @@ private fun PcLibraryOverview(
                 }
 
                 if (pcState.connected) {
+                    // Row 2: 4 Compact Tool Pills (Remote / Favorites / Playlists / Journal)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        PcCompactActionPill(
+                            label = "无线遥控",
+                            icon = Icons.Rounded.SettingsRemote,
+                            accent = true,
+                            enabled = true,
+                            onClick = onOpenRemote,
+                            modifier = Modifier.weight(1f),
+                        )
+                        PcCompactActionPill(
+                            label = if (pcState.syncingFavorites) "同步中" else "收藏同步",
+                            icon = Icons.Rounded.Favorite,
+                            accent = false,
+                            enabled = !pcState.syncingFavorites,
+                            onClick = onSyncFavorites,
+                            modifier = Modifier.weight(1f),
+                        )
+                        PcCompactActionPill(
+                            label = if (pcState.syncingPlaylists) "同步中" else "歌单同步",
+                            icon = Icons.AutoMirrored.Rounded.PlaylistPlay,
+                            accent = false,
+                            enabled = !pcState.syncingPlaylists,
+                            onClick = onSyncPlaylists,
+                            modifier = Modifier.weight(1f),
+                        )
+                        PcCompactActionPill(
+                            label = if (pcState.syncingJournal) "同步中" else "典藏日志",
+                            icon = Icons.Rounded.History,
+                            accent = false,
+                            enabled = !pcState.syncingJournal,
+                            onClick = onSyncJournal,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
                     HorizontalDivider(thickness = 0.5.dp, color = DapColors.borderSubtle)
+                    // Row 3: Dual Handoff Buttons
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -711,6 +722,49 @@ private fun PcLibraryOverview(
 }
 
 @Composable
+private fun PcCompactActionPill(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    accent: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier.heightIn(min = 36.dp),
+        shape = RoundedCornerShape(7.dp),
+        color = if (accent) DapColors.goldMuted else DapColors.elevated,
+        border = BorderStroke(
+            0.75.dp,
+            if (accent) DapColors.gold.copy(alpha = 0.5f) else DapColors.border,
+        ),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = DapColors.gold,
+                modifier = Modifier.size(13.dp),
+            )
+            Text(
+                text = label,
+                color = if (accent) DapColors.gold else DapColors.textPrimary,
+                fontSize = 11.sp,
+                fontWeight = if (accent) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
 private fun PcRemotePlaylistCard(
     playlist: PcRemotePlaylist,
     onPlay: () -> Unit,
@@ -782,9 +836,11 @@ private fun PcAlbumDetailView(
     downloadCompleted: Int,
     downloadTotal: Int,
     downloadBytes: Long,
+    remoteBusy: Boolean,
     bottomContentPadding: Dp,
     onBack: () -> Unit,
     onPlayAlbum: () -> Unit,
+    onPlayOnPc: () -> Unit,
     onPlayTrack: (Int, PcRemoteTrack) -> Unit,
     onDownloadAlbum: () -> Unit,
 ) {
@@ -898,7 +954,7 @@ private fun PcAlbumDetailView(
                             color = DapColors.gold,
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 12.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.Center,
                             ) {
@@ -914,44 +970,77 @@ private fun PcAlbumDetailView(
                                     color = DapColors.onGold,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
                                 )
                             }
                         }
 
                         Surface(
-                            onClick = onDownloadAlbum,
-                            enabled = tracks.isNotEmpty() && !downloading,
+                            onClick = onPlayOnPc,
+                            enabled = tracks.isNotEmpty() && !remoteBusy,
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 44.dp),
                             shape = RoundedCornerShape(9.dp),
-                            color = DapColors.elevated,
-                            border = BorderStroke(0.75.dp, DapColors.border),
+                            color = DapColors.goldMuted,
+                            border = BorderStroke(0.75.dp, DapColors.gold.copy(alpha = 0.5f)),
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 12.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.Center,
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Download,
+                                    imageVector = Icons.Rounded.SettingsRemote,
                                     contentDescription = null,
                                     tint = DapColors.gold,
                                     modifier = Modifier.size(16.dp),
                                 )
-                                Spacer(Modifier.width(5.dp))
+                                Spacer(Modifier.width(4.dp))
                                 Text(
-                                    text = if (downloading) {
-                                        "缓存中 $downloadCompleted/$downloadTotal"
-                                    } else {
-                                        "下载至本机"
-                                    },
-                                    color = DapColors.textPrimary,
+                                    text = "在电脑端播放",
+                                    color = DapColors.gold,
                                     fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium,
+                                    fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                 )
                             }
+                        }
+                    }
+
+                    Surface(
+                        onClick = onDownloadAlbum,
+                        enabled = tracks.isNotEmpty() && !downloading,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 40.dp),
+                        shape = RoundedCornerShape(9.dp),
+                        color = DapColors.elevated,
+                        border = BorderStroke(0.75.dp, DapColors.border),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Download,
+                                contentDescription = null,
+                                tint = DapColors.gold,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = if (downloading) {
+                                    "离线缓存中 $downloadCompleted/$downloadTotal"
+                                } else {
+                                    "下载整专至本机"
+                                },
+                                color = DapColors.textPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                            )
                         }
                     }
 
@@ -1092,6 +1181,427 @@ private fun buildPcTrackSpec(tr: PcRemoteTrack): String {
         parts += "${tr.bitDepth}-bit / $khz"
     }
     return parts.joinToString(" · ")
+}
+
+@Composable
+private fun PcHiResRemoteSheet(
+    pcState: PcLibraryUiState,
+    onRefresh: () -> Unit,
+    onTransport: (action: String, positionSecs: Double?, queueIndex: Int?, loopMode: String?) -> Unit,
+    onHandoffFromPc: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    // Poll PC playback every 1.5s strictly while this sheet is visible; cancelled on dismiss.
+    LaunchedEffect(pcState.connected) {
+        while (pcState.connected) {
+            delay(1500L)
+            onRefresh()
+        }
+    }
+
+    val remote: PcRemoteNowPlaying? = pcState.remoteNowPlaying
+    val current = remote?.currentTrack
+    val duration = (remote?.durationSecs ?: 0.0).coerceAtLeast(0.0)
+    var dragging by remember { mutableStateOf(false) }
+    var dragPos by remember { mutableFloatStateOf(0f) }
+    val displayPos = if (dragging) dragPos.toDouble() else (remote?.positionSecs ?: 0.0)
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.94f)
+                .heightIn(max = 580.dp),
+            shape = RoundedCornerShape(14.dp),
+            color = DapColors.surface,
+            border = BorderStroke(1.dp, DapColors.border),
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                // Header
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "遥控电脑播放",
+                            color = DapColors.textPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = remote?.deviceName?.ifBlank { pcState.deviceName }
+                                ?: pcState.deviceName
+                                ?: pcState.host.orEmpty(),
+                            color = DapColors.textSecondary,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onRefresh),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "刷新",
+                                tint = DapColors.textSecondary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onDismiss),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "关闭",
+                                tint = DapColors.textSecondary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(thickness = 0.5.dp, color = DapColors.borderSubtle)
+
+                if (pcState.remoteLoading && remote == null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(140.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(24.dp),
+                            color = DapColors.gold,
+                            strokeWidth = 2.dp,
+                        )
+                    }
+                } else if (current == null) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "电脑端当前未在播放",
+                            color = DapColors.textPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = pcState.remoteError ?: "可在电脑专辑详情点击「在电脑端播放」远程起播",
+                            color = DapColors.textSecondary,
+                            fontSize = 11.sp,
+                        )
+                    }
+                } else {
+                    // Now Playing Card
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        AlbumThumbImage(
+                            pathOrUrl = remote.coverUrl ?: current.coverUrl,
+                            sizeDp = 72.dp,
+                            cornerRadius = 8.dp,
+                            contentDescription = current.title,
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Text(
+                                text = current.title.ifBlank { current.fileName },
+                                color = DapColors.textPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = listOf(current.artist, current.album)
+                                    .filter { it.isNotBlank() }
+                                    .joinToString(" · ")
+                                    .ifBlank { "未知音乐家" },
+                                color = DapColors.textSecondary,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val specLine = remote.signalSummary.ifBlank { buildPcTrackSpec(current) }
+                            if (specLine.isNotBlank()) {
+                                Text(
+                                    text = specLine,
+                                    color = if (remote.bitPerfect) DapColors.gold else DapColors.textSecondary,
+                                    fontSize = 11.sp,
+                                    style = DapTypography.tabularSpec.copy(fontSize = 11.sp),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            val outputText = buildString {
+                                if (remote.outputDevice.isNotBlank()) {
+                                    append(remote.outputDevice)
+                                    append(" · ")
+                                }
+                                append(if (remote.volumeLockedBitPerfect) "0.0 dB 直通锁定" else "硬件音量")
+                            }
+                            Text(
+                                text = outputText,
+                                color = DapColors.textMuted,
+                                fontSize = 11.sp,
+                                style = DapTypography.tabularClock.copy(fontSize = 11.sp),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    // Progress Scrubber
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Slider(
+                            value = if (duration > 0.0) {
+                                (displayPos / duration).toFloat().coerceIn(0f, 1f)
+                            } else {
+                                0f
+                            },
+                            onValueChange = { frac ->
+                                dragging = true
+                                dragPos = (frac * duration.toFloat()).coerceIn(0f, duration.toFloat())
+                            },
+                            onValueChangeFinished = {
+                                val target = dragPos.toDouble()
+                                dragging = false
+                                onTransport("seek", target, null, null)
+                            },
+                            enabled = duration > 0.5 && !pcState.remoteSending,
+                            colors = SliderDefaults.colors(
+                                thumbColor = DapColors.gold,
+                                activeTrackColor = DapColors.gold,
+                                inactiveTrackColor = DapColors.elevated,
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = formatDurationClock(displayPos),
+                                color = DapColors.textSecondary,
+                                fontSize = 11.sp,
+                                style = DapTypography.tabularClock.copy(fontSize = 11.sp),
+                            )
+                            Text(
+                                text = formatDurationClock(duration),
+                                color = DapColors.textMuted,
+                                fontSize = 11.sp,
+                                style = DapTypography.tabularClock.copy(fontSize = 11.sp),
+                            )
+                        }
+                    }
+
+                    // Transport Controls
+                    val nextLoop = when (remote.loopMode.lowercase(Locale.US)) {
+                        "single", "one" -> "shuffle"
+                        "shuffle" -> "list"
+                        else -> "single"
+                    }
+                    val loopIcon = when (remote.loopMode.lowercase(Locale.US)) {
+                        "single", "one" -> Icons.Rounded.RepeatOne
+                        "shuffle" -> Icons.Rounded.Shuffle
+                        else -> Icons.Rounded.Repeat
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(enabled = !pcState.remoteSending) {
+                                    onTransport("setLoopMode", null, null, nextLoop)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = loopIcon,
+                                contentDescription = "循环模式",
+                                tint = DapColors.textSecondary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(enabled = !pcState.remoteSending) {
+                                    onTransport("prev", null, null, null)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SkipPrevious,
+                                contentDescription = "上一曲",
+                                tint = DapColors.textPrimary,
+                                modifier = Modifier.size(24.dp),
+                            )
+                        }
+                        Surface(
+                            onClick = {
+                                onTransport(if (remote.isPlaying) "pause" else "play", null, null, null)
+                            },
+                            enabled = !pcState.remoteSending,
+                            modifier = Modifier.size(50.dp),
+                            shape = RoundedCornerShape(25.dp),
+                            color = DapColors.gold,
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = if (remote.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                    contentDescription = if (remote.isPlaying) "暂停" else "播放",
+                                    tint = DapColors.onGold,
+                                    modifier = Modifier.size(26.dp),
+                                )
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(enabled = !pcState.remoteSending) {
+                                    onTransport("next", null, null, null)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SkipNext,
+                                contentDescription = "下一曲",
+                                tint = DapColors.textPrimary,
+                                modifier = Modifier.size(24.dp),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(enabled = !pcState.handoffBusy) { onHandoffFromPc() },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SwapHoriz,
+                                contentDescription = "拉回本机播放",
+                                tint = DapColors.gold,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+
+                    if (remote.queue.isNotEmpty()) {
+                        HorizontalDivider(thickness = 0.5.dp, color = DapColors.borderSubtle)
+                        Text(
+                            text = "电脑播放队列 (${remote.queue.size})",
+                            color = DapColors.textSecondary,
+                            fontSize = 11.sp,
+                            style = DapTypography.tabularClock.copy(fontSize = 11.sp),
+                        )
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 180.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            itemsIndexed(
+                                items = remote.queue,
+                                key = { idx, tr -> "pc_rem_q_${tr.id}_$idx" },
+                            ) { idx, tr ->
+                                val active = idx == remote.queueIndex
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 40.dp)
+                                        .clip(RoundedCornerShape(7.dp))
+                                        .background(if (active) DapColors.goldMuted else DapColors.surface)
+                                        .clickable(enabled = !pcState.remoteSending) {
+                                            onTransport("playQueueIndex", null, idx, null)
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = String.format(Locale.US, "%02d", idx + 1),
+                                        color = if (active) DapColors.gold else DapColors.textMuted,
+                                        fontSize = 11.sp,
+                                        style = DapTypography.tabularClock.copy(fontSize = 11.sp),
+                                        modifier = Modifier.width(22.dp),
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = tr.title.ifBlank { tr.fileName },
+                                            color = if (active) DapColors.gold else DapColors.textPrimary,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (tr.artist.isNotBlank()) {
+                                            Text(
+                                                text = tr.artist,
+                                                color = DapColors.textSecondary,
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    if (tr.durationSecs > 0.0) {
+                                        Text(
+                                            text = formatDurationClock(tr.durationSecs),
+                                            color = DapColors.textMuted,
+                                            fontSize = 11.sp,
+                                            style = DapTypography.tabularClock.copy(fontSize = 11.sp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!pcState.remoteError.isNullOrBlank()) {
+                    Text(
+                        text = pcState.remoteError,
+                        color = DapColors.amber,
+                        fontSize = 11.sp,
+                    )
+                }
+            }
+        }
+    }
 }
 
 @Composable

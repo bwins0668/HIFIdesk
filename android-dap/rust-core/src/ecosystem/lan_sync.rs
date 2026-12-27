@@ -47,8 +47,9 @@ pub const DISCOVER_PROBE_MAGIC: &str = "HIRESDESK_DISCOVER_V1";
 /// Unauthenticated UDP discovery reply magic returned by Android DAP (NEVER contains `pairingPin`).
 pub const DISCOVER_REPLY_MAGIC: &str = "HIRESDESK_DAP_V1";
 
-/// Wireless Direct protocol version (`v5` adds `/api/playlists`, `/api/now-playing`, `/api/handoff`, `/api/pause`).
-pub const LAN_PROTOCOL_VERSION: u32 = 5;
+/// Wireless Direct protocol version (`v6` adds `/api/transport`, `/api/playback/pause`, enriched
+/// `/api/now-playing`, uncompressed SACD ISO virtual `.dsf` streaming, and `/api/journal/sync`).
+pub const LAN_PROTOCOL_VERSION: u32 = 6;
 
 /// Event topic emitted whenever a remote peer hands off playback (`POST /api/handoff`).
 pub const PLAYBACK_HANDOFF_RECEIVED_EVENT: &str = "playback:handoff-received";
@@ -936,21 +937,56 @@ pub struct HandoffTrackWire {
     pub cover_url: Option<String>,
 }
 
-/// Live playback state snapshot served by `GET /api/now-playing` for cross-device HiRes Handoff.
+/// Live playback state snapshot served by `GET /api/now-playing` for cross-device HiRes Handoff & Remote.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NowPlayingWireSnapshot {
     pub ok: bool,
     pub is_playing: bool,
     pub position_secs: f64,
+    #[serde(default, alias = "duration_secs")]
+    pub duration_secs: f64,
     pub loop_mode: String,
-    #[serde(default)]
+    #[serde(default, alias = "queue_index")]
     pub queue_index: usize,
-    #[serde(default)]
+    #[serde(default, alias = "device_name")]
     pub device_name: String,
+    #[serde(default, alias = "output_device")]
+    pub output_device: String,
+    #[serde(default, alias = "bit_perfect")]
+    pub bit_perfect: bool,
+    #[serde(default, alias = "signal_summary")]
+    pub signal_summary: String,
+    #[serde(default, alias = "cover_url")]
+    pub cover_url: Option<String>,
+    #[serde(default, alias = "volume_scalar")]
+    pub volume_scalar: Option<f64>,
+    #[serde(default, alias = "volume_locked_bit_perfect")]
+    pub volume_locked_bit_perfect: bool,
+    #[serde(default, alias = "current_track")]
     pub current_track: Option<HandoffTrackWire>,
     #[serde(default)]
     pub queue: Vec<HandoffTrackWire>,
+}
+
+/// Remote transport control command accepted by `POST /api/transport` (v6 HiRes Remote).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanTransportCommandWire {
+    #[serde(default)]
+    pub action: String,
+    #[serde(default, alias = "position_secs")]
+    pub position_secs: Option<f64>,
+    #[serde(default, alias = "queue_index")]
+    pub queue_index: Option<usize>,
+    #[serde(default, alias = "loop_mode")]
+    pub loop_mode: Option<String>,
+    #[serde(default, alias = "album_id")]
+    pub album_id: Option<String>,
+    #[serde(default, alias = "track_id")]
+    pub track_id: Option<String>,
+    #[serde(default, alias = "start_index")]
+    pub start_index: Option<usize>,
 }
 
 /// Incoming cross-device playback handoff payload accepted by `POST /api/handoff`.
@@ -975,8 +1011,9 @@ pub struct HandoffRequestWire {
     pub queue: Vec<HandoffTrackWire>,
 }
 
-/// Playback handoff bridge injected by `AppCore` into `LanSyncServer` so `:28920` can read live
-/// playback state (`GET /api/now-playing`) and execute incoming handoffs (`POST /api/handoff`).
+/// Playback handoff & remote transport bridge injected by `AppCore` into `LanSyncServer` so `:28920`
+/// can read live playback state (`GET /api/now-playing`), execute incoming handoffs (`POST /api/handoff`),
+/// and process v6 HiRes Remote transport commands (`POST /api/transport`).
 pub trait LanHandoffBridge: Send + Sync {
     fn snapshot_now_playing(&self, target_root: &Path, device_name: &str) -> NowPlayingWireSnapshot;
     fn receive_handoff(
@@ -985,6 +1022,12 @@ pub trait LanHandoffBridge: Send + Sync {
         target_root: &Path,
     ) -> AppResult<serde_json::Value>;
     fn pause_for_handoff(&self) -> AppResult<()>;
+    fn execute_transport(
+        &self,
+        cmd: LanTransportCommandWire,
+        target_root: &Path,
+        device_name: &str,
+    ) -> AppResult<NowPlayingWireSnapshot>;
 }
 
 /// Thread-safe manager for the LAN Gigabit Wi-Fi Diff-Sync HTTP/1.1 receiver + UDP `:28921` discovery.
@@ -1852,9 +1895,63 @@ fn build_lan_album_summary_json(
     })
 }
 
+fn resolve_sacd_iso_track_no(tr: &LocalTrack) -> Option<u32> {
+    if let Some(tno) = crate::audio::sacd_iso::parse_sacd_track_uri(tr.cue_path.as_deref()) {
+        return Some(tno);
+    }
+    let is_sacd = tr.file_path.starts_with("sacd-iso://")
+        || crate::audio::scanner::extract_physical_path_from_uri_or_path(&tr.file_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("iso"));
+    if is_sacd {
+        return Some(tr.track_no.max(1));
+    }
+    None
+}
+
+fn probe_sacd_virtual_dsf_size(phys_path: &Path, track_no: u32) -> Option<u64> {
+    if !phys_path.is_file() {
+        return None;
+    }
+    crate::audio::sacd_iso::SacdVirtualDsfReader::open(phys_path, track_no)
+        .ok()
+        .map(|r| r.total_len())
+}
+
 pub(crate) fn compute_track_relative_path_for_lan(target_root: &Path, tr: &LocalTrack) -> String {
     let phys = crate::audio::scanner::extract_physical_path_from_uri_or_path(&tr.file_path);
     let rel_base = compute_relative_dir_for_lan(target_root, &phys.to_string_lossy());
+    if let Some(sacd_tno) = resolve_sacd_iso_track_no(tr) {
+        let dir = Path::new(&rel_base)
+            .parent()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        let safe_title: String = tr
+            .title
+            .chars()
+            .map(|c| match c {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+                _ => c,
+            })
+            .collect();
+        let ext = if probe_sacd_virtual_dsf_size(&phys, sacd_tno).is_some() {
+            "dsf"
+        } else {
+            "wav"
+        };
+        let synth_name = format!(
+            "{:02} {}.{}",
+            tr.track_no.max(1),
+            safe_title.trim().if_empty_or("Track"),
+            ext
+        );
+        return if dir.is_empty() {
+            synth_name
+        } else {
+            format!("{dir}/{synth_name}")
+        };
+    }
     if tr.cue_path.is_some() || tr.file_path.starts_with("sacd-iso://") {
         let dir = Path::new(&rel_base)
             .parent()
@@ -1994,6 +2091,8 @@ fn build_lan_album_detail(
         }
 
         let rel_path = compute_track_relative_path_for_lan(target_root, tr);
+        let sacd_virtual_dsf_len =
+            resolve_sacd_iso_track_no(tr).and_then(|tno| probe_sacd_virtual_dsf_size(&phys_path, tno));
         let is_virtual = tr.cue_path.is_some()
             || tr.start_secs > 0.0
             || tr.file_path.starts_with("sacd-iso://");
@@ -2001,7 +2100,11 @@ fn build_lan_album_detail(
             Path::new(&rel_path)
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("track.wav")
+                .unwrap_or(if sacd_virtual_dsf_len.is_some() {
+                    "track.dsf"
+                } else {
+                    "track.wav"
+                })
                 .to_string()
         } else {
             phys_path
@@ -2010,6 +2113,12 @@ fn build_lan_album_detail(
                 .unwrap_or(&tr.title)
                 .to_string()
         };
+        let advertised_format = if sacd_virtual_dsf_len.is_some() {
+            "DSF".to_string()
+        } else {
+            tr.format.clone()
+        };
+        let advertised_size = sacd_virtual_dsf_len.unwrap_or(fsize);
 
         track_items.push(serde_json::json!({
             "id": tr.id,
@@ -2021,12 +2130,12 @@ fn build_lan_album_detail(
             "discNo": tr.disc_no.max(1),
             "fileName": file_name,
             "relativePath": rel_path,
-            "format": tr.format,
+            "format": advertised_format,
             "sampleRate": tr.sample_rate,
-            "bitDepth": tr.bit_depth,
+            "bitDepth": if sacd_virtual_dsf_len.is_some() { 1 } else { tr.bit_depth },
             "bitrateKbps": tr.bitrate_kbps,
             "durationSecs": tr.duration_secs,
-            "sizeBytes": fsize,
+            "sizeBytes": advertised_size,
             "isFavorite": tr.is_favorite,
             "startSecs": tr.start_secs,
             "endSecs": tr.end_secs,
@@ -2304,6 +2413,94 @@ fn build_pcm_wav_header(
     hdr[36..40].copy_from_slice(b"data");
     hdr[40..44].copy_from_slice(&clamped_data.to_le_bytes());
     hdr
+}
+
+/// Stream an uncompressed 1-bit stereo SACD `.iso` track directly as a spec-compliant Sony `.dsf`
+/// (`audio/x-dsf`) with full HTTP `200 OK` / `206 Partial Content` / `416 Range Not Satisfiable`
+/// support and zero full-file RAM buffering. Returns `Ok(false)` BEFORE sending HTTP headers if
+/// the ISO uses DST compression so the caller seamlessly falls back to `stream_virtual_track_wav`.
+async fn stream_sacd_virtual_dsf_track(
+    stream: &mut TcpStream,
+    phys_path: PathBuf,
+    track_no: u32,
+    range_hdr: Option<&str>,
+) -> AppResult<bool> {
+    let open_path = phys_path.clone();
+    let reader_opt = tokio::task::spawn_blocking(move || {
+        crate::audio::sacd_iso::SacdVirtualDsfReader::open(&open_path, track_no).ok()
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("SACD 虚拟 DSF 轨道打开失败: {e}")))?;
+
+    let Some(mut dsf_reader) = reader_opt else {
+        return Ok(false);
+    };
+
+    let total_len = dsf_reader.total_len();
+    let (status_line, start, end, content_range_hdr) =
+        match parse_http_byte_range(range_hdr, total_len) {
+            ByteRangeOutcome::Unsatisfiable => {
+                write_416_range_not_satisfiable(stream, total_len).await?;
+                return Ok(true);
+            }
+            ByteRangeOutcome::Full => ("200 OK", 0u64, total_len.saturating_sub(1), String::new()),
+            ByteRangeOutcome::Partial { start, end } => (
+                "206 Partial Content",
+                start,
+                end,
+                format!("Content-Range: bytes {start}-{end}/{total_len}\r\n"),
+            ),
+        };
+
+    let send_len = if total_len == 0 {
+        0
+    } else {
+        end.saturating_sub(start).saturating_add(1)
+    };
+
+    let header = format!(
+        "HTTP/1.1 {status_line}\r\n\
+         Content-Type: audio/x-dsf\r\n\
+         Content-Length: {send_len}\r\n\
+         Accept-Ranges: bytes\r\n\
+         {content_range_hdr}\
+         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Expose-Headers: Accept-Ranges, Content-Range, Content-Length\r\n\
+         Connection: close\r\n\r\n"
+    );
+    write_all_with_timeout(stream, header.as_bytes()).await?;
+
+    if send_len > 0 {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+        let producer = tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Seek};
+            if start > 0 && dsf_reader.seek(SeekFrom::Start(start)).is_err() {
+                return;
+            }
+            let mut left = send_len;
+            let mut buf = vec![0u8; STREAM_BUF_BYTES];
+            while left > 0 {
+                let want = (left as usize).min(buf.len());
+                match dsf_reader.read(&mut buf[..want]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                        left = left.saturating_sub(n as u64);
+                    }
+                }
+            }
+        });
+
+        while let Some(chunk) = rx.recv().await {
+            write_all_with_timeout(stream, &chunk).await?;
+        }
+        let _ = producer.await;
+    }
+
+    stream.flush().await?;
+    Ok(true)
 }
 
 async fn stream_virtual_track_wav(
@@ -3046,11 +3243,20 @@ fn build_lan_playlists_catalog(db: &Database, target_root: &Path) -> AppResult<V
             }
             let phys = crate::audio::scanner::extract_physical_path_from_uri_or_path(&tr.file_path);
             let phys_str = phys.to_string_lossy().into_owned();
-            let fsize = probe_sizes
-                .get(&phys_str)
-                .map(|(sz, _, _)| *sz)
-                .or_else(|| std::fs::metadata(&phys).ok().map(|m| m.len()))
-                .unwrap_or(0);
+            let sacd_virtual_dsf_len =
+                resolve_sacd_iso_track_no(tr).and_then(|tno| probe_sacd_virtual_dsf_size(&phys, tno));
+            let fsize = sacd_virtual_dsf_len.unwrap_or_else(|| {
+                probe_sizes
+                    .get(&phys_str)
+                    .map(|(sz, _, _)| *sz)
+                    .or_else(|| std::fs::metadata(&phys).ok().map(|m| m.len()))
+                    .unwrap_or(0)
+            });
+            let advertised_format = if sacd_virtual_dsf_len.is_some() {
+                "DSF".to_string()
+            } else {
+                tr.format.clone()
+            };
             let file_name = Path::new(&rel)
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -3070,9 +3276,9 @@ fn build_lan_playlists_catalog(db: &Database, target_root: &Path) -> AppResult<V
                 "discNo": tr.disc_no.max(1),
                 "relativePath": rel,
                 "fileName": file_name,
-                "format": tr.format,
+                "format": advertised_format,
                 "sampleRate": tr.sample_rate,
-                "bitDepth": tr.bit_depth,
+                "bitDepth": if sacd_virtual_dsf_len.is_some() { 1 } else { tr.bit_depth },
                 "durationSecs": tr.duration_secs,
                 "sizeBytes": fsize,
                 "streamUrl": format!("/api/stream?trackId={}", urlencoding::encode(&tr.id)),
@@ -3391,8 +3597,24 @@ async fn handle_http_connection(
                 || track.start_secs > 0.0
                 || track.file_path.starts_with("sacd-iso://");
             if is_virtual && !raw_mode {
-                stream_virtual_track_wav(reader.get_mut(), track, head.range_header.as_deref())
+                let mut streamed_dsf = false;
+                if let Some(sacd_tno) = resolve_sacd_iso_track_no(&track) {
+                    streamed_dsf = stream_sacd_virtual_dsf_track(
+                        reader.get_mut(),
+                        phys_path.clone(),
+                        sacd_tno,
+                        head.range_header.as_deref(),
+                    )
                     .await?;
+                }
+                if !streamed_dsf {
+                    stream_virtual_track_wav(
+                        reader.get_mut(),
+                        track,
+                        head.range_header.as_deref(),
+                    )
+                    .await?;
+                }
             } else {
                 stream_physical_audio_file(
                     reader.get_mut(),
@@ -3401,6 +3623,74 @@ async fn handle_http_connection(
                 )
                 .await?;
             }
+        }
+
+        ("POST", "/api/journal/sync") => {
+            let dev_name = {
+                let mut m = metrics.lock().unwrap_or_else(|p| p.into_inner());
+                m.last_client_ip = Some(peer_ip.clone());
+                m.device_name.clone()
+            };
+            let Some(db_for_journal) = db_opt.clone() else {
+                write_error_response(
+                    reader.get_mut(),
+                    "503 Service Unavailable",
+                    "DB_UNAVAILABLE",
+                    "本地曲库数据库尚未就绪，无法同步典藏日志",
+                )
+                .await?;
+                return Ok(());
+            };
+            let body_bytes = read_bounded_body(&mut reader, &head, MAX_DIFF_BODY_BYTES).await?;
+            let incoming: crate::ecosystem::journal_sync::ListeningJournalBundle =
+                if body_bytes.is_empty() {
+                    crate::ecosystem::journal_sync::ListeningJournalBundle {
+                        format_version: crate::ecosystem::journal_sync::JOURNAL_FORMAT_VERSION,
+                        ..Default::default()
+                    }
+                } else {
+                    match serde_json::from_slice(&body_bytes) {
+                        Ok(b) => b,
+                        Err(_) => {
+                            write_error_response(
+                                reader.get_mut(),
+                                "400 Bad Request",
+                                "PARSE",
+                                "无效的 /api/journal/sync JSON 请求体",
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                    }
+                };
+            let (summary, merged_bundle) = tokio::task::spawn_blocking(move || {
+                let summary =
+                    crate::ecosystem::journal_sync::merge_listening_journal(&db_for_journal, &incoming)?;
+                let bundle =
+                    crate::ecosystem::journal_sync::export_listening_journal(&db_for_journal, &dev_name)?;
+                Ok::<_, AppError>((summary, bundle))
+            })
+            .await
+            .map_err(|e| AppError::Internal(format!("合并跨端典藏日志失败: {e}")))??;
+
+            emit_event(
+                sink.as_ref(),
+                crate::ecosystem::journal_sync::LIBRARY_JOURNAL_SYNCED_EVENT,
+                &serde_json::json!({
+                    "summary": summary,
+                    "clientIp": peer_ip,
+                }),
+            );
+            write_json_response(
+                reader.get_mut(),
+                "200 OK",
+                &serde_json::json!({
+                    "ok": true,
+                    "summary": summary,
+                    "bundle": merged_bundle,
+                }),
+            )
+            .await?;
         }
 
         ("POST", "/api/favorites/sync") => {
@@ -3501,9 +3791,16 @@ async fn handle_http_connection(
                     ok: true,
                     is_playing: false,
                     position_secs: 0.0,
+                    duration_secs: 0.0,
                     loop_mode: "list".to_string(),
                     queue_index: 0,
                     device_name: dev_name,
+                    output_device: String::new(),
+                    bit_perfect: true,
+                    signal_summary: String::new(),
+                    cover_url: None,
+                    volume_scalar: Some(1.0),
+                    volume_locked_bit_perfect: true,
                     current_track: None,
                     queue: Vec::new(),
                 }
@@ -3558,7 +3855,7 @@ async fn handle_http_connection(
             }
         }
 
-        ("POST", "/api/pause") => {
+        ("POST", "/api/pause") | ("POST", "/api/playback/pause") => {
             if let Some(hb) = handoff_opt.clone() {
                 let _ = tokio::task::spawn_blocking(move || hb.pause_for_handoff()).await;
             }
@@ -3568,6 +3865,56 @@ async fn handle_http_connection(
                 &serde_json::json!({ "ok": true }),
             )
             .await?;
+        }
+
+        ("POST", "/api/transport") => {
+            let dev_name = {
+                let mut m = metrics.lock().unwrap_or_else(|p| p.into_inner());
+                m.last_client_ip = Some(peer_ip.clone());
+                m.device_name.clone()
+            };
+            let Some(hb) = handoff_opt.clone() else {
+                write_error_response(
+                    reader.get_mut(),
+                    "503 Service Unavailable",
+                    "TRANSPORT_UNAVAILABLE",
+                    "播放引擎尚未挂载远程遥控通道",
+                )
+                .await?;
+                return Ok(());
+            };
+            let body_bytes = read_bounded_body(&mut reader, &head, MAX_DIFF_BODY_BYTES).await?;
+            let cmd: LanTransportCommandWire = match serde_json::from_slice(&body_bytes) {
+                Ok(c) => c,
+                Err(_) => {
+                    write_error_response(
+                        reader.get_mut(),
+                        "400 Bad Request",
+                        "PARSE",
+                        "无效的 /api/transport JSON 请求体",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+            let root_clone = Arc::clone(&target_root);
+            let res = tokio::task::spawn_blocking(move || {
+                hb.execute_transport(cmd, &root_clone, &dev_name)
+            })
+            .await
+            .map_err(|e| AppError::Internal(format!("执行远程播放控制失败: {e}")))?;
+            match res {
+                Ok(snap) => write_json_response(reader.get_mut(), "200 OK", &snap).await?,
+                Err(err) => {
+                    write_error_response(
+                        reader.get_mut(),
+                        "400 Bad Request",
+                        err.code(),
+                        &err.to_string(),
+                    )
+                    .await?;
+                }
+            }
         }
 
         ("POST", "/api/playlists/sync") => {

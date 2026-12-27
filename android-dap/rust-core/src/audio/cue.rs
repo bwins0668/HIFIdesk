@@ -28,6 +28,7 @@ pub struct CueTrack {
     pub disc_no: u32,
     pub title: String,
     pub performer: Option<String>,
+    pub composer: Option<String>,
     pub declared_file: String,
     pub audio_file: PathBuf,
     pub index00_secs: Option<f64>,
@@ -52,6 +53,9 @@ pub struct CueSheet {
     pub album_performer: Option<String>,
     pub genre: Option<String>,
     pub date: Option<String>,
+    pub catalog: Option<String>,
+    pub composer: Option<String>,
+    pub label: Option<String>,
     pub disc_no: u32,
     pub referenced_files: Vec<PathBuf>,
     pub tracks: Vec<CueTrack>,
@@ -184,6 +188,9 @@ pub fn parse_cue_str(content: &str, cue_path: &Path, cue_dir: &Path) -> AppResul
     let mut album_performer: Option<String> = None;
     let mut genre: Option<String> = None;
     let mut date: Option<String> = None;
+    let mut catalog: Option<String> = None;
+    let mut album_composer: Option<String> = None;
+    let mut label: Option<String> = None;
     let mut disc_no: u32 = 1;
 
     let mut current_declared_file: Option<String> = None;
@@ -219,6 +226,7 @@ pub fn parse_cue_str(content: &str, cue_path: &Path, cue_dir: &Path) -> AppResul
         track_no: u32,
         title: Option<String>,
         performer: Option<String>,
+        composer: Option<String>,
         declared_file: String,
         audio_file: PathBuf,
         index00_frames_75: Option<u64>,
@@ -250,6 +258,23 @@ pub fn parse_cue_str(content: &str, cue_path: &Path, cue_dir: &Path) -> AppResul
                 match rem_key.to_ascii_uppercase().as_str() {
                     "GENRE" => genre = Some(val),
                     "DATE" => date = Some(val),
+                    "COMPOSER" => {
+                        if let Some(track) = current_track.as_mut() {
+                            track.composer = Some(val);
+                        } else if album_composer.is_none() {
+                            album_composer = Some(val);
+                        }
+                    }
+                    "LABEL" | "PUBLISHER" | "ORGANIZATION" => {
+                        if label.is_none() {
+                            label = Some(val);
+                        }
+                    }
+                    "CATALOG" | "CATALOGNUMBER" | "CATALOG_NO" => {
+                        if catalog.is_none() {
+                            catalog = Some(val);
+                        }
+                    }
                     "DISCNUMBER" | "DISC" => {
                         if let Ok(n) = val.parse::<u32>() {
                             if n > 0 {
@@ -258,6 +283,24 @@ pub fn parse_cue_str(content: &str, cue_path: &Path, cue_dir: &Path) -> AppResul
                         }
                     }
                     _ => {}
+                }
+            }
+            "CATALOG" => {
+                let val = unquote(rest);
+                if !val.is_empty() && catalog.is_none() {
+                    catalog = Some(val);
+                }
+            }
+            "SONGWRITER" => {
+                let val = unquote(rest);
+                if !val.is_empty() {
+                    if let Some(track) = current_track.as_mut() {
+                        if track.composer.is_none() {
+                            track.composer = Some(val);
+                        }
+                    } else if album_composer.is_none() {
+                        album_composer = Some(val);
+                    }
                 }
             }
             "PERFORMER" => {
@@ -350,6 +393,7 @@ pub fn parse_cue_str(content: &str, cue_path: &Path, cue_dir: &Path) -> AppResul
                         track_no,
                         title: None,
                         performer: None,
+                        composer: None,
                         declared_file: declared,
                         audio_file: resolved,
                         index00_frames_75: None,
@@ -414,6 +458,7 @@ pub fn parse_cue_str(content: &str, cue_path: &Path, cue_dir: &Path) -> AppResul
             disc_no,
             title,
             performer: pt.performer.or_else(|| album_performer.clone()),
+            composer: pt.composer.or_else(|| album_composer.clone()),
             declared_file: pt.declared_file,
             audio_file: pt.audio_file,
             index00_secs,
@@ -437,6 +482,9 @@ pub fn parse_cue_str(content: &str, cue_path: &Path, cue_dir: &Path) -> AppResul
         album_performer,
         genre,
         date,
+        catalog,
+        composer: album_composer,
+        label,
         disc_no,
         referenced_files,
         tracks,

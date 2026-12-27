@@ -778,4 +778,113 @@ class V7RegressionTest {
         assertEquals(1, dffRes.tracksConverted)
         assertEquals(32, dffRes.tracks[0].bitstreamHashHex.length)
     }
+
+    @Test
+    fun v11_remote_classical_norm_journal_contracts() {
+        // 1. v6 HiRes Remote NowPlaying snapshot parsing (including volumeLockedBitPerfect = true)
+        val remote = DapJson.parsePcRemoteNowPlaying(
+            JSONObject(
+                """
+                {
+                    "ok": true,
+                    "isPlaying": true,
+                    "positionSecs": 42.5,
+                    "durationSecs": 318.0,
+                    "loopMode": "single",
+                    "queueIndex": 1,
+                    "deviceName": "HiResDesk Studio PC",
+                    "outputDevice": "WASAPI Exclusive DAC",
+                    "bitPerfect": true,
+                    "signalSummary": "DSF · 1-bit / 2.8 MHz · 硬件直通",
+                    "coverUrl": "http://192.168.1.133:28930/api/cover?albumId=a1&pin=1234",
+                    "volumeScalar": 1.0,
+                    "volumeLockedBitPerfect": true,
+                    "currentTrack": {
+                        "id": "t2",
+                        "albumId": "a1",
+                        "title": "Adagietto",
+                        "artist": "Wiener Philharmoniker",
+                        "album": "Mahler Symphony No. 5",
+                        "format": "DSF",
+                        "sampleRate": 2822400,
+                        "bitDepth": 1,
+                        "durationSecs": 318.0
+                    },
+                    "queue": [{ "id": "t1", "title": "Trauermarsch" }, { "id": "t2", "title": "Adagietto" }]
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertTrue(remote.isPlaying)
+        assertTrue(remote.bitPerfect)
+        assertTrue(remote.volumeLockedBitPerfect)
+        assertEquals(1.0, remote.volumeScalar ?: 0.0, 1e-6)
+        assertEquals("WASAPI Exclusive DAC", remote.outputDevice)
+        assertEquals("Adagietto", remote.currentTrack?.title)
+        assertEquals(2, remote.queue.size)
+
+        // 2. Classical multi-dimensional album fields (composer / label / catalogNo / releaseYear)
+        val classicalAlbum = DapJson.parseLocalAlbum(
+            JSONObject(
+                """
+                {
+                    "id": "alb-dg-1",
+                    "title": "Symphony No. 9",
+                    "artist": "Herbert von Karajan",
+                    "formatBadge": "FLAC 24/96",
+                    "sampleRate": 96000,
+                    "bitDepth": 24,
+                    "releaseYear": 1963,
+                    "composer": "Ludwig van Beethoven",
+                    "label": "Deutsche Grammophon",
+                    "catalogNo": "4790555"
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertEquals("Ludwig van Beethoven", classicalAlbum.composer)
+        assertEquals("Deutsche Grammophon", classicalAlbum.label)
+        assertEquals("4790555", classicalAlbum.catalogNo)
+        assertEquals(1963, classicalAlbum.releaseYear)
+
+        // 3. Tag <-> Filename normalization preview parsing
+        val normPreview = DapJson.parseTagFilenameNormPreview(
+            JSONObject(
+                """
+                {
+                    "albumId": "alb-dg-1",
+                    "direction": "tags_to_filename",
+                    "template": "{track:02} {title}",
+                    "totalTracks": 2,
+                    "changedCount": 1,
+                    "skippedCount": 1,
+                    "conflictCount": 0,
+                    "items": [
+                        {
+                            "trackId": "t1",
+                            "discNo": 1,
+                            "trackNo": 1,
+                            "beforeLabel": "track01.flac",
+                            "afterLabel": "01 Allegro.flac",
+                            "willChange": true
+                        },
+                        {
+                            "trackId": "t2",
+                            "discNo": 1,
+                            "trackNo": 2,
+                            "beforeLabel": "02.dff",
+                            "afterLabel": "02.dff",
+                            "willChange": false,
+                            "skippedReason": "DSDIFF (.dff) 容器不支持写回，建议先无损转为 DSF"
+                        }
+                    ]
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertEquals(1, normPreview.changedCount)
+        assertEquals(1, normPreview.skippedCount)
+        assertTrue(normPreview.items[0].willChange)
+        assertTrue(!normPreview.items[1].skippedReason.isNullOrBlank())
+    }
 }

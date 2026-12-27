@@ -370,6 +370,19 @@ fun ExclusiveSettingsScreen(
         }
     }
 
+    val importJournalLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            val copied = copyUriToCacheFile(context, uri, "import_journal.hiressnap.json")
+            if (copied != null) {
+                viewModel.importJournalSnapshot(copied.absolutePath)
+            } else {
+                viewModel.pushToast("无法读取所选 .hiressnap.json 快照文件", ToastTone.ERROR)
+            }
+        }
+    }
+
     LaunchedEffect(activeTab) {
         when (activeTab) {
             ExclusiveSettingsTab.AUDIO -> viewModel.refreshHardwareCaps()
@@ -682,6 +695,24 @@ fun ExclusiveSettingsScreen(
                             onImportClick = {
                                 runCatching {
                                     importBackupLauncher.launch(arrayOf("*/*"))
+                                }.onFailure {
+                                    viewModel.pushToast("无法打开系统文件选择器", ToastTone.ERROR)
+                                }
+                            },
+                            onExportJournalClick = {
+                                val baseDir = storageState.snapshot.defaultMusicDir
+                                    .ifBlank { settingsState.settings.defaultDownloadDir }
+                                    .ifBlank {
+                                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath
+                                    }
+                                val timestamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                                val destPath = "${baseDir.trimEnd('/')}/HiResDesk_$timestamp.hiressnap.json"
+                                lastExportedBackupPath = destPath
+                                viewModel.exportJournalSnapshot(destPath)
+                            },
+                            onImportJournalClick = {
+                                runCatching {
+                                    importJournalLauncher.launch(arrayOf("*/*"))
                                 }.onFailure {
                                     viewModel.pushToast("无法打开系统文件选择器", ToastTone.ERROR)
                                 }
@@ -3366,6 +3397,8 @@ private fun BackupBundleCard(
     onSafExportClick: () -> Unit,
     onDirectExportClick: () -> Unit,
     onImportClick: () -> Unit,
+    onExportJournalClick: () -> Unit,
+    onImportJournalClick: () -> Unit,
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -3491,6 +3524,56 @@ private fun BackupBundleCard(
                     color = DapColors.textPrimary,
                     fontSize = 12.sp,
                 )
+            }
+
+            HorizontalDivider(thickness = 0.5.dp, color = DapColors.borderSubtle)
+
+            Text(
+                text = "跨端聆听典藏快照 (.hiressnap.json · 合并收藏 / 歌单 / 播放统计 / 歌词偏移)",
+                color = DapColors.textSecondary,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onExportJournalClick,
+                    border = BorderStroke(1.dp, DapColors.gold.copy(alpha = 0.45f)),
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 42.dp),
+                ) {
+                    Text(
+                        text = "导出典藏快照",
+                        color = DapColors.gold,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onImportJournalClick,
+                    border = BorderStroke(1.dp, DapColors.border),
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 42.dp),
+                ) {
+                    Text(
+                        text = "合并典藏快照",
+                        color = DapColors.textPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                }
             }
 
             if (!lastExportedPath.isNullOrBlank()) {

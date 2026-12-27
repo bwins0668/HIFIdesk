@@ -191,6 +191,9 @@ pub struct DsfId3Tags {
     pub artist: Option<String>,
     pub album_artist: Option<String>,
     pub album: Option<String>,
+    pub composer: Option<String>,
+    pub label: Option<String>,
+    pub catalog_no: Option<String>,
     pub year: Option<i32>,
     pub track_no: Option<u32>,
     pub disc_no: Option<u32>,
@@ -204,6 +207,9 @@ pub struct AudioFileMeta {
     pub artist: Option<String>,
     pub album_artist: Option<String>,
     pub album: Option<String>,
+    pub composer: Option<String>,
+    pub label: Option<String>,
+    pub catalog_no: Option<String>,
     pub year: Option<i32>,
     pub track_no: Option<u32>,
     pub disc_no: Option<u32>,
@@ -223,6 +229,12 @@ struct CachedProbeMeta {
     #[serde(default)]
     album_artist: Option<String>,
     album: Option<String>,
+    #[serde(default)]
+    composer: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    catalog_no: Option<String>,
     #[serde(default)]
     year: Option<i32>,
     track_no: Option<u32>,
@@ -244,6 +256,9 @@ impl CachedProbeMeta {
             artist: meta.artist.clone(),
             album_artist: meta.album_artist.clone(),
             album: meta.album.clone(),
+            composer: meta.composer.clone(),
+            label: meta.label.clone(),
+            catalog_no: meta.catalog_no.clone(),
             year: meta.year,
             track_no: meta.track_no,
             disc_no: meta.disc_no,
@@ -263,6 +278,9 @@ impl CachedProbeMeta {
             artist: self.artist,
             album_artist: self.album_artist,
             album: self.album,
+            composer: self.composer,
+            label: self.label,
+            catalog_no: self.catalog_no,
             year: self.year,
             track_no: self.track_no,
             disc_no: self.disc_no,
@@ -838,10 +856,28 @@ pub fn read_dsf_id3_tags(path: &Path, extract_cover: bool) -> Option<DsfId3Tags>
         .album()
         .map(|s| sanitize_tag_text(s.as_ref()))
         .filter(|s| !s.is_empty());
+    let composer = tag
+        .get_string(&ItemKey::Composer)
+        .map(sanitize_tag_text)
+        .filter(|s| !s.is_empty());
+    let label = tag
+        .get_string(&ItemKey::Label)
+        .or_else(|| tag.get_string(&ItemKey::Publisher))
+        .map(sanitize_tag_text)
+        .filter(|s| !s.is_empty());
+    let catalog_no = tag
+        .get_string(&ItemKey::CatalogNumber)
+        .map(sanitize_tag_text)
+        .filter(|s| !s.is_empty());
     let year = tag
         .year()
         .map(|y| y as i32)
-        .filter(|&y| (1900..=2099).contains(&y));
+        .filter(|&y| (1900..=2099).contains(&y))
+        .or_else(|| {
+            tag.get_string(&ItemKey::RecordingDate)
+                .or_else(|| tag.get_string(&ItemKey::OriginalReleaseDate))
+                .and_then(|d| extract_release_year("", None, Some(d), None))
+        });
     let track_no = tag.track();
     let disc_no = tag.disk();
     let has_embedded_cover = tag.pictures().iter().any(|pic| !pic.data().is_empty());
@@ -862,6 +898,9 @@ pub fn read_dsf_id3_tags(path: &Path, extract_cover: bool) -> Option<DsfId3Tags>
         artist,
         album_artist,
         album,
+        composer,
+        label,
+        catalog_no,
         year,
         track_no,
         disc_no,
@@ -1048,13 +1087,30 @@ fn write_dsf_id3_tags(path: &Path, patch: &AudioTagPatch) -> AppResult<bool> {
             (file_len, None)
         };
 
-    let mut tag = existing_tag.unwrap_or_else(|| Tag::new(TagType::Id3v2));
-    apply_patch_to_tag(&mut tag, patch);
+    let mut id3v2_tag = existing_tag
+        .map(lofty::id3::v2::Id3v2Tag::from)
+        .unwrap_or_default();
+    if let Some(title) = patch.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        id3v2_tag.set_title(title.to_string());
+    }
+    if let Some(artist) = patch.artist.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        id3v2_tag.set_artist(artist.to_string());
+    }
+    if let Some(album) = patch.album.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        id3v2_tag.set_album(album.to_string());
+    }
+    if let Some(track_no) = patch.track_no.filter(|&n| n > 0) {
+        id3v2_tag.set_track(track_no);
+    }
+    if let Some(disc_no) = patch.disc_no.filter(|&n| n > 0) {
+        id3v2_tag.set_disk(disc_no);
+    }
 
     let mut write_opts = WriteOptions::new();
     write_opts.use_id3v23(true);
     let mut id3_bytes = Vec::new();
-    tag.dump_to(&mut id3_bytes, write_opts)
+    id3v2_tag
+        .dump_to(&mut id3_bytes, write_opts)
         .map_err(|e| AppError::Parse(format!("序列化 DSF ID3v2.3 标签失败: {e}")))?;
 
     let new_total_size = audio_end
@@ -1342,6 +1398,9 @@ pub fn probe_audio_file(path: &Path, extract_cover: bool) -> AudioFileMeta {
         artist: None,
         album_artist: None,
         album: None,
+        composer: None,
+        label: None,
+        catalog_no: None,
         year: None,
         track_no: None,
         disc_no: None,
@@ -1368,6 +1427,9 @@ pub fn probe_audio_file(path: &Path, extract_cover: bool) -> AudioFileMeta {
             meta.artist = id3.artist;
             meta.album_artist = id3.album_artist;
             meta.album = id3.album;
+            meta.composer = id3.composer;
+            meta.label = id3.label;
+            meta.catalog_no = id3.catalog_no;
             meta.year = id3.year;
             meta.track_no = id3.track_no;
             meta.disc_no = id3.disc_no;
@@ -1448,11 +1510,35 @@ pub fn probe_audio_file(path: &Path, extract_cover: bool) -> AudioFileMeta {
                         .map(|s| sanitize_tag_text(s.as_ref()))
                         .filter(|s| !s.is_empty());
                 }
+                if meta.composer.is_none() {
+                    meta.composer = tag
+                        .get_string(&ItemKey::Composer)
+                        .map(sanitize_tag_text)
+                        .filter(|s| !s.is_empty());
+                }
+                if meta.label.is_none() {
+                    meta.label = tag
+                        .get_string(&ItemKey::Label)
+                        .or_else(|| tag.get_string(&ItemKey::Publisher))
+                        .map(sanitize_tag_text)
+                        .filter(|s| !s.is_empty());
+                }
+                if meta.catalog_no.is_none() {
+                    meta.catalog_no = tag
+                        .get_string(&ItemKey::CatalogNumber)
+                        .map(sanitize_tag_text)
+                        .filter(|s| !s.is_empty());
+                }
                 if meta.year.is_none() {
                     meta.year = tag
                         .year()
                         .map(|y| y as i32)
-                        .filter(|&y| (1900..=2099).contains(&y));
+                        .filter(|&y| (1900..=2099).contains(&y))
+                        .or_else(|| {
+                            tag.get_string(&ItemKey::RecordingDate)
+                                .or_else(|| tag.get_string(&ItemKey::OriginalReleaseDate))
+                                .and_then(|d| extract_release_year("", None, Some(d), None))
+                        });
                 }
                 if meta.track_no.is_none() {
                     meta.track_no = tag.track();
@@ -3621,6 +3707,10 @@ impl LibraryService {
             let mut cue_album_performer: Option<String> = None;
             let mut cue_date: Option<String> = None;
             let mut tag_year: Option<i32> = None;
+            let mut album_composer: Option<String> = None;
+            let mut album_label: Option<String> = None;
+            let mut album_catalog_no: Option<String> = None;
+            let mut track_composers: HashMap<String, String> = HashMap::new();
             let mut used_cue = false;
             let mut per_track_sidecar_covers: HashMap<String, String> = HashMap::new();
 
@@ -3650,6 +3740,28 @@ impl LibraryService {
                 if cue_date.is_none() {
                     cue_date = sheet
                         .date
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+                if album_composer.is_none() {
+                    album_composer = sheet
+                        .composer
+                        .as_deref()
+                        .map(|s| decode_html_entities_text(s).trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
+                if album_label.is_none() {
+                    album_label = sheet
+                        .label
+                        .as_deref()
+                        .map(|s| decode_html_entities_text(s).trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
+                if album_catalog_no.is_none() {
+                    album_catalog_no = sheet
+                        .catalog
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
@@ -3689,6 +3801,20 @@ impl LibraryService {
                     if tag_year.is_none() {
                         tag_year = audio_meta.year;
                     }
+                    if album_composer.is_none() {
+                        album_composer = ct
+                            .composer
+                            .as_deref()
+                            .map(|s| decode_html_entities_text(s).trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| audio_meta.composer.clone());
+                    }
+                    if album_label.is_none() {
+                        album_label = audio_meta.label.clone();
+                    }
+                    if album_catalog_no.is_none() {
+                        album_catalog_no = audio_meta.catalog_no.clone();
+                    }
                     if inferred_album_title.is_none() {
                         inferred_album_title = audio_meta.album.clone();
                     }
@@ -3700,6 +3826,15 @@ impl LibraryService {
                         disc_no,
                         ct.track_no
                     ));
+                    if let Some(comp) = ct
+                        .composer
+                        .as_deref()
+                        .map(|s| decode_html_entities_text(s).trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| audio_meta.composer.clone())
+                    {
+                        track_composers.insert(track_id.clone(), comp);
+                    }
                     if let Some(ref sc) = cue_sidecar_cover {
                         per_track_sidecar_covers.insert(track_id.clone(), sc.clone());
                     }
@@ -3756,6 +3891,15 @@ impl LibraryService {
                 if tag_year.is_none() {
                     tag_year = audio_meta.year;
                 }
+                if album_composer.is_none() {
+                    album_composer = audio_meta.composer.clone();
+                }
+                if album_label.is_none() {
+                    album_label = audio_meta.label.clone();
+                }
+                if album_catalog_no.is_none() {
+                    album_catalog_no = audio_meta.catalog_no.clone();
+                }
                 if inferred_album_title.is_none() {
                     inferred_album_title =
                         st.clean_album_tag.clone().or_else(|| audio_meta.album.clone());
@@ -3810,6 +3954,11 @@ impl LibraryService {
                 collected_track_artists.push(artist.clone());
 
                 let track_id = stable_md5_id(&format!("{}||0", st.norm_audio_key));
+                if let Some(ref comp) = audio_meta.composer {
+                    if !comp.trim().is_empty() {
+                        track_composers.insert(track_id.clone(), comp.clone());
+                    }
+                }
                 if let Some(sidecar) = find_stem_sidecar_cover_file(&st.audio_path) {
                     per_track_sidecar_covers
                         .insert(track_id.clone(), sidecar.to_string_lossy().into_owned());
@@ -4103,6 +4252,9 @@ impl LibraryService {
                 work_key: &work_key,
                 res_tier,
                 container,
+                composer: album_composer.as_deref().unwrap_or(""),
+                label: album_label.as_deref().unwrap_or(""),
+                catalog_no: album_catalog_no.as_deref().unwrap_or(""),
                 scan_generation,
             };
 
@@ -4111,6 +4263,13 @@ impl LibraryService {
                 .map_err(AppError::Database)?;
             self.db
                 .replace_album_tracks_v3(&album_id, &tracks, &album_artist)
+                .map_err(AppError::Database)?;
+            self.db
+                .set_album_track_composers(
+                    &album_id,
+                    &track_composers,
+                    album_composer.as_deref().unwrap_or(""),
+                )
                 .map_err(AppError::Database)?;
 
             emitted_ids.insert(album_id);
@@ -4380,6 +4539,9 @@ impl LibraryService {
             work_key: &work_key,
             res_tier,
             container,
+            composer: "",
+            label: "",
+            catalog_no: info.catalog_number.trim(),
             scan_generation,
         };
 
@@ -8411,7 +8573,7 @@ fn is_dir_empty(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn stable_md5_id(input: &str) -> String {
+pub(crate) fn stable_md5_id(input: &str) -> String {
     let mut hasher = Md5::new();
     hasher.update(input.as_bytes());
     hex::encode(hasher.finalize())

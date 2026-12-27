@@ -1306,6 +1306,7 @@ fun LibraryScreen(
                                 } else {
                                     ArtistsSubView(
                                         artists = libraryState.artists,
+                                        artistDimension = libraryState.artistDimension,
                                         totalArtists = libraryState.artistsTotal,
                                         loading = libraryState.artistsLoading,
                                         hasMore = libraryState.hasMoreArtists,
@@ -1313,6 +1314,10 @@ fun LibraryScreen(
                                         activeAlphaBucket = activeArtistAlphaBucket,
                                         listState = artistsListState,
                                         bottomContentPadding = bottomContentPadding,
+                                        onSelectDimension = { dim ->
+                                            activeArtistAlphaBucket = null
+                                            viewModel.setArtistDimension(dim)
+                                        },
                                         onLoadMore = { viewModel.loadArtistsPage(reset = false) },
                                         onSelectAlphaBucket = { bucket ->
                                             activeArtistAlphaBucket = bucket
@@ -3885,6 +3890,22 @@ private fun HierarchicalAlbumDetailView(
                                 color = DapColors.textMuted,
                                 style = DapTypography.tabularClock.copy(fontSize = 11.sp),
                             )
+
+                            val classicalLine = buildList {
+                                if (album.composer.isNotBlank()) add("作曲 ${album.composer}")
+                                if (album.label.isNotBlank()) add(album.label)
+                                if (album.catalogNo.isNotBlank()) add(album.catalogNo)
+                            }.joinToString(" · ")
+                            if (classicalLine.isNotBlank()) {
+                                Text(
+                                    text = classicalLine,
+                                    color = DapColors.textSecondary,
+                                    fontSize = 11.sp,
+                                    style = DapTypography.tabularSpec.copy(fontSize = 11.sp),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
 
@@ -4675,6 +4696,7 @@ private fun AlbumDetailTrackRow(
 @Composable
 private fun ArtistsSubView(
     artists: List<LibraryArtistSummary>,
+    artistDimension: String = "artist",
     totalArtists: Int,
     loading: Boolean,
     hasMore: Boolean,
@@ -4682,6 +4704,7 @@ private fun ArtistsSubView(
     activeAlphaBucket: String?,
     listState: LazyListState,
     bottomContentPadding: Dp = 20.dp,
+    onSelectDimension: (String) -> Unit = {},
     onLoadMore: () -> Unit,
     onSelectAlphaBucket: (String) -> Unit,
     onOpenArtist: (LibraryArtistSummary) -> Unit,
@@ -4698,33 +4721,85 @@ private fun ArtistsSubView(
         if (shouldLoadNext) onLoadMore()
     }
 
-    if (artists.isEmpty() && !loading) {
-        LibraryEmptyState(
-            title = "暂无艺人索引",
-            subtitle = "扫描本地曲库后将自动聚合艺人专辑与曲目数量",
-            actionLabel = "开始增量扫描",
-            onAction = onStartScan,
+    val dims = remember {
+        listOf(
+            "artist" to "演出者",
+            "composer" to "作曲家",
+            "label" to "厂牌",
         )
-        return
     }
 
-    val localMap = remember(artists) {
-        PinyinAlphaIndexer.buildBucketFirstIndexMap(artists) { it.name }
-    }
-    val availableBuckets = remember(artistAlphaBuckets, localMap) {
-        if (artistAlphaBuckets.isNotEmpty()) artistAlphaBuckets.keys else localMap.keys
-    }
-    val currentBucket by remember(artists, listState) {
-        derivedStateOf {
-            if (artists.isEmpty()) null else PinyinAlphaIndexer.getInitialBucket(artists[listState.firstVisibleItemIndex.coerceIn(0, artists.lastIndex)].name)
+    Column(modifier = Modifier.fillMaxSize()) {
+        // 3-Segment Classical & Audiophile Dimension Switcher
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            dims.forEach { (key, label) ->
+                val active = artistDimension == key
+                Surface(
+                    onClick = { onSelectDimension(key) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 36.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (active) DapColors.goldMuted else DapColors.surface,
+                    border = BorderStroke(
+                        0.75.dp,
+                        if (active) DapColors.gold.copy(alpha = 0.6f) else DapColors.border,
+                    ),
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (active) DapColors.gold else DapColors.textSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
         }
-    }
 
-    val keyedArtists = remember(artists) {
-        buildCollisionFreeKeyedItems(artists, "artist") { it.name }
-    }
+        if (artists.isEmpty() && !loading) {
+            val (emptyTitle, emptySub) = when (artistDimension) {
+                "composer" -> "暂无作曲家索引" to "扫描带 COMPOSER / SONGWRITER 标签的无损曲库后自动归类"
+                "label" -> "暂无厂牌索引" to "扫描带 LABEL / PUBLISHER 标签的无损曲库后自动归类"
+                else -> "暂无演出者索引" to "扫描本地曲库后将自动聚合演出者专辑与曲目数量"
+            }
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                LibraryEmptyState(
+                    title = emptyTitle,
+                    subtitle = emptySub,
+                    actionLabel = "开始增量扫描",
+                    onAction = onStartScan,
+                )
+            }
+        } else {
 
-    Box(modifier = Modifier.fillMaxSize()) {
+        val localMap = remember(artists) {
+            PinyinAlphaIndexer.buildBucketFirstIndexMap(artists) { it.name }
+        }
+        val availableBuckets = remember(artistAlphaBuckets, localMap) {
+            if (artistAlphaBuckets.isNotEmpty()) artistAlphaBuckets.keys else localMap.keys
+        }
+        val currentBucket by remember(artists, listState) {
+            derivedStateOf {
+                if (artists.isEmpty()) null else PinyinAlphaIndexer.getInitialBucket(artists[listState.firstVisibleItemIndex.coerceIn(0, artists.lastIndex)].name)
+            }
+        }
+
+        val keyedArtists = remember(artists) {
+            buildCollisionFreeKeyedItems(artists, "artist_$artistDimension") { it.name }
+        }
+
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
         LazyColumn(
             state = listState,
             contentPadding = PaddingValues(start = 10.dp, end = 28.dp, top = 8.dp, bottom = bottomContentPadding),
@@ -4846,6 +4921,8 @@ private fun ArtistsSubView(
                     .align(Alignment.CenterEnd)
                     .padding(vertical = 6.dp),
             )
+        }
+        }
         }
     }
 }

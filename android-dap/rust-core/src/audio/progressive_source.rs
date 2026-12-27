@@ -45,8 +45,12 @@ use crate::error::{AppError, AppResult};
 pub const DEFAULT_CLOUD_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// Minimum free disk space reserve kept untouched when staging cloud playback files (`256 MiB`).
 pub const DEFAULT_MIN_FREE_DISK_BYTES: u64 = 256 * 1024 * 1024;
-/// Number of concurrent HTTP Range downloader workers.
+/// Number of concurrent HTTP Range downloader workers for the active track.
 pub const PROGRESSIVE_WORKER_COUNT: usize = 4;
+/// Number of concurrent HTTP Range workers for bounded next-track pre-staging (`max 1` next track).
+pub const PRESTAGE_WORKER_COUNT: usize = 2;
+/// Exponential backoff schedule (`150ms -> 400ms -> 900ms`) for byte-exact HTTP 206 resume self-healing.
+pub const RESUME_BACKOFF_MS: [u64; 3] = [150, 400, 900];
 /// Logical tracking block size (`256 KiB`) for contiguous ready-byte bitmap & wakeup granularity.
 pub const PROGRESSIVE_BLOCK_BYTES: u64 = 256 * 1024;
 /// Initial contiguous head window prefetched at highest priority before signaling playable (`4 MiB`).
@@ -1197,6 +1201,83 @@ impl Seek for ProgressiveFileReader {
 static ACTIVE_PROGRESSIVE_READERS: Lazy<Mutex<HashMap<PathBuf, Weak<StagingState>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
+struct WirelessTrackRegistryEntry {
+    stager: Weak<ProgressiveCloudStager>,
+    runtime: tokio::runtime::Handle,
+    request: ProgressiveStageRequest,
+}
+
+static WIRELESS_TRACK_REGISTRY: Lazy<Mutex<HashMap<PathBuf, WirelessTrackRegistryEntry>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+const MAX_WIRELESS_TRACK_REGISTRY_ENTRIES: usize = 256;
+
+/// Register a deterministic wireless track path so `AudioDecoder::open` (running strictly on
+/// `hires-audio-loader`, NEVER on the `-19` real-time pull thread) can seamlessly open either a
+/// pre-staged `< 1ms` reader or on-demand HTTP 206 stream if the user manually jumps ahead.
+pub fn register_wireless_track_source(
+    planned_path: PathBuf,
+    stager: &Arc<ProgressiveCloudStager>,
+    runtime: tokio::runtime::Handle,
+    request: ProgressiveStageRequest,
+) {
+    let mut map = WIRELESS_TRACK_REGISTRY
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    map.retain(|_, v| v.stager.strong_count() > 0);
+    if map.len() >= MAX_WIRELESS_TRACK_REGISTRY_ENTRIES {
+        map.clear();
+    }
+    map.insert(
+        planned_path,
+        WirelessTrackRegistryEntry {
+            stager: Arc::downgrade(stager),
+            runtime,
+            request,
+        },
+    );
+}
+
+/// Clear registered wireless track mappings (e.g. when starting a new wireless queue or stopping).
+pub fn clear_wireless_track_sources() {
+    if let Ok(mut map) = WIRELESS_TRACK_REGISTRY.lock() {
+        map.clear();
+    }
+}
+
+/// Returns `true` if `path` has an active/pre-staged progressive session whose initial head is ready
+/// (so `PreloadedLookahead` can pre-decode 512 KiB in `< 2ms` without blocking on network I/O).
+pub fn is_active_progressive_ready(path: &Path) -> bool {
+    let map = ACTIVE_PROGRESSIVE_READERS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let Some(state) = map.get(path).and_then(|w| w.upgrade()) else {
+        return false;
+    };
+    !state.cancelled.load(Ordering::Acquire)
+        && (state.ready_flag.load(Ordering::Acquire) || state.completed.load(Ordering::Acquire))
+}
+
+/// Returns `true` if `path` is either actively staged/pre-staged or registered in the wireless queue.
+pub fn is_active_or_registered_progressive_path(path: &Path) -> bool {
+    if is_active_progressive_ready(path) {
+        return true;
+    }
+    if let Ok(map) = ACTIVE_PROGRESSIVE_READERS.lock() {
+        if let Some(state) = map.get(path).and_then(|w| w.upgrade()) {
+            if !state.cancelled.load(Ordering::Acquire) {
+                return true;
+            }
+        }
+    }
+    if let Ok(map) = WIRELESS_TRACK_REGISTRY.lock() {
+        if let Some(entry) = map.get(path) {
+            return entry.stager.strong_count() > 0;
+        }
+    }
+    false
+}
+
 fn register_active_progressive_state(part_path: &Path, final_path: &Path, state: &Arc<StagingState>) {
     let mut map = ACTIVE_PROGRESSIVE_READERS
         .lock()
@@ -1206,22 +1287,54 @@ fn register_active_progressive_state(part_path: &Path, final_path: &Path, state:
     map.insert(final_path.to_path_buf(), Arc::downgrade(state));
 }
 
-/// If `path` belongs to an active or recently-promoted `ProgressiveCloudSession`, open a
-/// seek-preempting `ProgressiveFileReader` for zero-wait Symphonia playback (eliminating any
-/// `.part` -> final rename TOCTOU race).
+/// If `path` belongs to an active, pre-staged, or recently-promoted `ProgressiveCloudSession`, open a
+/// seek-preempting `ProgressiveFileReader` for `< 1ms` zero-wait Symphonia/DSD playback (eliminating
+/// any `.part` -> final rename TOCTOU race). If `path` is registered in `WIRELESS_TRACK_REGISTRY`
+/// (e.g. user manually jumped to a later track in a wireless queue), stages it on-demand on the
+/// background loader thread (NEVER invoked from the `-19` RT audio thread).
 pub fn open_active_progressive_reader(path: &Path) -> Option<ProgressiveFileReader> {
-    let state = {
+    let active_state = {
         let mut map = ACTIVE_PROGRESSIVE_READERS
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         map.retain(|_, w| w.strong_count() > 0);
         map.get(path).and_then(|w| w.upgrade())
-    }?;
-    if state.cancelled.load(Ordering::Acquire) {
-        return None;
+    };
+    if let Some(state) = active_state {
+        if !state.cancelled.load(Ordering::Acquire) {
+            let session = ProgressiveCloudSession { state };
+            if let Ok(reader) = session.open_reader() {
+                return Some(reader);
+            }
+        }
     }
-    let session = ProgressiveCloudSession { state };
-    session.open_reader().ok()
+
+    // Fallback for un-prestaged tracks in an active wireless queue (manual jump/next):
+    let reg = {
+        let map = WIRELESS_TRACK_REGISTRY
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        map.get(path).and_then(|entry| {
+            entry
+                .stager
+                .upgrade()
+                .map(|stager| (stager, entry.runtime.clone(), entry.request.clone()))
+        })
+    }?;
+
+    let (stager, runtime, req) = reg;
+    let staged = runtime.block_on(async move {
+        let session = stager.start_or_attach(req).await?;
+        session.wait_ready_timeout(Duration::from_secs(15)).await?;
+        Ok::<_, AppError>(session)
+    });
+    match staged {
+        Ok(session) => session.open_reader().ok(),
+        Err(err) => {
+            warn!("On-demand wireless track open failed for {:?}: {err}", path);
+            None
+        }
+    }
 }
 
 impl MediaSource for ProgressiveFileReader {
@@ -1245,6 +1358,7 @@ pub struct ProgressiveCloudStager {
     http: Client,
     lru_cache: Arc<Mutex<LruCacheState>>,
     active_session: Arc<Mutex<Option<ProgressiveCloudSession>>>,
+    prestage_session: Arc<Mutex<Option<ProgressiveCloudSession>>>,
 }
 
 impl ProgressiveCloudStager {
@@ -1289,6 +1403,7 @@ impl ProgressiveCloudStager {
             http,
             lru_cache: Arc::new(Mutex::new(lru)),
             active_session: Arc::new(Mutex::new(None)),
+            prestage_session: Arc::new(Mutex::new(None)),
         };
 
         let swept = stager.sweep_orphan_parts();
@@ -1444,6 +1559,69 @@ impl ProgressiveCloudStager {
         removed
     }
 
+    /// Deterministic final cache path for `(cache_key, filename_hint)` so wireless queue tracks
+    /// can be bound to `ACTIVE_PROGRESSIVE_READERS` before download completes (`< 1ms` open).
+    pub fn planned_cache_path(&self, cache_key: &str, filename_hint: Option<&str>) -> PathBuf {
+        let hash_stem = cache_file_stem(cache_key);
+        let ext = sanitize_extension(filename_hint);
+        self.cache_dir.join(format!("{hash_stem}.{ext}"))
+    }
+
+    pub fn prestage_session(&self) -> Option<ProgressiveCloudSession> {
+        self.prestage_session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Cancel any bounded next-track pre-staging session immediately (e.g. on `onTrimMemory`,
+    /// stop, clear queue, or manual skip).
+    pub fn cancel_prestage(&self) {
+        let prev = self
+            .prestage_session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(s) = prev {
+            s.cancel();
+        }
+    }
+
+    /// Promote the bounded `prestage_session` into `active_session` atomically if its `cache_key`
+    /// matches `cache_key` and it is still healthy.
+    pub fn promote_prestage_if_matches(&self, cache_key: &str) -> Option<ProgressiveCloudSession> {
+        let promoted = {
+            let mut slot = self
+                .prestage_session
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(ref pre) = *slot {
+                if pre.cache_key() == cache_key && !pre.is_cancelled() && pre.error().is_none() {
+                    slot.take()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }?;
+        let old_active = {
+            let mut active_slot = self
+                .active_session
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let prev = active_slot.take();
+            *active_slot = Some(promoted.clone());
+            prev
+        };
+        if let Some(prev) = old_active {
+            if prev.cache_key() != promoted.cache_key() {
+                prev.cancel();
+            }
+        }
+        Some(promoted)
+    }
+
     /// Evict least-recently-used completed cache files until `current_bytes + needed_bytes <= max_cache_bytes`.
     pub fn evict_lru_to_budget(&self, needed_bytes: u64) -> u64 {
         let target_max = self.max_cache_bytes.saturating_sub(needed_bytes);
@@ -1451,9 +1629,22 @@ impl ProgressiveCloudStager {
             .active_session()
             .filter(|s| !s.is_cancelled())
             .map(|s| s.staged_path());
+        let prestage_session_path = self
+            .prestage_session()
+            .filter(|s| !s.is_cancelled())
+            .map(|s| s.staged_path());
         let (freed, to_delete) = {
             let mut lru = self.lru_cache.lock().unwrap_or_else(|p| p.into_inner());
-            lru.evict_to_target(target_max, active_session_path.as_deref())
+            if let Some(ref p) = prestage_session_path {
+                lru.active_part_paths.insert(p.clone());
+            }
+            let res = lru.evict_to_target(target_max, active_session_path.as_deref());
+            if let Some(ref p) = prestage_session_path {
+                if !is_part_file_path(p) {
+                    lru.active_part_paths.remove(p);
+                }
+            }
+            res
         };
         for path in to_delete {
             let _ = fs::remove_file(&path);
@@ -1584,8 +1775,9 @@ impl ProgressiveCloudStager {
             .clone()
     }
 
-    /// Cancel the currently active progressive staging session (if any).
+    /// Cancel the currently active progressive staging session and any bounded next-track pre-stage.
     pub fn cancel_active(&self) {
+        self.cancel_prestage();
         let prev = self
             .active_session
             .lock()
@@ -1636,8 +1828,52 @@ impl ProgressiveCloudStager {
             .unwrap_or(false)
     }
 
+    /// Pre-stage the single next track in the background (`PRESTAGE_WORKER_COUNT = 2` workers,
+    /// strictly bounded to **max 1** pre-staged track at any time) without interrupting the active
+    /// playing session. Calling `start_or_attach` for the same `cache_key` later promotes this
+    /// session atomically in `0ms`.
+    pub async fn prestage_next(
+        &self,
+        req: ProgressiveStageRequest,
+    ) -> AppResult<ProgressiveCloudSession> {
+        if let Some(active) = self.active_session() {
+            if active.cache_key() == req.cache_key
+                && !active.is_cancelled()
+                && active.error().is_none()
+            {
+                return Ok(active);
+            }
+        }
+        if let Some(existing_pre) = self.prestage_session() {
+            if existing_pre.cache_key() == req.cache_key
+                && !existing_pre.is_cancelled()
+                && existing_pre.error().is_none()
+            {
+                return Ok(existing_pre);
+            }
+        }
+        // Strictly enforce max 1 pre-staged next track.
+        self.cancel_prestage();
+
+        let session = self.spawn_staging_session(req, PRESTAGE_WORKER_COUNT).await?;
+        let replaced = {
+            let mut slot = self
+                .prestage_session
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            slot.replace(session.clone())
+        };
+        if let Some(old) = replaced {
+            if old.cache_key() != session.cache_key() {
+                old.cancel();
+            }
+        }
+        Ok(session)
+    }
+
     /// Start a new progressive 4-worker HTTP Range staging session (cancelling any previous
-    /// session for a different track), or immediately attach to a completed LRU cache hit.
+    /// session for a different track), or immediately promote a matching `prestage_session` /
+    /// attach to a completed LRU cache hit.
     ///
     /// Note: returns as soon as probing completes and workers are spawned. Call
     /// `session.wait_ready().await` to block until the contiguous `4 MiB` head is on disk.
@@ -1645,6 +1881,11 @@ impl ProgressiveCloudStager {
         &self,
         req: ProgressiveStageRequest,
     ) -> AppResult<ProgressiveCloudSession> {
+        // 0. Instant 0ms promotion if this track was already pre-staged as next track!
+        if let Some(promoted) = self.promote_prestage_if_matches(&req.cache_key) {
+            return Ok(promoted);
+        }
+
         // 1. Reuse active session if same cache_key and healthy; otherwise detach and cancel it
         //    before eviction so its cached file is no longer pinned as active.
         let prev_to_cancel = {
@@ -1676,14 +1917,31 @@ impl ProgressiveCloudStager {
             let _ = fs::remove_file(&stale_big);
         }
 
+        let session = self
+            .spawn_staging_session(req, PROGRESSIVE_WORKER_COUNT)
+            .await?;
+        *self
+            .active_session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(session.clone());
+        Ok(session)
+    }
+
+    async fn spawn_staging_session(
+        &self,
+        req: ProgressiveStageRequest,
+        max_workers: usize,
+    ) -> AppResult<ProgressiveCloudSession> {
         let http = req.http_client.clone().unwrap_or_else(|| self.http.clone());
         let hash_stem = cache_file_stem(&req.cache_key);
         let ext = sanitize_extension(req.filename_hint.as_deref());
         let final_path = self.cache_dir.join(format!("{hash_stem}.{ext}"));
         let part_path = self.cache_dir.join(format!("{hash_stem}.{ext}.part"));
 
-        // 2. Fast 0ms LRU cache hit on completed file.
-        if let Some(cached_path) = self.resolve_cached_path(&req.cache_key, req.filename_hint.as_deref()) {
+        // Fast 0ms LRU cache hit on completed file.
+        if let Some(cached_path) =
+            self.resolve_cached_path(&req.cache_key, req.filename_hint.as_deref())
+        {
             let size = fs::metadata(&cached_path).map(|m| m.len()).unwrap_or(0);
             if size > 0 {
                 let state = Arc::new(StagingState {
@@ -1699,8 +1957,8 @@ impl ProgressiveCloudStager {
                     sync_mu: Mutex::new(SharedSyncState {
                         tracker: RangeTracker::mark_all_done(size, PROGRESSIVE_BLOCK_BYTES),
                         active_path: cached_path.clone(),
-                        final_path: cached_path,
-                        part_path,
+                        final_path: cached_path.clone(),
+                        part_path: part_path.clone(),
                         error: None,
                         ready_notified: true,
                         finalizing: false,
@@ -1723,16 +1981,12 @@ impl ProgressiveCloudStager {
                     lru_cache: Arc::clone(&self.lru_cache),
                     worker_handles: Mutex::new(Vec::new()),
                 });
-                let session = ProgressiveCloudSession { state };
-                *self
-                    .active_session
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner()) = Some(session.clone());
-                return Ok(session);
+                register_active_progressive_state(&part_path, &cached_path, &state);
+                return Ok(ProgressiveCloudSession { state });
             }
         }
 
-        // 3. Probe remote size & Range support (refreshing URL once on HTTP 403/410).
+        // Probe remote size & Range support (refreshing URL once on HTTP 403/410).
         let mut active_url = req.url.trim().to_string();
         let mut active_ua = req
             .user_agent
@@ -1768,7 +2022,7 @@ impl ProgressiveCloudStager {
             ));
         }
 
-        // 4. Enforce 512 MiB LRU budget + `statvfs` free-space guard before creating `.part`.
+        // Enforce 512 MiB LRU budget + `statvfs` free-space guard before creating `.part`.
         self.evict_lru_to_budget(total_bytes);
         self.ensure_free_space(total_bytes)?;
 
@@ -1794,6 +2048,11 @@ impl ProgressiveCloudStager {
             req.head_prefetch_bytes,
             req.tail_prefetch_bytes,
         );
+        let worker_count = if probe.supports_range {
+            max_workers.max(1)
+        } else {
+            1
+        };
         let state = Arc::new(StagingState {
             cache_key: req.cache_key,
             http,
@@ -1826,16 +2085,9 @@ impl ProgressiveCloudStager {
             active_readers: AtomicUsize::new(0),
             max_cache_bytes: self.max_cache_bytes,
             lru_cache: Arc::clone(&self.lru_cache),
-            worker_handles: Mutex::new(Vec::with_capacity(PROGRESSIVE_WORKER_COUNT)),
+            worker_handles: Mutex::new(Vec::with_capacity(worker_count)),
         });
         register_active_progressive_state(&part_path, &final_path, &state);
-
-        // 5. Spawn 4 concurrent Range workers (or 1 sequential fallback if server forbids Range).
-        let worker_count = if probe.supports_range {
-            PROGRESSIVE_WORKER_COUNT
-        } else {
-            1
-        };
 
         let mut handles = Vec::with_capacity(worker_count);
         for worker_id in 0..worker_count {
@@ -1857,12 +2109,7 @@ impl ProgressiveCloudStager {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = handles;
 
-        let session = ProgressiveCloudSession { state };
-        *self
-            .active_session
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(session.clone());
-        Ok(session)
+        Ok(ProgressiveCloudSession { state })
     }
 
     fn rebuild_lru_from_disk(cache_dir: &Path) -> LruCacheState {
@@ -2066,18 +2313,21 @@ async fn fetch_block_range(
 ) -> Result<(), String> {
     let mut cur_blk = start_blk;
     let mut retries = 0u32;
+    // Preserve partial bytes of `cur_blk` across mid-block TCP resets for byte-exact HTTP 206 resume!
+    let mut blk_buf: Vec<u8> = Vec::with_capacity(PROGRESSIVE_BLOCK_BYTES as usize);
 
     while cur_blk < end_blk {
         if state.cancelled.load(Ordering::Acquire) {
             return Ok(());
         }
 
-        let (req_start, req_end_excl) = {
+        let (blk_start, req_end_excl) = {
             let g = state.sync_mu.lock().unwrap_or_else(|p| p.into_inner());
             let (s, _) = g.tracker.block_bounds(cur_blk);
             let (_, e) = g.tracker.block_bounds(end_blk - 1);
             (s, e)
         };
+        let req_start = blk_start.saturating_add(blk_buf.len() as u64);
         if req_end_excl <= req_start {
             return Ok(());
         }
@@ -2107,11 +2357,12 @@ async fn fetch_block_range(
             r = send_fut => match r {
                 Ok(resp) => resp,
                 Err(e) => {
-                    retries += 1;
-                    if retries > MAX_CHUNK_RETRIES {
+                    if retries >= RESUME_BACKOFF_MS.len() as u32 {
                         return Err(format!("云端分片请求失败: {e}"));
                     }
-                    tokio::time::sleep(Duration::from_millis(180 * retries as u64)).await;
+                    let delay_ms = RESUME_BACKOFF_MS[retries as usize];
+                    retries += 1;
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     continue;
                 }
             },
@@ -2130,13 +2381,14 @@ async fn fetch_block_range(
         }
 
         if status != StatusCode::PARTIAL_CONTENT {
-            retries += 1;
-            if retries > MAX_CHUNK_RETRIES {
+            if retries >= RESUME_BACKOFF_MS.len() as u32 {
                 return Err(format!(
                     "服务端未返回 HTTP 206 Partial Content (HTTP {status}, range={range_hdr})"
                 ));
             }
-            tokio::time::sleep(Duration::from_millis(180 * retries as u64)).await;
+            let delay_ms = RESUME_BACKOFF_MS[retries as usize];
+            retries += 1;
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             continue;
         }
 
@@ -2149,19 +2401,19 @@ async fn fetch_block_range(
             .map(|(cs, ce, _)| cs == req_start && ce == req_end_incl)
             .unwrap_or(false);
         if !cr_ok {
-            retries += 1;
-            if retries > MAX_CHUNK_RETRIES {
+            if retries >= RESUME_BACKOFF_MS.len() as u32 {
                 return Err(format!(
                     "Content-Range 边界校验失败 (expected {req_start}-{req_end_incl})"
                 ));
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            let delay_ms = RESUME_BACKOFF_MS[retries as usize];
+            retries += 1;
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             continue;
         }
 
         let mut resp = resp;
-        let mut blk_buf: Vec<u8> = Vec::with_capacity(PROGRESSIVE_BLOCK_BYTES as usize);
-        let mut write_pos = req_start;
+        let mut write_pos = blk_start;
         let mut received_total = 0u64;
         let mut stream_err: Option<String> = None;
         let mut preempted = false;
@@ -2227,22 +2479,32 @@ async fn fetch_block_range(
         }
 
         if let Some(err) = stream_err {
-            retries += 1;
-            if retries > MAX_CHUNK_RETRIES {
+            if retries >= RESUME_BACKOFF_MS.len() as u32 {
                 return Err(format!("读取云端分片流中断: {err}"));
             }
-            tokio::time::sleep(Duration::from_millis(200 * retries as u64)).await;
+            let delay_ms = RESUME_BACKOFF_MS[retries as usize];
+            retries += 1;
+            debug!(
+                "Progressive worker {worker_id} resuming HTTP 206 after mid-stream drop at blk={cur_blk} (+{}B), retry={retries}, backoff={delay_ms}ms",
+                blk_buf.len()
+            );
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             continue;
         }
 
         if cur_blk < end_blk && received_total < expected_len {
-            retries += 1;
-            if retries > MAX_CHUNK_RETRIES {
+            if retries >= RESUME_BACKOFF_MS.len() as u32 {
                 return Err(format!(
                     "云端分片提前结束 (received={received_total}, expected={expected_len})"
                 ));
             }
-            tokio::time::sleep(Duration::from_millis(180 * retries as u64)).await;
+            let delay_ms = RESUME_BACKOFF_MS[retries as usize];
+            retries += 1;
+            debug!(
+                "Progressive worker {worker_id} resuming HTTP 206 after truncated stream at blk={cur_blk} (+{}B), retry={retries}, backoff={delay_ms}ms",
+                blk_buf.len()
+            );
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             continue;
         }
     }
@@ -2254,6 +2516,8 @@ async fn run_sequential_fallback_worker(state: Arc<StagingState>, write_file: Ar
     let started = Instant::now();
     let mut retries = 0u32;
     let mut cur_blk = 0usize;
+    let mut write_pos = 0u64;
+    let mut blk_buf: Vec<u8> = Vec::with_capacity(PROGRESSIVE_BLOCK_BYTES as usize);
     let total_blks = state
         .sync_mu
         .lock()
@@ -2262,7 +2526,7 @@ async fn run_sequential_fallback_worker(state: Arc<StagingState>, write_file: Ar
         .blocks
         .len();
 
-    while retries <= MAX_CHUNK_RETRIES {
+    while retries <= RESUME_BACKOFF_MS.len() as u32 {
         if state.cancelled.load(Ordering::Acquire) {
             return;
         }
@@ -2272,18 +2536,25 @@ async fn run_sequential_fallback_worker(state: Arc<StagingState>, write_file: Ar
             .read()
             .map(|u| u.clone())
             .unwrap_or_else(|_| BAIDU_SVIP_P2SP_UA.to_string());
+        let already_written = write_pos.saturating_add(blk_buf.len() as u64);
+
+        let mut req_builder = state.http.get(&cur_url).header(USER_AGENT, &cur_ua);
+        if already_written > 0 {
+            req_builder = req_builder.header(RANGE, format!("bytes={already_written}-"));
+        }
 
         let resp = tokio::select! {
-            r = state.http.get(&cur_url).header(USER_AGENT, &cur_ua).send() => match r {
+            r = req_builder.send() => match r {
                 Ok(resp) => resp,
                 Err(e) => {
-                    retries += 1;
-                    if retries > MAX_CHUNK_RETRIES {
+                    if retries >= RESUME_BACKOFF_MS.len() as u32 {
                         drop(write_file);
                         state.fail(format!("云端顺序流请求失败: {e}"));
                         return;
                     }
-                    tokio::time::sleep(Duration::from_millis(250 * retries as u64)).await;
+                    let delay_ms = RESUME_BACKOFF_MS[retries as usize];
+                    retries += 1;
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     continue;
                 }
             },
@@ -2306,11 +2577,23 @@ async fn run_sequential_fallback_worker(state: Arc<StagingState>, write_file: Ar
             return;
         }
 
-        let mut resp = resp;
-        let mut blk_buf: Vec<u8> = Vec::with_capacity(PROGRESSIVE_BLOCK_BYTES as usize);
-        let mut write_pos = 0u64;
-        cur_blk = 0;
+        // If we asked for `Range: bytes=already_written-`, honor 206 resume ONLY if Content-Range matches!
+        let resumed_from_offset = status == StatusCode::PARTIAL_CONTENT
+            && already_written > 0
+            && resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range)
+                .is_some_and(|(cs, _, _)| cs == already_written);
+        if !resumed_from_offset && already_written > 0 {
+            // Server returned full 200 OK from byte 0; reset cursor cleanly to avoid offset skew.
+            blk_buf.clear();
+            write_pos = 0;
+            cur_blk = 0;
+        }
 
+        let mut resp = resp;
         let mut failed_stream = false;
         loop {
             let chunk_res = tokio::select! {
@@ -2341,6 +2624,7 @@ async fn run_sequential_fallback_worker(state: Arc<StagingState>, write_file: Ar
                             g.tracker.mark_block_done(cur_blk);
                             state.publish_progress(&mut g);
                             cur_blk += 1;
+                            retries = 0;
                         }
                     }
                 }
@@ -2357,7 +2641,12 @@ async fn run_sequential_fallback_worker(state: Arc<StagingState>, write_file: Ar
             state.finalize_if_complete(&write_file);
             return;
         }
+        if retries >= RESUME_BACKOFF_MS.len() as u32 {
+            break;
+        }
+        let delay_ms = RESUME_BACKOFF_MS[retries as usize];
         retries += 1;
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
     }
 
     drop(write_file);

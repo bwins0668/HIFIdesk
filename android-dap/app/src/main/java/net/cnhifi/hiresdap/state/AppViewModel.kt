@@ -175,6 +175,13 @@ object NativeCommands {
     const val PC_LIBRARY_PLAY_PLAYLIST = "pc_library_play_playlist"
     const val PC_LIBRARY_HANDOFF_TO_PC = "pc_library_handoff_to_pc"
     const val PC_LIBRARY_HANDOFF_FROM_PC = "pc_library_handoff_from_pc"
+    const val PC_REMOTE_GET_NOW_PLAYING = "pc_remote_get_now_playing"
+    const val PC_REMOTE_TRANSPORT = "pc_remote_transport"
+    const val PC_LIBRARY_SYNC_JOURNAL = "pc_library_sync_journal"
+    const val LIBRARY_PREVIEW_TAG_FILENAME_NORM = "library_preview_tag_filename_norm"
+    const val LIBRARY_APPLY_TAG_FILENAME_NORM = "library_apply_tag_filename_norm"
+    const val BACKUP_EXPORT_JOURNAL_SNAPSHOT = "backup_export_journal_snapshot"
+    const val BACKUP_IMPORT_JOURNAL_SNAPSHOT = "backup_import_journal_snapshot"
 
     const val FORENSIC_INSPECT_PURITY = "forensic_inspect_purity"
     const val FORENSIC_GET_RIP_LOGS = "forensic_get_rip_logs"
@@ -2491,6 +2498,28 @@ class AppViewModel(
         }
     }
 
+    fun setArtistDimension(dimension: String) {
+        val norm = when (dimension.trim().lowercase(Locale.US)) {
+            "composer" -> "composer"
+            "label" -> "label"
+            else -> "artist"
+        }
+        if (_libraryState.value.artistDimension == norm) return
+        _libraryState.update {
+            it.copy(
+                artistDimension = norm,
+                artists = emptyList(),
+                artistsTotal = 0,
+                artistAlphaBuckets = emptyMap(),
+                hasMoreArtists = false,
+                selectedArtistName = null,
+                selectedArtistAlbums = emptyList(),
+                selectedArtistTracks = emptyList(),
+            )
+        }
+        loadArtistsPage(reset = true)
+    }
+
     fun loadArtistsPage(reset: Boolean = false) {
         val state = _libraryState.value
         if (!reset && state.artistsLoading) return
@@ -2503,8 +2532,9 @@ class AppViewModel(
         }
         val nextOffset = if (reset) 0 else artistsPageOffset
         val reqGen = ++artistsLoadGen
+        val activeDim = state.artistDimension
         val querySig = buildLibraryQuerySig(
-            searchQuery = state.searchQuery,
+            searchQuery = "${activeDim}|${state.searchQuery}",
             formatFilter = state.formatFilter,
             resTierFilter = state.resTierFilter,
             containerFilter = state.containerFilter,
@@ -2513,6 +2543,7 @@ class AppViewModel(
         artistsLoadJob = scope.launch {
             _libraryState.update { it.copy(artistsLoading = true) }
             val args = JSONObject().apply {
+                put("dimension", activeDim)
                 if (state.searchQuery.isNotBlank()) put("query", state.searchQuery.trim())
                 put("offset", nextOffset)
                 put("limit", artistsPageSize)
@@ -2548,9 +2579,10 @@ class AppViewModel(
         val reqGen = ++artistsLoadGen
         artistsLoadJob = scope.launch {
             val state = _libraryState.value
+            val activeDim = state.artistDimension
             val targetOffset = state.artistAlphaBuckets[targetBucket] ?: return@launch
             val querySig = buildLibraryQuerySig(
-                searchQuery = state.searchQuery,
+                searchQuery = "${activeDim}|${state.searchQuery}",
                 formatFilter = state.formatFilter,
                 resTierFilter = state.resTierFilter,
                 containerFilter = state.containerFilter,
@@ -2558,6 +2590,7 @@ class AppViewModel(
             )
             _libraryState.update { it.copy(artistsLoading = true) }
             val args = JSONObject().apply {
+                put("dimension", activeDim)
                 if (state.searchQuery.isNotBlank()) put("query", state.searchQuery.trim())
                 put("offset", targetOffset)
                 put("limit", artistsPageSize)
@@ -2588,6 +2621,7 @@ class AppViewModel(
     fun openLibraryArtist(artistName: String) {
         val clean = artistName.trim()
         if (clean.isEmpty()) return
+        val activeDim = _libraryState.value.artistDimension
         _libraryState.update {
             it.copy(
                 selectedArtistName = clean,
@@ -2596,7 +2630,9 @@ class AppViewModel(
             )
         }
         scope.launch {
-            val args = JSONObject().put("artist", clean)
+            val args = JSONObject()
+                .put("artist", clean)
+                .put("dimension", activeDim)
             invokeParsed(NativeCommands.LIBRARY_LIST_ARTIST_ALBUMS, args) { elem ->
                 DapJson.parseLocalAlbumListElement(elem)
             }.onSuccess { albums ->
@@ -2627,6 +2663,7 @@ class AppViewModel(
     fun playArtistTracks(artistName: String, startTrack: LocalTrack? = null) {
         val clean = artistName.trim()
         if (clean.isEmpty()) return
+        val activeDim = _libraryState.value.artistDimension
         scope.launch {
             var tracks = if (_libraryState.value.selectedArtistName == clean) {
                 _libraryState.value.selectedArtistTracks
@@ -2634,7 +2671,10 @@ class AppViewModel(
                 emptyList()
             }
             if (tracks.isEmpty()) {
-                invokeParsed(NativeCommands.LIBRARY_LIST_ARTIST_TRACKS, JSONObject().put("artist", clean)) { elem ->
+                val args = JSONObject()
+                    .put("artist", clean)
+                    .put("dimension", activeDim)
+                invokeParsed(NativeCommands.LIBRARY_LIST_ARTIST_TRACKS, args) { elem ->
                     DapJson.parseLocalTrackListElement(elem)
                 }.onSuccess { fetched -> tracks = fetched }
             }
@@ -6151,6 +6191,132 @@ class AppViewModel(
         }
     }
 
+    fun openPcRemoteSheet() {
+        _pcLibraryState.update { it.copy(remoteSheetOpen = true, remoteError = null) }
+        refreshPcRemoteNowPlaying(silent = false)
+    }
+
+    fun closePcRemoteSheet() {
+        _pcLibraryState.update { it.copy(remoteSheetOpen = false) }
+    }
+
+    fun refreshPcRemoteNowPlaying(silent: Boolean = true) {
+        if (!_pcLibraryState.value.connected) return
+        scope.launch {
+            if (!silent) {
+                _pcLibraryState.update { it.copy(remoteLoading = true, remoteError = null) }
+            }
+            invokeParsed(NativeCommands.PC_REMOTE_GET_NOW_PLAYING) { elem ->
+                DapJson.parsePcRemoteNowPlaying(DapJson.asJsonObject(elem))
+            }.onSuccess { snap ->
+                _pcLibraryState.update {
+                    it.copy(
+                        remoteLoading = false,
+                        remoteNowPlaying = snap,
+                        remoteError = null,
+                    )
+                }
+            }.onFailure { err ->
+                _pcLibraryState.update {
+                    it.copy(
+                        remoteLoading = false,
+                        remoteError = if (silent && it.remoteNowPlaying != null) it.remoteError else err.message,
+                    )
+                }
+            }
+        }
+    }
+
+    fun sendPcRemoteTransport(
+        action: String,
+        positionSecs: Double? = null,
+        queueIndex: Int? = null,
+        loopMode: String? = null,
+        albumId: String? = null,
+        trackId: String? = null,
+        startIndex: Int? = null,
+    ) {
+        scope.launch {
+            _pcLibraryState.update { it.copy(remoteSending = true, remoteError = null) }
+            val args = JSONObject().put("action", action)
+            positionSecs?.let { args.put("positionSecs", it) }
+            queueIndex?.let { args.put("queueIndex", it) }
+            loopMode?.let { args.put("loopMode", it) }
+            albumId?.let { args.put("albumId", it) }
+            trackId?.let { args.put("trackId", it) }
+            startIndex?.let { args.put("startIndex", it) }
+            invokeParsed(NativeCommands.PC_REMOTE_TRANSPORT, args) { elem ->
+                DapJson.parsePcRemoteNowPlaying(DapJson.asJsonObject(elem))
+            }.onSuccess { snap ->
+                _pcLibraryState.update {
+                    it.copy(
+                        remoteSending = false,
+                        remoteNowPlaying = snap,
+                        remoteError = null,
+                    )
+                }
+            }.onFailure { err ->
+                _pcLibraryState.update {
+                    it.copy(
+                        remoteSending = false,
+                        remoteError = err.message ?: "发送遥控指令失败",
+                    )
+                }
+                pushToast(err.message ?: "发送遥控指令失败", ToastTone.WARNING)
+            }
+        }
+    }
+
+    fun playPcAlbumOnPc(albumId: String, trackId: String? = null, startIndex: Int = 0) {
+        scope.launch {
+            _pcLibraryState.update { it.copy(remoteSending = true, remoteError = null) }
+            val args = JSONObject()
+                .put("action", "playAlbum")
+                .put("albumId", albumId)
+                .put("startIndex", startIndex)
+            if (!trackId.isNullOrBlank()) {
+                args.put("trackId", trackId)
+            }
+            invokeParsed(NativeCommands.PC_REMOTE_TRANSPORT, args) { elem ->
+                DapJson.parsePcRemoteNowPlaying(DapJson.asJsonObject(elem))
+            }.onSuccess { snap ->
+                _pcLibraryState.update {
+                    it.copy(
+                        remoteSending = false,
+                        remoteSheetOpen = true,
+                        remoteNowPlaying = snap,
+                        remoteError = null,
+                    )
+                }
+                pushToast("已在电脑端开始播放", ToastTone.SUCCESS)
+            }.onFailure { err ->
+                _pcLibraryState.update { it.copy(remoteSending = false) }
+                pushToast(err.message ?: "推送电脑端播放失败", ToastTone.WARNING)
+            }
+        }
+    }
+
+    fun syncJournalWithPc() {
+        scope.launch {
+            _pcLibraryState.update { it.copy(syncingJournal = true) }
+            invokeParsed(NativeCommands.PC_LIBRARY_SYNC_JOURNAL) { elem ->
+                DapJson.asJsonObject(elem)
+            }.onSuccess { obj ->
+                _pcLibraryState.update { it.copy(syncingJournal = false) }
+                refreshFavoriteTracks()
+                refreshPlaylists()
+                refreshPostLibraryScan()
+                val favs = obj.optInt("mergedFavorites", 0)
+                val pls = obj.optInt("mergedPlaylists", 0)
+                val stats = obj.optInt("mergedPlayStats", 0)
+                pushToast("典藏日志同步完成（收藏 $favs · 歌单 $pls · 统计 $stats）", ToastTone.SUCCESS)
+            }.onFailure { err ->
+                _pcLibraryState.update { it.copy(syncingJournal = false) }
+                pushToast(err.message ?: "同步典藏日志失败", ToastTone.WARNING)
+            }
+        }
+    }
+
     // ========================================================================
     // Read-Only Forensic Master Purity, Rip Logs, Cover/Tag Editor & Lossless Toolbox
     // ========================================================================
@@ -6555,6 +6721,63 @@ class AppViewModel(
                 selectedAlbumAlternateEditions = state.selectedAlbumAlternateEditions.map(::patchAlbum),
                 selectedAlbum = state.selectedAlbum?.let(::patchAlbum),
             )
+        }
+    }
+
+    fun previewTagFilenameNorm(
+        albumId: String,
+        direction: String,
+        template: String = "{track:02} {title}",
+    ) {
+        scope.launch {
+            _coverManagerState.update { it.copy(normLoading = true, error = null) }
+            val args = JSONObject()
+                .put("albumId", albumId)
+                .put("direction", direction)
+                .put("template", template)
+            invokeParsed(NativeCommands.LIBRARY_PREVIEW_TAG_FILENAME_NORM, args) { elem ->
+                DapJson.parseTagFilenameNormPreview(DapJson.asJsonObject(elem))
+            }.onSuccess { preview ->
+                _coverManagerState.update { it.copy(normLoading = false, normPreview = preview) }
+            }.onFailure { err ->
+                _coverManagerState.update { it.copy(normLoading = false, error = err.message) }
+            }
+        }
+    }
+
+    fun applyTagFilenameNorm(
+        albumId: String,
+        direction: String,
+        template: String = "{track:02} {title}",
+    ) {
+        scope.launch {
+            _coverManagerState.update { it.copy(applying = true, error = null) }
+            val args = JSONObject()
+                .put("albumId", albumId)
+                .put("direction", direction)
+                .put("template", template)
+            invokeParsed(NativeCommands.LIBRARY_APPLY_TAG_FILENAME_NORM, args) { elem ->
+                DapJson.asJsonObject(elem)
+            }.onSuccess { obj ->
+                val applied = obj.optInt("appliedCount", 0)
+                val failed = obj.optInt("failedCount", 0)
+                _coverManagerState.update { it.copy(applying = false) }
+                // Refresh album tracks, playlists, and favorites after in-place rename / tag writeback
+                _libraryState.value.selectedAlbum?.takeIf { it.id == albumId }?.let { openLocalAlbum(it) }
+                refreshFavoriteTracks()
+                refreshPlaylists()
+                loadAlbumsPage(reset = true, preserveLoadedSpan = true)
+                previewTagFilenameNorm(albumId, direction, template)
+                val msg = if (failed > 0) {
+                    "已规范化 $applied 首（$failed 首失败）"
+                } else {
+                    "已安全规范化 $applied 首曲目"
+                }
+                pushToast(msg, if (failed > 0) ToastTone.WARNING else ToastTone.SUCCESS)
+            }.onFailure { err ->
+                _coverManagerState.update { it.copy(applying = false, error = err.message) }
+                pushToast(err.message ?: "执行规范化失败", ToastTone.ERROR)
+            }
         }
     }
 
@@ -8201,6 +8424,37 @@ class AppViewModel(
             invokeCommand(NativeCommands.BACKUP_EXPORT, JSONObject().put("destPath", destPath))
                 .onSuccess { pushToast("已导出无密钥曲库备份 (.hiresbackup)", ToastTone.SUCCESS) }
                 .onFailure { pushToast(it.message ?: "导出备份失败", ToastTone.ERROR) }
+        }
+    }
+
+    fun exportJournalSnapshot(destPath: String) {
+        scope.launch {
+            val args = JSONObject()
+                .put("destPath", destPath)
+                .put("deviceName", "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim())
+            invokeCommand(NativeCommands.BACKUP_EXPORT_JOURNAL_SNAPSHOT, args)
+                .onSuccess { pushToast("已导出跨端典藏日志快照 (.hiressnap.json)", ToastTone.SUCCESS) }
+                .onFailure { pushToast(it.message ?: "导出典藏日志失败", ToastTone.ERROR) }
+        }
+    }
+
+    fun importJournalSnapshot(srcPath: String) {
+        scope.launch {
+            invokeParsed(NativeCommands.BACKUP_IMPORT_JOURNAL_SNAPSHOT, JSONObject().put("srcPath", srcPath)) { elem ->
+                DapJson.asJsonObject(elem)
+            }.onSuccess { obj ->
+                refreshPlaylists()
+                refreshFavoriteTracks()
+                refreshPlayHistory()
+                refreshAlbumPlayStatsSuspend()
+                loadAlbumsPage(reset = true, preserveLoadedSpan = true)
+                val favs = obj.optInt("mergedFavorites", 0)
+                val pls = obj.optInt("mergedPlaylists", 0)
+                val stats = obj.optInt("mergedPlayStats", 0)
+                pushToast("已合并典藏快照（收藏 $favs · 歌单 $pls · 统计 $stats）", ToastTone.SUCCESS)
+            }.onFailure { err ->
+                pushToast(err.message ?: "导入典藏日志快照失败", ToastTone.ERROR)
+            }
         }
     }
 

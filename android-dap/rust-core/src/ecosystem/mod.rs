@@ -5,11 +5,18 @@
 pub mod backup;
 pub mod dual_storage;
 pub mod file_manager;
+pub mod journal_sync;
 pub mod lan_sync;
 pub mod pc_home_client;
 pub mod updater;
 
 pub use backup::{export_backup_to_path, import_backup_from_path};
+pub use journal_sync::{
+    export_journal_snapshot_to_path, export_listening_journal, import_journal_snapshot_from_path,
+    merge_listening_journal, JournalAlbumRef, JournalAlbumStatEntry, JournalLyricOffsetEntry,
+    JournalMergeSummary, JournalPlaylistEntry, JournalTrackRef, JournalTrackStatEntry,
+    ListeningJournalBundle, JOURNAL_FORMAT_VERSION, LIBRARY_JOURNAL_SYNCED_EVENT,
+};
 pub use dual_storage::{
     auto_promote_removable_sd_in_place, clean_junk_files, discover_storage_volumes,
     get_mounted_storage_hints, infer_has_all_files_permission, inspect_dual_storage,
@@ -26,10 +33,11 @@ pub use file_manager::{
 pub use lan_sync::{
     detect_local_ipv4, sanitize_relative_sync_path, AutoScanCallback, HandoffRequestWire,
     HandoffTrackWire, LanAlbumImportedEvent, LanDiffRequest, LanDiffResponse, LanHandoffBridge,
-    LanSyncServer, LanSyncStatusSnapshot, NowPlayingWireSnapshot, DEFAULT_ALBUM_SCAN_DEBOUNCE_MS,
-    DEFAULT_LAN_DISCOVERY_UDP_PORT, DEFAULT_LAN_SYNC_PORT, DISCOVER_PROBE_MAGIC,
-    DISCOVER_REPLY_MAGIC, LAN_PROTOCOL_VERSION, LIBRARY_FAVORITES_SYNCED_EVENT,
-    LIBRARY_LAN_IMPORTED_EVENT, LIBRARY_PLAYLISTS_SYNCED_EVENT, PLAYBACK_HANDOFF_RECEIVED_EVENT,
+    LanSyncServer, LanSyncStatusSnapshot, LanTransportCommandWire, NowPlayingWireSnapshot,
+    DEFAULT_ALBUM_SCAN_DEBOUNCE_MS, DEFAULT_LAN_DISCOVERY_UDP_PORT, DEFAULT_LAN_SYNC_PORT,
+    DISCOVER_PROBE_MAGIC, DISCOVER_REPLY_MAGIC, LAN_PROTOCOL_VERSION,
+    LIBRARY_FAVORITES_SYNCED_EVENT, LIBRARY_LAN_IMPORTED_EVENT, LIBRARY_PLAYLISTS_SYNCED_EVENT,
+    PLAYBACK_HANDOFF_RECEIVED_EVENT,
 };
 pub use pc_home_client::{
     PcDiscoveredHost, PcDownloadAlbumResult, PcHomeLibraryClient, PcLibrarySnapshot,

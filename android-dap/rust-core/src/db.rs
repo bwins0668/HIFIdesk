@@ -44,13 +44,14 @@ const ALBUM_ENRICHED_SELECT_COLUMNS: &str =
      la.cover_path, la.cover_updated_at, la.folder_path, la.track_count, la.total_duration_secs, \
      la.is_favorite, la.added_at, \
      la.disc_count, la.release_year, la.edition, la.work_key, la.album_artist, \
-     la.source_type, la.res_tier, la.container";
+     la.source_type, la.res_tier, la.container, la.composer, la.label, la.catalog_no";
 
 const ALBUM_BRIEF_SELECT_COLUMNS: &str =
     "la.id, la.title, la.artist, la.album_artist, la.format_badge, la.sample_rate, la.bit_depth, \
      la.cover_path, la.cover_updated_at, la.folder_path, la.track_count, la.total_duration_secs, \
      la.is_favorite, la.added_at, la.edition, la.release_year, la.disc_count, la.source_type, \
-     la.work_key, la.res_tier, la.container, la.title_alpha_bucket, la.artist_alpha_bucket";
+     la.work_key, la.res_tier, la.container, la.title_alpha_bucket, la.artist_alpha_bucket, \
+     la.composer, la.label, la.catalog_no";
 
 const TRACK_SELECT_COLUMNS: &str =
     "lt.id, lt.album_id, lt.disc_no, lt.track_no, lt.title, lt.artist, \
@@ -85,6 +86,12 @@ pub struct LocalAlbumBriefRow {
     pub container: String,
     pub title_alpha_bucket: String,
     pub artist_alpha_bucket: String,
+    #[serde(default)]
+    pub composer: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub catalog_no: String,
 }
 
 /// Aggregated artist row (Schema v3) for paginated artist directory.
@@ -139,6 +146,17 @@ pub type TrackPlayStatRow = TrackPlayStat;
 /// Individual track playback history log entry (`play_history_log`, Schema v3).
 pub type PlayHistoryEntryRow = PlayHistoryEntry;
 
+/// Atomic batch inputs for [`Database::apply_listening_journal_merge_tx`].
+#[derive(Debug, Clone, Default)]
+pub struct JournalMergeOps {
+    pub favorite_track_ids: Vec<String>,
+    pub favorite_album_ids: Vec<String>,
+    pub playlists: Vec<(String, Vec<String>)>,
+    pub track_play_stats: Vec<TrackPlayStat>,
+    pub album_play_stats: Vec<AlbumPlayStat>,
+    pub lyric_offsets: Vec<(String, i64, i64)>,
+}
+
 /// Optional Schema v3 metadata sidecar for album upserts without requiring `models.rs` changes.
 #[derive(Debug, Clone, Default)]
 pub struct AlbumV3Meta<'a> {
@@ -150,6 +168,9 @@ pub struct AlbumV3Meta<'a> {
     pub work_key: &'a str,
     pub res_tier: &'a str,
     pub container: &'a str,
+    pub composer: &'a str,
+    pub label: &'a str,
+    pub catalog_no: &'a str,
     pub scan_generation: i64,
 }
 
@@ -926,6 +947,13 @@ impl Database {
                     title_alpha_bucket TEXT NOT NULL DEFAULT '#',
                     artist_sort_key TEXT NOT NULL DEFAULT '',
                     artist_alpha_bucket TEXT NOT NULL DEFAULT '#',
+                    composer TEXT NOT NULL DEFAULT '',
+                    label TEXT NOT NULL DEFAULT '',
+                    catalog_no TEXT NOT NULL DEFAULT '',
+                    composer_sort_key TEXT NOT NULL DEFAULT '',
+                    composer_alpha_bucket TEXT NOT NULL DEFAULT '#',
+                    label_sort_key TEXT NOT NULL DEFAULT '',
+                    label_alpha_bucket TEXT NOT NULL DEFAULT '#',
                     scan_generation INTEGER NOT NULL DEFAULT 0
                 );
 
@@ -961,7 +989,8 @@ impl Database {
                     artist_sort_key TEXT NOT NULL DEFAULT '',
                     artist_alpha_bucket TEXT NOT NULL DEFAULT '#',
                     res_tier TEXT NOT NULL DEFAULT '',
-                    container TEXT NOT NULL DEFAULT ''
+                    container TEXT NOT NULL DEFAULT '',
+                    composer TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS playlists (
@@ -1173,6 +1202,55 @@ impl Database {
                 "INTEGER NOT NULL DEFAULT 0",
                 &mut album_cols,
             )?;
+            Self::ensure_column(
+                &conn,
+                "local_albums",
+                "composer",
+                "TEXT NOT NULL DEFAULT ''",
+                &mut album_cols,
+            )?;
+            Self::ensure_column(
+                &conn,
+                "local_albums",
+                "label",
+                "TEXT NOT NULL DEFAULT ''",
+                &mut album_cols,
+            )?;
+            Self::ensure_column(
+                &conn,
+                "local_albums",
+                "catalog_no",
+                "TEXT NOT NULL DEFAULT ''",
+                &mut album_cols,
+            )?;
+            Self::ensure_column(
+                &conn,
+                "local_albums",
+                "composer_sort_key",
+                "TEXT NOT NULL DEFAULT ''",
+                &mut album_cols,
+            )?;
+            Self::ensure_column(
+                &conn,
+                "local_albums",
+                "composer_alpha_bucket",
+                "TEXT NOT NULL DEFAULT '#'",
+                &mut album_cols,
+            )?;
+            Self::ensure_column(
+                &conn,
+                "local_albums",
+                "label_sort_key",
+                "TEXT NOT NULL DEFAULT ''",
+                &mut album_cols,
+            )?;
+            Self::ensure_column(
+                &conn,
+                "local_albums",
+                "label_alpha_bucket",
+                "TEXT NOT NULL DEFAULT '#'",
+                &mut album_cols,
+            )?;
 
             let mut track_cols = Self::table_columns(&conn, "local_tracks")?;
             Self::ensure_column(&conn, "local_tracks", "cover_path", "TEXT", &mut track_cols)?;
@@ -1225,14 +1303,25 @@ impl Database {
                 "TEXT NOT NULL DEFAULT ''",
                 &mut track_cols,
             )?;
+            Self::ensure_column(
+                &conn,
+                "local_tracks",
+                "composer",
+                "TEXT NOT NULL DEFAULT ''",
+                &mut track_cols,
+            )?;
 
-            // Ensure all v2, v3, and v5 indexes exist AFTER table rebuild / column migrations.
+            // Ensure all v2, v3, v5, and v11 indexes exist AFTER table rebuild / column migrations.
             conn.execute_batch(
                 r#"
                 CREATE INDEX IF NOT EXISTS idx_local_albums_added ON local_albums(added_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_local_albums_fav ON local_albums(is_favorite);
                 CREATE INDEX IF NOT EXISTS idx_local_albums_folder_path ON local_albums(folder_path);
                 CREATE INDEX IF NOT EXISTS idx_local_albums_artist_nocase ON local_albums(artist COLLATE NOCASE);
+                CREATE INDEX IF NOT EXISTS idx_local_albums_composer_nocase ON local_albums(composer COLLATE NOCASE);
+                CREATE INDEX IF NOT EXISTS idx_local_albums_label_nocase ON local_albums(label COLLATE NOCASE);
+                CREATE INDEX IF NOT EXISTS idx_local_albums_catalog_no_nocase ON local_albums(catalog_no COLLATE NOCASE);
+                CREATE INDEX IF NOT EXISTS idx_local_tracks_composer_nocase ON local_tracks(composer COLLATE NOCASE);
                 CREATE INDEX IF NOT EXISTS idx_local_albums_album_artist_nocase ON local_albums(album_artist COLLATE NOCASE);
                 CREATE INDEX IF NOT EXISTS idx_local_albums_title_sort ON local_albums(title_sort_key COLLATE NOCASE, id);
                 CREATE INDEX IF NOT EXISTS idx_local_albums_artist_sort ON local_albums(artist_sort_key COLLATE NOCASE, title_sort_key COLLATE NOCASE);
@@ -1295,6 +1384,80 @@ impl Database {
                 "#,
             )?;
             conn.pragma_update(None, "user_version", 6)?;
+        }
+
+        if user_ver < 7 {
+            let mut album_cols = Self::table_columns(&conn, "local_albums")?;
+            Self::ensure_column(
+                &conn,
+                "local_albums",
+                "composer",
+                "TEXT NOT NULL DEFAULT ''",
+                &mut album_cols,
+            )?;
+            Self::ensure_column(
+                &conn,
+                "local_albums",
+                "label",
+                "TEXT NOT NULL DEFAULT ''",
+                &mut album_cols,
+            )?;
+            Self::ensure_column(
+                &conn,
+                "local_albums",
+                "catalog_no",
+                "TEXT NOT NULL DEFAULT ''",
+                &mut album_cols,
+            )?;
+            Self::ensure_column(
+                &conn,
+                "local_albums",
+                "composer_sort_key",
+                "TEXT NOT NULL DEFAULT ''",
+                &mut album_cols,
+            )?;
+            Self::ensure_column(
+                &conn,
+                "local_albums",
+                "composer_alpha_bucket",
+                "TEXT NOT NULL DEFAULT '#'",
+                &mut album_cols,
+            )?;
+            Self::ensure_column(
+                &conn,
+                "local_albums",
+                "label_sort_key",
+                "TEXT NOT NULL DEFAULT ''",
+                &mut album_cols,
+            )?;
+            Self::ensure_column(
+                &conn,
+                "local_albums",
+                "label_alpha_bucket",
+                "TEXT NOT NULL DEFAULT '#'",
+                &mut album_cols,
+            )?;
+
+            let mut track_cols = Self::table_columns(&conn, "local_tracks")?;
+            Self::ensure_column(
+                &conn,
+                "local_tracks",
+                "composer",
+                "TEXT NOT NULL DEFAULT ''",
+                &mut track_cols,
+            )?;
+
+            conn.execute_batch(
+                r#"
+                CREATE INDEX IF NOT EXISTS idx_local_albums_composer_nocase ON local_albums(composer COLLATE NOCASE);
+                CREATE INDEX IF NOT EXISTS idx_local_albums_label_nocase ON local_albums(label COLLATE NOCASE);
+                CREATE INDEX IF NOT EXISTS idx_local_albums_catalog_no_nocase ON local_albums(catalog_no COLLATE NOCASE);
+                CREATE INDEX IF NOT EXISTS idx_local_albums_composer_sort ON local_albums(composer_sort_key COLLATE NOCASE, title_sort_key COLLATE NOCASE);
+                CREATE INDEX IF NOT EXISTS idx_local_albums_label_sort ON local_albums(label_sort_key COLLATE NOCASE, title_sort_key COLLATE NOCASE);
+                CREATE INDEX IF NOT EXISTS idx_local_tracks_composer_nocase ON local_tracks(composer COLLATE NOCASE);
+                "#,
+            )?;
+            conn.pragma_update(None, "user_version", 7)?;
         }
 
         Ok(())
@@ -1703,6 +1866,13 @@ impl Database {
         let title_alpha_bucket = compute_bucket_string(&album.title);
         let artist_sort_key = compute_nonempty_sort_key(eff_artist_for_sort);
         let artist_alpha_bucket = compute_bucket_string(eff_artist_for_sort);
+        let eff_composer = meta.composer.trim();
+        let eff_label = meta.label.trim();
+        let eff_catalog_no = meta.catalog_no.trim();
+        let composer_sort_key = compute_nonempty_sort_key(eff_composer);
+        let composer_alpha_bucket = compute_bucket_string(eff_composer);
+        let label_sort_key = compute_nonempty_sort_key(eff_label);
+        let label_alpha_bucket = compute_bucket_string(eff_label);
         let disc_count = meta.disc_count.max(1);
 
         let conn = self.lock().map_err(|e| e.to_string())?;
@@ -1715,6 +1885,8 @@ impl Database {
                 album_artist, edition, release_year, disc_count, source_type,
                 work_key, res_tier, container,
                 title_sort_key, title_alpha_bucket, artist_sort_key, artist_alpha_bucket,
+                composer, label, catalog_no,
+                composer_sort_key, composer_alpha_bucket, label_sort_key, label_alpha_bucket,
                 scan_generation
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
@@ -1723,7 +1895,9 @@ impl Database {
                 ?14, ?15, ?16, ?17, ?18,
                 ?19, ?20, ?21,
                 ?22, ?23, ?24, ?25,
-                ?26
+                ?26, ?27, ?28,
+                ?29, ?30, ?31, ?32,
+                ?33
             )
             ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
@@ -1753,6 +1927,13 @@ impl Database {
                 title_alpha_bucket = excluded.title_alpha_bucket,
                 artist_sort_key = excluded.artist_sort_key,
                 artist_alpha_bucket = excluded.artist_alpha_bucket,
+                composer = CASE WHEN excluded.composer != '' THEN excluded.composer ELSE local_albums.composer END,
+                label = CASE WHEN excluded.label != '' THEN excluded.label ELSE local_albums.label END,
+                catalog_no = CASE WHEN excluded.catalog_no != '' THEN excluded.catalog_no ELSE local_albums.catalog_no END,
+                composer_sort_key = CASE WHEN excluded.composer != '' THEN excluded.composer_sort_key ELSE local_albums.composer_sort_key END,
+                composer_alpha_bucket = CASE WHEN excluded.composer != '' THEN excluded.composer_alpha_bucket ELSE local_albums.composer_alpha_bucket END,
+                label_sort_key = CASE WHEN excluded.label != '' THEN excluded.label_sort_key ELSE local_albums.label_sort_key END,
+                label_alpha_bucket = CASE WHEN excluded.label != '' THEN excluded.label_alpha_bucket ELSE local_albums.label_alpha_bucket END,
                 scan_generation = CASE WHEN excluded.scan_generation > 0 THEN excluded.scan_generation ELSE local_albums.scan_generation END
             "#,
             params![
@@ -1781,6 +1962,13 @@ impl Database {
                 title_alpha_bucket,
                 artist_sort_key,
                 artist_alpha_bucket,
+                eff_composer,
+                eff_label,
+                eff_catalog_no,
+                composer_sort_key,
+                composer_alpha_bucket,
+                label_sort_key,
+                label_alpha_bucket,
                 meta.scan_generation,
             ],
         )
@@ -1842,6 +2030,9 @@ impl Database {
             meta.container.trim()
         };
 
+        let eff_composer = meta.composer.trim();
+        let eff_label = meta.label.trim();
+        let eff_catalog_no = meta.catalog_no.trim();
         conn.execute(
             "UPDATE local_albums
              SET album_artist = ?2,
@@ -1856,6 +2047,13 @@ impl Database {
                  title_alpha_bucket = ?11,
                  artist_sort_key = ?12,
                  artist_alpha_bucket = ?13,
+                 composer = CASE WHEN ?15 != '' THEN ?15 ELSE composer END,
+                 label = CASE WHEN ?16 != '' THEN ?16 ELSE label END,
+                 catalog_no = CASE WHEN ?17 != '' THEN ?17 ELSE catalog_no END,
+                 composer_sort_key = CASE WHEN ?15 != '' THEN ?18 ELSE composer_sort_key END,
+                 composer_alpha_bucket = CASE WHEN ?15 != '' THEN ?19 ELSE composer_alpha_bucket END,
+                 label_sort_key = CASE WHEN ?16 != '' THEN ?20 ELSE label_sort_key END,
+                 label_alpha_bucket = CASE WHEN ?16 != '' THEN ?21 ELSE label_alpha_bucket END,
                  scan_generation = CASE WHEN ?14 > 0 THEN ?14 ELSE scan_generation END
              WHERE id = ?1",
             params![
@@ -1873,9 +2071,52 @@ impl Database {
                 compute_nonempty_sort_key(eff_artist_for_sort),
                 compute_bucket_string(eff_artist_for_sort),
                 meta.scan_generation,
+                eff_composer,
+                eff_label,
+                eff_catalog_no,
+                compute_nonempty_sort_key(eff_composer),
+                compute_bucket_string(eff_composer),
+                compute_nonempty_sort_key(eff_label),
+                compute_bucket_string(eff_label),
             ],
         )
         .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Persist per-track `composer` tags in batch after `replace_album_tracks_v3` without breaking
+    /// existing `LocalTrack` struct literals.
+    pub fn set_album_track_composers(
+        &self,
+        album_id: &str,
+        by_track_id: &HashMap<String, String>,
+        album_fallback_composer: &str,
+    ) -> Result<(), String> {
+        let fallback = album_fallback_composer.trim();
+        if by_track_id.is_empty() && fallback.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        if !fallback.is_empty() {
+            tx.execute(
+                "UPDATE local_tracks SET composer = ?2 WHERE album_id = ?1 AND composer = ''",
+                params![album_id, fallback],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if !by_track_id.is_empty() {
+            let mut stmt = tx
+                .prepare("UPDATE local_tracks SET composer = ?2 WHERE id = ?1")
+                .map_err(|e| e.to_string())?;
+            for (tid, comp) in by_track_id {
+                let c = comp.trim();
+                if !c.is_empty() {
+                    stmt.execute(params![tid, c]).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1926,6 +2167,9 @@ impl Database {
             source_type: row.get(18)?,
             res_tier: row.get(19)?,
             container: row.get(20)?,
+            composer: row.get(21)?,
+            label: row.get(22)?,
+            catalog_no: row.get(23)?,
         })
     }
 
@@ -1960,6 +2204,9 @@ impl Database {
             container: row.get(20)?,
             title_alpha_bucket: row.get(21)?,
             artist_alpha_bucket: row.get(22)?,
+            composer: row.get(23)?,
+            label: row.get(24)?,
+            catalog_no: row.get(25)?,
         })
     }
 
@@ -2239,8 +2486,14 @@ impl Database {
                         OR LOWER(la.artist) LIKE ?{idx}
                         OR LOWER(la.album_artist) LIKE ?{idx}
                         OR LOWER(la.edition) LIKE ?{idx}
+                        OR LOWER(la.composer) LIKE ?{idx}
+                        OR LOWER(la.label) LIKE ?{idx}
+                        OR LOWER(la.catalog_no) LIKE ?{idx}
+                        OR CAST(COALESCE(la.release_year, '') AS TEXT) LIKE ?{idx}
                         OR LOWER(la.title_sort_key) LIKE ?{pidx}
-                        OR LOWER(la.artist_sort_key) LIKE ?{pidx})"
+                        OR LOWER(la.artist_sort_key) LIKE ?{pidx}
+                        OR LOWER(la.composer_sort_key) LIKE ?{pidx}
+                        OR LOWER(la.label_sort_key) LIKE ?{pidx})"
                 ));
             } else {
                 where_sql.push_str(&format!(
@@ -2248,8 +2501,14 @@ impl Database {
                         OR LOWER(la.artist) LIKE ?{idx}
                         OR LOWER(la.album_artist) LIKE ?{idx}
                         OR LOWER(la.edition) LIKE ?{idx}
+                        OR LOWER(la.composer) LIKE ?{idx}
+                        OR LOWER(la.label) LIKE ?{idx}
+                        OR LOWER(la.catalog_no) LIKE ?{idx}
+                        OR CAST(COALESCE(la.release_year, '') AS TEXT) LIKE ?{idx}
                         OR LOWER(la.title_sort_key) LIKE ?{idx}
-                        OR LOWER(la.artist_sort_key) LIKE ?{idx})"
+                        OR LOWER(la.artist_sort_key) LIKE ?{idx}
+                        OR LOWER(la.composer_sort_key) LIKE ?{idx}
+                        OR LOWER(la.label_sort_key) LIKE ?{idx})"
                 ));
             }
         }
@@ -2989,6 +3248,452 @@ impl Database {
             out.push(row.map_err(|e| e.to_string())?);
         }
         Ok(out)
+    }
+
+    /// Multi-dimensional directory aggregation (`"artist"` | `"composer"` | `"label"`).
+    pub fn list_dimension_summary_sorted_with_total(
+        &self,
+        dimension: Option<&str>,
+        query: Option<&str>,
+        sort: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<ArtistSummaryRow>, u32), String> {
+        let dim = dimension
+            .map(str::trim)
+            .unwrap_or("artist")
+            .to_ascii_lowercase();
+        let (col, sort_col, bucket_col) = match dim.as_str() {
+            "composer" => ("la.composer", "la.composer_sort_key", "la.composer_alpha_bucket"),
+            "label" => ("la.label", "la.label_sort_key", "la.label_alpha_bucket"),
+            _ => {
+                return self.list_artists_summary_sorted_with_total(query, sort, offset, limit);
+            }
+        };
+
+        let effective_limit = if limit == 0 {
+            DEFAULT_PAGE_LIMIT as usize
+        } else {
+            limit.min(MAX_PAGE_LIMIT as usize)
+        };
+        let mut where_sql = format!(" WHERE TRIM({col}) != ''");
+        let mut bind_params: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            let pattern = format!("%{}%", q.to_lowercase());
+            bind_params.push(rusqlite::types::Value::Text(pattern));
+            let idx = bind_params.len();
+            let pinyin_q = compute_pinyin_sort_key(q);
+            if !pinyin_q.is_empty() && pinyin_q != q.to_lowercase() {
+                bind_params.push(rusqlite::types::Value::Text(format!("%{pinyin_q}%")));
+                let pidx = bind_params.len();
+                where_sql.push_str(&format!(
+                    " AND (LOWER({col}) LIKE ?{idx} OR LOWER({sort_col}) LIKE ?{pidx})"
+                ));
+            } else {
+                where_sql.push_str(&format!(
+                    " AND (LOWER({col}) LIKE ?{idx} OR LOWER({sort_col}) LIKE ?{idx})"
+                ));
+            }
+        }
+        let order_sql = match sort
+            .map(str::trim)
+            .unwrap_or("alpha")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "albums_desc" | "albums" => "album_count DESC, track_count DESC, artist_sort_key COLLATE NOCASE ASC",
+            "tracks_desc" | "tracks" => "track_count DESC, album_count DESC, artist_sort_key COLLATE NOCASE ASC",
+            _ => "CASE WHEN artist_alpha_bucket = '#' THEN 0 ELSE 1 END ASC, artist_alpha_bucket ASC, artist_sort_key COLLATE NOCASE ASC, eff_artist COLLATE NOCASE ASC",
+        };
+
+        let conn = self.lock().map_err(|e| e.to_string())?;
+        let count_sql = format!("SELECT COUNT(DISTINCT TRIM({col})) FROM local_albums la{where_sql}");
+        let count_refs: Vec<&dyn rusqlite::ToSql> = bind_params
+            .iter()
+            .map(|v| v as &dyn rusqlite::ToSql)
+            .collect();
+        let total: i64 = conn
+            .query_row(&count_sql, count_refs.as_slice(), |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+
+        bind_params.push(rusqlite::types::Value::Integer(effective_limit as i64));
+        let limit_idx = bind_params.len();
+        bind_params.push(rusqlite::types::Value::Integer(offset as i64));
+        let offset_idx = bind_params.len();
+
+        let page_sql = format!(
+            "SELECT
+                eff_artist,
+                artist_sort_key,
+                artist_alpha_bucket,
+                album_count,
+                track_count,
+                total_duration_secs,
+                cover_path,
+                max_sample_rate,
+                max_bit_depth
+             FROM (
+                SELECT
+                    TRIM({col}) AS eff_artist,
+                    MIN({sort_col}) AS artist_sort_key,
+                    MIN(COALESCE(NULLIF({bucket_col}, ''), '#')) AS artist_alpha_bucket,
+                    COUNT(1) AS album_count,
+                    COALESCE(SUM(la.track_count), 0) AS track_count,
+                    COALESCE(SUM(la.total_duration_secs), 0.0) AS total_duration_secs,
+                    MAX(CASE WHEN la.cover_path IS NOT NULL AND la.cover_path != '' THEN la.cover_path ELSE NULL END) AS cover_path,
+                    COALESCE(MAX(la.sample_rate), 0) AS max_sample_rate,
+                    COALESCE(MAX(la.bit_depth), 0) AS max_bit_depth
+                FROM local_albums la{where_sql}
+                GROUP BY eff_artist
+             )
+             ORDER BY {order_sql}
+             LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+        );
+
+        let mut stmt = conn.prepare(&page_sql).map_err(|e| e.to_string())?;
+        let page_refs: Vec<&dyn rusqlite::ToSql> = bind_params
+            .iter()
+            .map(|v| v as &dyn rusqlite::ToSql)
+            .collect();
+        let rows = stmt
+            .query_map(page_refs.as_slice(), |row| {
+                let ac: i64 = row.get(3)?;
+                let tc: i64 = row.get(4)?;
+                let sr: i64 = row.get(7)?;
+                let bd: i64 = row.get(8)?;
+                Ok(ArtistSummaryRow {
+                    artist: row.get(0)?,
+                    artist_sort_key: row.get(1)?,
+                    artist_alpha_bucket: row.get(2)?,
+                    album_count: ac.max(0) as u32,
+                    track_count: tc.max(0) as u32,
+                    total_duration_secs: row.get(5)?,
+                    cover_path: row.get(6)?,
+                    max_sample_rate: sr.max(0) as u32,
+                    max_bit_depth: bd.max(0) as u16,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok((out, total.max(0) as u32))
+    }
+
+    /// Compute alpha buckets for `"artist"` | `"composer"` | `"label"`.
+    pub fn compute_dimension_alpha_buckets(
+        &self,
+        dimension: Option<&str>,
+        query: Option<&str>,
+    ) -> AppResult<Vec<TrackAlphaBucket>> {
+        let dim = dimension
+            .map(str::trim)
+            .unwrap_or("artist")
+            .to_ascii_lowercase();
+        let (col, sort_col, bucket_col) = match dim.as_str() {
+            "composer" => ("la.composer", "la.composer_sort_key", "la.composer_alpha_bucket"),
+            "label" => ("la.label", "la.label_sort_key", "la.label_alpha_bucket"),
+            _ => return self.compute_artist_alpha_buckets(query),
+        };
+        let mut where_sql = format!(" WHERE TRIM({col}) != ''");
+        let mut bind_params: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            let pattern = format!("%{}%", q.to_lowercase());
+            bind_params.push(rusqlite::types::Value::Text(pattern));
+            let idx = bind_params.len();
+            where_sql.push_str(&format!(
+                " AND (LOWER({col}) LIKE ?{idx} OR LOWER({sort_col}) LIKE ?{idx})"
+            ));
+        }
+        let sql = format!(
+            "SELECT bucket, COUNT(1) AS cnt
+             FROM (
+                 SELECT TRIM({col}) AS eff_val,
+                        MIN(COALESCE(NULLIF({bucket_col}, ''), '#')) AS bucket
+                 FROM local_albums la{where_sql}
+                 GROUP BY eff_val
+             )
+             GROUP BY bucket
+             ORDER BY CASE WHEN bucket = '#' THEN 0 ELSE 1 END ASC, bucket ASC"
+        );
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(&sql)?;
+        let params_refs: Vec<&dyn rusqlite::ToSql> = bind_params
+            .iter()
+            .map(|v| v as &dyn rusqlite::ToSql)
+            .collect();
+        let rows = stmt.query_map(params_refs.as_slice(), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut running = 0u32;
+        let mut buckets = Vec::with_capacity(27);
+        for row in rows {
+            let (bucket, cnt) = row?;
+            buckets.push(TrackAlphaBucket {
+                bucket,
+                offset_index: running,
+            });
+            running = running.saturating_add(cnt.max(0) as u32);
+        }
+        Ok(buckets)
+    }
+
+    /// Return enriched albums belonging to a `"artist"` | `"composer"` | `"label"` entry.
+    pub fn list_dimension_albums_enriched(
+        &self,
+        dimension: Option<&str>,
+        name: &str,
+    ) -> Result<Vec<EnrichedLocalAlbum>, String> {
+        let dim = dimension
+            .map(str::trim)
+            .unwrap_or("artist")
+            .to_ascii_lowercase();
+        let target = name.trim();
+        if target.is_empty() {
+            return Ok(Vec::new());
+        }
+        let where_clause = match dim.as_str() {
+            "composer" => "la.composer = ?1 COLLATE NOCASE",
+            "label" => "la.label = ?1 COLLATE NOCASE",
+            _ => return self.list_artist_albums_enriched(target),
+        };
+        let conn = self.lock().map_err(|e| e.to_string())?;
+        let sql = format!(
+            "SELECT {ALBUM_ENRICHED_SELECT_COLUMNS}
+             FROM local_albums la
+             WHERE {where_clause}
+             ORDER BY COALESCE(la.release_year, 0) DESC, la.title_sort_key COLLATE NOCASE ASC, la.id ASC"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![target], Self::row_to_enriched_album)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// Return tracks belonging to a `"artist"` | `"composer"` | `"label"` entry.
+    pub fn list_dimension_tracks(
+        &self,
+        dimension: Option<&str>,
+        name: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<LocalTrack>, String> {
+        let dim = dimension
+            .map(str::trim)
+            .unwrap_or("artist")
+            .to_ascii_lowercase();
+        let target = name.trim();
+        if target.is_empty() {
+            return Ok(Vec::new());
+        }
+        let effective_limit = if limit == 0 {
+            DEFAULT_PAGE_LIMIT as usize
+        } else {
+            limit.min(MAX_PAGE_LIMIT as usize)
+        };
+        let sql = match dim.as_str() {
+            "composer" => format!(
+                "SELECT {TRACK_SELECT_COLUMNS}
+                 FROM local_tracks lt
+                 LEFT JOIN local_albums la ON la.id = lt.album_id
+                 WHERE lt.composer = ?1 COLLATE NOCASE
+                    OR la.composer = ?1 COLLATE NOCASE
+                 ORDER BY la.title_sort_key COLLATE NOCASE ASC, lt.disc_no ASC, lt.track_no ASC, lt.id ASC
+                 LIMIT ?2 OFFSET ?3"
+            ),
+            "label" => format!(
+                "SELECT {TRACK_SELECT_COLUMNS}
+                 FROM local_tracks lt
+                 INNER JOIN local_albums la ON la.id = lt.album_id
+                 WHERE la.label = ?1 COLLATE NOCASE
+                 ORDER BY la.title_sort_key COLLATE NOCASE ASC, lt.disc_no ASC, lt.track_no ASC, lt.id ASC
+                 LIMIT ?2 OFFSET ?3"
+            ),
+            _ => return self.list_artist_tracks(target, offset, limit),
+        };
+        let conn = self.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(
+                params![target, effective_limit as i64, offset as i64],
+                Self::row_to_track,
+            )
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically update renamed track paths & stable IDs in-place inside a single SQLite
+    /// transaction while preserving `is_favorite`, `playlist_tracks` ordering, `audio-cover://` URIs,
+    /// `track_play_stats`, `play_history_log`, and `local_file_probe_cache`.
+    /// Each tuple is `(old_track_id, new_track_id, old_path, new_path, old_cover_uri, new_cover_uri)`.
+    pub fn update_renamed_track_paths_in_place(
+        &self,
+        album_id: &str,
+        renames: &[(String, String, String, String, String, String)],
+    ) -> Result<(), String> {
+        if renames.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+        // 1. Snapshot and detach playlist memberships for tracks whose IDs are changing.
+        let mut saved_playlists: Vec<(String, String, i64, i64)> = Vec::new();
+        for (old_id, new_id, _, _, _, _) in renames {
+            if old_id == new_id {
+                continue;
+            }
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT playlist_id, position, added_at FROM playlist_tracks WHERE track_id = ?1",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![old_id], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                    })
+                    .map_err(|e| e.to_string())?;
+                for row in rows {
+                    let (pid, pos, added_at) = row.map_err(|e| e.to_string())?;
+                    saved_playlists.push((pid, new_id.clone(), pos, added_at));
+                }
+            }
+            tx.execute(
+                "DELETE FROM playlist_tracks WHERE track_id = ?1",
+                params![old_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        // 2. Phase A: move changing track IDs to collision-free temporary IDs.
+        let tmp_prefix = format!("__normtmp_{}_", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        for (idx, (old_id, new_id, _, _, _, _)) in renames.iter().enumerate() {
+            if old_id != new_id {
+                let tmp_id = format!("{tmp_prefix}{idx}");
+                tx.execute(
+                    "UPDATE local_tracks SET id = ?1 WHERE id = ?2",
+                    params![tmp_id, old_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        // 3. Phase B: commit final track IDs, file paths, cover URIs, stats, and probe cache.
+        for (idx, (old_id, new_id, old_path, new_path, old_cover, new_cover)) in
+            renames.iter().enumerate()
+        {
+            let cur_id = if old_id != new_id {
+                format!("{tmp_prefix}{idx}")
+            } else {
+                old_id.clone()
+            };
+            tx.execute(
+                "UPDATE local_tracks
+                 SET id = ?1,
+                     file_path = ?2,
+                     cover_path = CASE WHEN cover_path = ?3 THEN ?4 ELSE cover_path END
+                 WHERE id = ?5",
+                params![new_id, new_path, old_cover, new_cover, cur_id],
+            )
+            .map_err(|e| e.to_string())?;
+
+            tx.execute(
+                "UPDATE local_albums
+                 SET cover_path = ?2
+                 WHERE id = ?1 AND cover_path = ?3",
+                params![album_id, new_cover, old_cover],
+            )
+            .map_err(|e| e.to_string())?;
+
+            let _ = tx.execute(
+                "UPDATE track_play_stats SET file_path = ?1 WHERE file_path = ?2",
+                params![new_path, old_path],
+            );
+            let _ = tx.execute(
+                "UPDATE play_history_log SET file_path = ?1 WHERE file_path = ?2",
+                params![new_path, old_path],
+            );
+
+            let old_norm = crate::audio::scanner::normalize_path_key_lexical(Path::new(old_path));
+            let new_norm = crate::audio::scanner::normalize_path_key_lexical(Path::new(new_path));
+            if old_norm != new_norm {
+                let _ = tx.execute(
+                    "UPDATE OR REPLACE local_file_probe_cache SET file_path = ?1 WHERE file_path = ?2",
+                    params![new_norm, old_norm],
+                );
+            }
+        }
+
+        // 4. Re-attach saved playlist entries onto the migrated track IDs.
+        for (pid, new_id, pos, added_at) in saved_playlists {
+            tx.execute(
+                "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position, added_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![pid, new_id, pos, added_at],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Update parsed `(disc_no, track_no, title, artist)` in-place after `filename_to_tags` writeback,
+    /// preserving track IDs, favorites, playlists, and play statistics.
+    pub fn update_track_parsed_tags_batch(
+        &self,
+        updates: &[(String, u32, u32, String, String)],
+    ) -> Result<(), String> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "UPDATE local_tracks
+                     SET disc_no = ?2,
+                         track_no = ?3,
+                         title = CASE WHEN ?4 != '' THEN ?4 ELSE title END,
+                         artist = CASE WHEN ?5 != '' THEN ?5 ELSE artist END,
+                         title_sort_key = CASE WHEN ?4 != '' THEN ?6 ELSE title_sort_key END,
+                         title_alpha_bucket = CASE WHEN ?4 != '' THEN ?7 ELSE title_alpha_bucket END,
+                         artist_sort_key = CASE WHEN ?5 != '' THEN ?8 ELSE artist_sort_key END,
+                         artist_alpha_bucket = CASE WHEN ?5 != '' THEN ?9 ELSE artist_alpha_bucket END
+                     WHERE id = ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            for (tid, disc_no, track_no, title, artist) in updates {
+                let t = title.trim();
+                let a = artist.trim();
+                stmt.execute(params![
+                    tid,
+                    (*disc_no).max(1) as i64,
+                    (*track_no).max(1) as i64,
+                    t,
+                    a,
+                    compute_nonempty_sort_key(t),
+                    compute_bucket_string(t),
+                    compute_nonempty_sort_key(a),
+                    compute_bucket_string(a),
+                ])
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn update_local_album_cover(
@@ -4608,8 +5313,12 @@ impl Database {
                     " AND (LOWER(lt.title) LIKE ?{idx}
                         OR LOWER(lt.artist) LIKE ?{idx}
                         OR LOWER(lt.album_artist) LIKE ?{idx}
+                        OR LOWER(lt.composer) LIKE ?{idx}
                         OR LOWER(lt.file_path) LIKE ?{idx}
                         OR LOWER(COALESCE(la.title, '')) LIKE ?{idx}
+                        OR LOWER(COALESCE(la.composer, '')) LIKE ?{idx}
+                        OR LOWER(COALESCE(la.label, '')) LIKE ?{idx}
+                        OR LOWER(COALESCE(la.catalog_no, '')) LIKE ?{idx}
                         OR LOWER(lt.title_sort_key) LIKE ?{pidx}
                         OR LOWER(lt.artist_sort_key) LIKE ?{pidx})"
                 ));
@@ -4618,8 +5327,12 @@ impl Database {
                     " AND (LOWER(lt.title) LIKE ?{idx}
                         OR LOWER(lt.artist) LIKE ?{idx}
                         OR LOWER(lt.album_artist) LIKE ?{idx}
+                        OR LOWER(lt.composer) LIKE ?{idx}
                         OR LOWER(lt.file_path) LIKE ?{idx}
                         OR LOWER(COALESCE(la.title, '')) LIKE ?{idx}
+                        OR LOWER(COALESCE(la.composer, '')) LIKE ?{idx}
+                        OR LOWER(COALESCE(la.label, '')) LIKE ?{idx}
+                        OR LOWER(COALESCE(la.catalog_no, '')) LIKE ?{idx}
                         OR LOWER(lt.title_sort_key) LIKE ?{idx}
                         OR LOWER(lt.artist_sort_key) LIKE ?{idx})"
                 ));
@@ -5466,6 +6179,182 @@ impl Database {
         Ok(())
     }
 
+    /// Export all persisted lyric offsets (`(track_key, offset_ms, updated_at)`).
+    pub fn export_all_track_lyric_offsets(&self) -> AppResult<Vec<(String, i64, i64)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT track_key, offset_ms, updated_at FROM track_lyric_offsets WHERE offset_ms != 0",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Execute an atomic cross-platform listening journal merge inside a single SQLite transaction.
+    pub fn apply_listening_journal_merge_tx(
+        &self,
+        ops: &JournalMergeOps,
+    ) -> Result<crate::ecosystem::journal_sync::JournalMergeSummary, String> {
+        let mut conn = self.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp();
+
+        let mut merged_fav_tracks = 0usize;
+        for tid in &ops.favorite_track_ids {
+            let changed = tx
+                .execute(
+                    "UPDATE local_tracks SET is_favorite = 1 WHERE id = ?1 AND is_favorite = 0",
+                    params![tid],
+                )
+                .map_err(|e| e.to_string())?;
+            merged_fav_tracks += changed;
+        }
+
+        let mut merged_fav_albums = 0usize;
+        for aid in &ops.favorite_album_ids {
+            let changed = tx
+                .execute(
+                    "UPDATE local_albums SET is_favorite = 1 WHERE id = ?1 AND is_favorite = 0",
+                    params![aid],
+                )
+                .map_err(|e| e.to_string())?;
+            merged_fav_albums += changed;
+        }
+
+        let mut merged_playlists = 0usize;
+        let mut merged_playlist_tracks = 0usize;
+        for (pl_name, track_ids) in &ops.playlists {
+            let existing_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM playlists WHERE name = ?1 COLLATE NOCASE LIMIT 1",
+                    params![pl_name],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let pid = if let Some(ref id) = existing_id {
+                id.clone()
+            } else {
+                let new_id = uuid::Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO playlists (id, name, created_at) VALUES (?1, ?2, ?3)",
+                    params![new_id, pl_name, now],
+                )
+                .map_err(|e| e.to_string())?;
+                merged_playlists += 1;
+                new_id
+            };
+            let mut next_pos: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(position), 0) FROM playlist_tracks WHERE playlist_id = ?1",
+                    params![pid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+                + 1;
+            let mut added_here = 0usize;
+            for tid in track_ids {
+                let changed = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position, added_at)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![pid, tid, next_pos, now],
+                    )
+                    .map_err(|e| e.to_string())?;
+                if changed > 0 {
+                    next_pos += 1;
+                    added_here += 1;
+                }
+            }
+            merged_playlist_tracks += added_here;
+            if added_here > 0 && existing_id.is_some() {
+                merged_playlists += 1;
+            }
+        }
+
+        let mut merged_play_stats = 0usize;
+        for st in &ops.track_play_stats {
+            let changed = tx
+                .execute(
+                    "INSERT INTO track_play_stats (
+                        track_key, file_path, cue_path, title, artist, album_title,
+                        play_count, skip_count, last_played_at, total_listened_secs
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     ON CONFLICT(track_key) DO UPDATE SET
+                        play_count = MAX(track_play_stats.play_count, excluded.play_count),
+                        skip_count = MAX(track_play_stats.skip_count, excluded.skip_count),
+                        last_played_at = MAX(track_play_stats.last_played_at, excluded.last_played_at),
+                        total_listened_secs = MAX(track_play_stats.total_listened_secs, excluded.total_listened_secs)",
+                    params![
+                        st.track_key,
+                        st.file_path,
+                        st.cue_path,
+                        st.title,
+                        st.artist,
+                        st.album_title,
+                        st.play_count as i64,
+                        st.skip_count as i64,
+                        st.last_played_at,
+                        st.total_listened_secs,
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            merged_play_stats += changed;
+        }
+
+        let mut merged_album_stats = 0usize;
+        for st in &ops.album_play_stats {
+            let changed = tx
+                .execute(
+                    "INSERT INTO album_play_stats (album_id, play_count, last_played_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(album_id) DO UPDATE SET
+                        play_count = MAX(album_play_stats.play_count, excluded.play_count),
+                        last_played_at = MAX(album_play_stats.last_played_at, excluded.last_played_at)",
+                    params![st.album_id, st.play_count as i64, st.last_played_at],
+                )
+                .map_err(|e| e.to_string())?;
+            merged_album_stats += changed;
+        }
+
+        let mut merged_lyric_offsets = 0usize;
+        for (tkey, offset_ms, updated_at) in &ops.lyric_offsets {
+            let changed = tx
+                .execute(
+                    "INSERT INTO track_lyric_offsets (track_key, offset_ms, updated_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(track_key) DO UPDATE SET
+                        offset_ms = CASE WHEN excluded.updated_at >= track_lyric_offsets.updated_at THEN excluded.offset_ms ELSE track_lyric_offsets.offset_ms END,
+                        updated_at = MAX(track_lyric_offsets.updated_at, excluded.updated_at)",
+                    params![tkey, *offset_ms, *updated_at],
+                )
+                .map_err(|e| e.to_string())?;
+            merged_lyric_offsets += changed;
+        }
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(crate::ecosystem::journal_sync::JournalMergeSummary {
+            merged_favorites: merged_fav_tracks + merged_fav_albums,
+            merged_favorite_tracks: merged_fav_tracks,
+            merged_favorite_albums: merged_fav_albums,
+            merged_playlists,
+            merged_playlist_tracks,
+            merged_play_stats,
+            merged_album_stats,
+            merged_lyric_offsets,
+            unmatched_count: 0,
+        })
+    }
+
     /// Retrieve persisted per-track synced lyrics timeline calibration offset in milliseconds.
     pub fn get_track_lyric_offset_ms(&self, track_key: &str) -> AppResult<i64> {
         let key = track_key.trim();
@@ -5597,6 +6486,9 @@ impl Database {
                         source_type: brief.source_type,
                         res_tier: brief.res_tier,
                         container: brief.container,
+                        composer: brief.composer,
+                        label: brief.label,
+                        catalog_no: brief.catalog_no,
                     });
                     albums_total = albums_total.saturating_add(1);
                 }
@@ -7899,6 +8791,7 @@ mod tests {
                 res_tier: "sacd_iso",
                 container: "sacd_dst",
                 scan_generation: 2,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -7914,6 +8807,7 @@ mod tests {
                 res_tier: "sacd_iso",
                 container: "sacd_dst",
                 scan_generation: 2,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -8036,6 +8930,7 @@ mod tests {
                 res_tier: "cd",
                 container: "wav_aiff",
                 scan_generation: 1,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -8051,6 +8946,7 @@ mod tests {
                 res_tier: "dsd128",
                 container: "dsf_dff",
                 scan_generation: 1,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -8509,9 +9405,9 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 6);
+        assert_eq!(ver, 7);
 
-        // Insert a raw row with blank `res_tier` AFTER user_version == 6 and re-open:
+        // Insert a raw row with blank `res_tier` AFTER user_version == 7 and re-open:
         // the cold-start gate MUST skip `backfill_v3_sort_and_spec_columns`.
         db.lock()
             .unwrap()

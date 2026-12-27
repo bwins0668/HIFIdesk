@@ -40,6 +40,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
@@ -92,6 +93,7 @@ import net.cnhifi.hiresdap.state.CoverManagerUiState
 import net.cnhifi.hiresdap.state.LocalAlbum
 import net.cnhifi.hiresdap.state.LocalTrack
 import net.cnhifi.hiresdap.state.OnlineCoverCandidate
+import net.cnhifi.hiresdap.state.TagFilenameNormPreview
 import net.cnhifi.hiresdap.state.ToastTone
 import net.cnhifi.hiresdap.ui.components.AlbumThumbImage
 import net.cnhifi.hiresdap.ui.components.BadgeTone
@@ -236,6 +238,8 @@ fun CoverTagEditorSheet(
                 onApplyLocalCoverFile = viewModel::applyLocalCoverFile,
                 onExtractEmbeddedCover = viewModel::extractEmbeddedCover,
                 onSaveMetadata = viewModel::updateAlbumMetadata,
+                onPreviewNorm = viewModel::previewTagFilenameNorm,
+                onApplyNorm = viewModel::applyTagFilenameNorm,
                 onNotifyError = { msg -> viewModel.pushToast(msg, ToastTone.ERROR) },
             )
         }
@@ -681,6 +685,8 @@ fun CoverTagEditorSheetContent(
     knownAlbumTracks: List<LocalTrack> = emptyList(),
     onApplyLocalCoverFile: (albumId: String, filePath: String, writeToFolder: Boolean, embedTracks: Boolean) -> Unit = { _, _, _, _ -> },
     onExtractEmbeddedCover: (albumId: String) -> Unit = {},
+    onPreviewNorm: (albumId: String, direction: String, template: String) -> Unit = { _, _, _ -> },
+    onApplyNorm: (albumId: String, direction: String, template: String) -> Unit = { _, _, _ -> },
     onNotifyError: (String) -> Unit = {},
 ) {
     val album = state.album ?: return
@@ -838,7 +844,7 @@ fun CoverTagEditorSheetContent(
             }
         }
 
-        // 2-Segment Mode Bar (>= 44dp touch targets)
+        // 3-Segment Mode Bar (>= 44dp touch targets, clean fit on 375dp)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -850,17 +856,24 @@ fun CoverTagEditorSheetContent(
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             SheetSegmentPill(
-                label = "四源与本地封面",
+                label = "封面图",
                 icon = Icons.Rounded.Image,
                 selected = activeTab == 0,
                 onClick = { activeTab = 0 },
                 modifier = Modifier.weight(1f),
             )
             SheetSegmentPill(
-                label = "音频标签与目录",
+                label = "专辑标签",
                 icon = Icons.Rounded.Edit,
                 selected = activeTab == 1,
                 onClick = { activeTab = 1 },
+                modifier = Modifier.weight(1f),
+            )
+            SheetSegmentPill(
+                label = "规范化",
+                icon = Icons.Rounded.AutoFixHigh,
+                selected = activeTab == 2,
+                onClick = { activeTab = 2 },
                 modifier = Modifier.weight(1f),
             )
         }
@@ -910,7 +923,7 @@ fun CoverTagEditorSheetContent(
                     .fillMaxWidth()
                     .weight(1f, fill = false),
             )
-        } else {
+        } else if (activeTab == 1) {
             AudioTagEditorTabBody(
                 album = album,
                 applying = state.applying,
@@ -955,6 +968,273 @@ fun CoverTagEditorSheetContent(
                     .fillMaxWidth()
                     .weight(1f, fill = false),
             )
+        } else {
+            TagFilenameNormTabBody(
+                album = album,
+                preview = state.normPreview?.takeIf { it.albumId == album.id },
+                loading = state.normLoading,
+                applying = state.applying,
+                error = state.error,
+                onPreview = { dir, tpl -> onPreviewNorm(album.id, dir, tpl) },
+                onApply = { dir, tpl -> onApplyNorm(album.id, dir, tpl) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false),
+            )
+        }
+    }
+}
+
+@Composable
+private fun TagFilenameNormTabBody(
+    album: LocalAlbum,
+    preview: TagFilenameNormPreview?,
+    loading: Boolean,
+    applying: Boolean,
+    error: String?,
+    onPreview: (direction: String, template: String) -> Unit,
+    onApply: (direction: String, template: String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var direction by remember(album.id) { mutableStateOf("tags_to_filename") }
+    var template by remember(album.id) { mutableStateOf("{track:02} {title}") }
+
+    LaunchedEffect(album.id, direction, template) {
+        onPreview(direction, template)
+    }
+
+    val templates = remember {
+        listOf(
+            "{track:02} {title}" to "01 曲名",
+            "{track:02} - {artist} - {title}" to "01 - 艺人 - 曲名",
+            "{disc}-{track:02} {title}" to "1-01 曲名",
+        )
+    }
+
+    val canApply = !loading && !applying && preview != null && preview.changedCount > 0
+
+    Column(modifier = modifier) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            // Direction Switcher
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                listOf(
+                    "tags_to_filename" to "标签 -> 文件名",
+                    "filename_to_tags" to "文件名 -> 标签",
+                ).forEach { (key, label) ->
+                    val active = direction == key
+                    Surface(
+                        onClick = { direction = key },
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 38.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (active) DapColors.goldMuted else DapColors.elevated,
+                        border = BorderStroke(
+                            0.75.dp,
+                            if (active) DapColors.gold.copy(alpha = 0.55f) else DapColors.border,
+                        ),
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (active) DapColors.gold else DapColors.textSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (direction == "tags_to_filename") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    templates.forEach { (tpl, label) ->
+                        val active = template == tpl
+                        Surface(
+                            onClick = { template = tpl },
+                            modifier = Modifier.heightIn(min = 34.dp),
+                            shape = RoundedCornerShape(7.dp),
+                            color = if (active) DapColors.goldMuted else DapColors.bg,
+                            border = BorderStroke(
+                                0.75.dp,
+                                if (active) DapColors.gold.copy(alpha = 0.55f) else DapColors.border,
+                            ),
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = if (active) DapColors.gold else DapColors.textSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!error.isNullOrBlank()) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                    color = DapColors.dangerMuted,
+                    border = BorderStroke(0.75.dp, DapColors.danger.copy(alpha = 0.4f)),
+                ) {
+                    Text(
+                        text = error,
+                        color = DapColors.danger,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
+                }
+            }
+
+            if (loading) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 24.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(22.dp),
+                        color = DapColors.gold,
+                        strokeWidth = 2.dp,
+                    )
+                }
+            } else if (preview != null) {
+                Text(
+                    text = buildString {
+                        append("共 ${preview.totalTracks} 首 · 将变更 ${preview.changedCount} 首")
+                        if (preview.skippedCount > 0) append(" · 跳过 ${preview.skippedCount} 首")
+                        if (preview.conflictCount > 0) append(" · 冲突 ${preview.conflictCount} 项")
+                    },
+                    color = if (preview.conflictCount > 0) DapColors.amber else DapColors.textSecondary,
+                    fontSize = 11.sp,
+                    style = DapTypography.tabularClock.copy(fontSize = 11.sp),
+                )
+
+                preview.items.forEach { item ->
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(8.dp),
+                        color = DapColors.bg,
+                        border = BorderStroke(
+                            0.75.dp,
+                            if (item.willChange) DapColors.gold.copy(alpha = 0.4f) else DapColors.borderSubtle,
+                        ),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Text(
+                                text = "前: ${item.beforeLabel}",
+                                color = DapColors.textMuted,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (item.skippedReason != null) {
+                                Text(
+                                    text = "跳过: ${item.skippedReason}",
+                                    color = DapColors.amber,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            } else if (item.willChange) {
+                                Text(
+                                    text = "后: ${item.afterLabel}",
+                                    color = DapColors.gold,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            } else {
+                                Text(
+                                    text = "无需变更",
+                                    color = DapColors.textSecondary,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(thickness = 0.75.dp, color = DapColors.border)
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+        ) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 44.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(enabled = canApply) { onApply(direction, template) },
+                shape = RoundedCornerShape(10.dp),
+                color = if (canApply) DapColors.gold else DapColors.elevated,
+                border = if (canApply) null else BorderStroke(0.75.dp, DapColors.border),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    if (applying) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            color = DapColors.gold,
+                            strokeWidth = 2.dp,
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "正在安全应用规范化...",
+                            color = DapColors.textSecondary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    } else {
+                        val cnt = preview?.changedCount ?: 0
+                        Text(
+                            text = if (cnt > 0) "确认应用 ($cnt 项变更)" else "当前无待变更项",
+                            color = if (canApply) DapColors.bg else DapColors.textMuted,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
         }
     }
 }

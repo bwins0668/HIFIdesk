@@ -46,6 +46,7 @@ pub mod ring_buffer;
 pub mod sacd_iso;
 pub mod scanner;
 pub mod session_store;
+pub mod tag_filename_norm;
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -5552,7 +5553,10 @@ fn maybe_predecode_next_track(
         return;
     }
     let path = normalize_virtual_track_path(path_trimmed, true);
-    if path.as_os_str().is_empty() || !path.is_file() {
+    if path.as_os_str().is_empty()
+        || (!path.is_file()
+            && !crate::audio::progressive_source::is_active_progressive_ready(&path))
+    {
         return;
     }
 
@@ -6997,7 +7001,8 @@ fn run_decoder_feeder_loop(inner: Arc<CoordinatorInner>) {
                                                 true,
                                             );
                                             if skip_phys.as_os_str().is_empty()
-                                                || !skip_phys.is_file()
+                                                || (!skip_phys.is_file()
+                                                    && !crate::audio::progressive_source::is_active_or_registered_progressive_path(&skip_phys))
                                             {
                                                 last_open_err = AppError::NotFound(format!(
                                                     "Audio file missing for track '{}'",

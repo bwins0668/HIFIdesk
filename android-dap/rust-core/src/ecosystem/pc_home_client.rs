@@ -26,8 +26,8 @@ use tracing::{info, warn};
 use crate::db::Database;
 use crate::ecosystem::dual_storage;
 use crate::ecosystem::lan_sync::{
-    detect_local_ipv4, HandoffRequestWire, NowPlayingWireSnapshot, LAN_PIN_HEADER,
-    LIBRARY_PLAYLISTS_SYNCED_EVENT, MIN_FREE_SPACE_RESERVE_BYTES,
+    detect_local_ipv4, HandoffRequestWire, LanTransportCommandWire, NowPlayingWireSnapshot,
+    LAN_PIN_HEADER, LIBRARY_PLAYLISTS_SYNCED_EVENT, MIN_FREE_SPACE_RESERVE_BYTES,
 };
 use crate::error::{AppError, AppResult};
 use crate::models::{emit_event, EventSink};
@@ -1389,6 +1389,163 @@ impl PcHomeLibraryClient {
         Ok(val)
     }
 
+    /// Fetch live now-playing snapshot from the connected PC (`GET /api/now-playing`) with
+    /// normalized absolute authenticated `coverUrl` / `streamUrl` for HiRes Remote display.
+    pub async fn fetch_pc_now_playing_enriched(&self) -> AppResult<NowPlayingWireSnapshot> {
+        let (pairing, mut snap) = self.fetch_pc_now_playing().await?;
+        normalize_remote_now_playing_urls(&mut snap, &pairing);
+        Ok(snap)
+    }
+
+    /// Send a v6 HiRes Remote transport command (`POST /api/transport`) to the connected PC
+    /// (`play`, `pause`, `toggle`, `prev`, `next`, `seek`, `playQueueIndex`, `setLoopMode`, `playAlbum`).
+    pub async fn send_pc_transport(
+        &self,
+        cmd: &LanTransportCommandWire,
+    ) -> AppResult<NowPlayingWireSnapshot> {
+        let pairing = self
+            .active_pairing()
+            .ok_or_else(|| AppError::InvalidInput("尚未连接电脑曲库".to_string()))?;
+        let url = format!(
+            "http://{}:{}/api/transport?pin={}",
+            pairing.host,
+            pairing.http_port,
+            urlencoding::encode(&pairing.pin),
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .header(LAN_PIN_HEADER, &pairing.pin)
+            .json(cmd)
+            .send()
+            .await
+            .map_err(|e| AppError::Network(format!("发送无线遥控指令失败: {e}")))?;
+
+        if resp.status().as_u16() == 404 {
+            if cmd.action.eq_ignore_ascii_case("pause") {
+                self.notify_pc_pause_after_pickup(&pairing).await;
+                return self.fetch_pc_now_playing_enriched().await;
+            }
+            return Err(AppError::Network(
+                "电脑端当前版本尚未开启 HiRes Remote 遥控接口 (/api/transport)".to_string(),
+            ));
+        }
+        if !resp.status().is_success() {
+            return Err(AppError::Network(format!(
+                "电脑端遥控指令返回 HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+
+        let raw_val: serde_json::Value = resp
+            .json()
+            .await
+            .unwrap_or_else(|_| serde_json::json!({ "ok": true }));
+        if raw_val.get("isPlaying").is_some() || raw_val.get("currentTrack").is_some() {
+            if let Ok(mut snap) = serde_json::from_value::<NowPlayingWireSnapshot>(raw_val) {
+                normalize_remote_now_playing_urls(&mut snap, &pairing);
+                return Ok(snap);
+            }
+        }
+        self.fetch_pc_now_playing_enriched().await
+    }
+
+    /// Bidirectional cross-platform listening journal merge with connected PC (`POST /api/journal/sync`).
+    /// Never transmits secrets, cookies, passwords, or PINs inside the bundle payload.
+    pub async fn sync_journal_with_pc(&self, local_device_name: &str) -> AppResult<serde_json::Value> {
+        let pairing = self
+            .active_pairing()
+            .ok_or_else(|| AppError::InvalidInput("尚未连接电脑曲库".to_string()))?;
+
+        let db_export = self.db.clone();
+        let dev_name = local_device_name.to_string();
+        let outgoing_bundle = tokio::task::spawn_blocking(move || {
+            crate::ecosystem::journal_sync::export_listening_journal(&db_export, &dev_name)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("导出本机典藏日志失败: {e}")))??;
+
+        let url = format!(
+            "http://{}:{}/api/journal/sync?pin={}",
+            pairing.host,
+            pairing.http_port,
+            urlencoding::encode(&pairing.pin),
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .header(LAN_PIN_HEADER, &pairing.pin)
+            .json(&outgoing_bundle)
+            .send()
+            .await
+            .map_err(|e| AppError::Network(format!("同步跨端典藏日志失败: {e}")))?;
+
+        if resp.status().as_u16() == 404 {
+            return Err(AppError::Network(
+                "电脑端当前版本尚未开启跨端典藏日志合并 (/api/journal/sync)".to_string(),
+            ));
+        }
+        if !resp.status().is_success() {
+            return Err(AppError::Network(format!(
+                "电脑端典藏日志合并返回 HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Parse(format!("解析电脑端典藏日志响应失败: {e}")))?;
+
+        let remote_bundle_opt = val
+            .get("bundle")
+            .cloned()
+            .and_then(|b| {
+                serde_json::from_value::<crate::ecosystem::journal_sync::ListeningJournalBundle>(b)
+                    .ok()
+            })
+            .or_else(|| {
+                serde_json::from_value::<crate::ecosystem::journal_sync::ListeningJournalBundle>(
+                    val.clone(),
+                )
+                .ok()
+            });
+
+        let local_summary = if let Some(remote_bundle) = remote_bundle_opt {
+            let db_merge = self.db.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::ecosystem::journal_sync::merge_listening_journal(&db_merge, &remote_bundle)
+            })
+            .await
+            .map_err(|e| AppError::Internal(format!("合并远端典藏日志失败: {e}")))??
+        } else {
+            crate::ecosystem::journal_sync::JournalMergeSummary::default()
+        };
+
+        emit_event(
+            self.sink.as_ref(),
+            crate::ecosystem::journal_sync::LIBRARY_JOURNAL_SYNCED_EVENT,
+            &serde_json::json!({
+                "summary": local_summary,
+                "source": "pc_home_library",
+            }),
+        );
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "mergedFavorites": local_summary.merged_favorites,
+            "mergedFavoriteTracks": local_summary.merged_favorite_tracks,
+            "mergedFavoriteAlbums": local_summary.merged_favorite_albums,
+            "mergedPlaylists": local_summary.merged_playlists,
+            "mergedPlaylistTracks": local_summary.merged_playlist_tracks,
+            "mergedPlayStats": local_summary.merged_play_stats,
+            "mergedAlbumStats": local_summary.merged_album_stats,
+            "mergedLyricOffsets": local_summary.merged_lyric_offsets,
+            "unmatchedCount": local_summary.unmatched_count,
+            "remoteSummary": val.get("summary").cloned().unwrap_or(serde_json::Value::Null),
+        }))
+    }
+
     /// Best-effort pause notification to PC after DAP picks up playback from PC.
     pub async fn notify_pc_pause_after_pickup(&self, pairing: &PcSavedPairing) {
         let url = format!(
@@ -1404,6 +1561,72 @@ impl PcHomeLibraryClient {
             .timeout(Duration::from_secs(2))
             .send()
             .await;
+    }
+}
+
+fn qualify_pc_url(raw: &str, pairing: &PcSavedPairing) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut full = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else if trimmed.starts_with('/') {
+        format!("http://{}:{}{}", pairing.host, pairing.http_port, trimmed)
+    } else {
+        format!("http://{}:{}/{}", pairing.host, pairing.http_port, trimmed)
+    };
+    if !full.contains("pin=") && !pairing.pin.is_empty() {
+        let sep = if full.contains('?') { '&' } else { '?' };
+        full.push(sep);
+        full.push_str("pin=");
+        full.push_str(&urlencoding::encode(&pairing.pin));
+    }
+    full
+}
+
+fn normalize_remote_now_playing_urls(snap: &mut NowPlayingWireSnapshot, pairing: &PcSavedPairing) {
+    if snap.device_name.trim().is_empty() {
+        snap.device_name = if pairing.device_name.trim().is_empty() {
+            pairing.host.clone()
+        } else {
+            pairing.device_name.clone()
+        };
+    }
+    if let Some(ref mut tr) = snap.current_track {
+        if !tr.stream_url.trim().is_empty() {
+            tr.stream_url = qualify_pc_url(&tr.stream_url, pairing);
+        }
+        if let Some(ref c) = tr.cover_url.clone() {
+            let q = qualify_pc_url(c, pairing);
+            tr.cover_url = (!q.is_empty()).then_some(q);
+        } else if !tr.album_id.trim().is_empty() {
+            tr.cover_url = Some(format!(
+                "http://{}:{}/api/cover?albumId={}&pin={}",
+                pairing.host,
+                pairing.http_port,
+                urlencoding::encode(&tr.album_id),
+                urlencoding::encode(&pairing.pin),
+            ));
+        }
+        if snap.duration_secs <= 0.0 && tr.duration_secs > 0.0 {
+            snap.duration_secs = tr.duration_secs;
+        }
+    }
+    if let Some(ref c) = snap.cover_url.clone() {
+        let q = qualify_pc_url(c, pairing);
+        snap.cover_url = (!q.is_empty()).then_some(q);
+    } else if let Some(ref tr) = snap.current_track {
+        snap.cover_url = tr.cover_url.clone();
+    }
+    for qtr in &mut snap.queue {
+        if !qtr.stream_url.trim().is_empty() {
+            qtr.stream_url = qualify_pc_url(&qtr.stream_url, pairing);
+        }
+        if let Some(ref c) = qtr.cover_url.clone() {
+            let q = qualify_pc_url(c, pairing);
+            qtr.cover_url = (!q.is_empty()).then_some(q);
+        }
     }
 }
 
