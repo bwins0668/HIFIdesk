@@ -18,7 +18,8 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 
@@ -50,8 +51,9 @@ pub const PC_LAN_UDP_PORT: u16 = 28931;
 
 const PC_LAN_DISCOVER_PROBE_MAGIC: &str = "HIRESDESK_PC_DISCOVER_V1";
 const PC_LAN_DISCOVER_REPLY_MAGIC: &str = "HIRESDESK_PC_V1";
-const PC_LAN_PROTOCOL_VERSION: u32 = 2;
+const PC_LAN_PROTOCOL_VERSION: u32 = 3;
 const PC_LAN_PIN_HEADER: &str = "X-HiRes-Pin";
+const PC_LAN_REL_HEADER: &str = "X-HiRes-Rel";
 const PC_LAN_PIN_SECRET_KEY: &str = "pc_lan_server_pin_v1";
 const PC_LAN_DEVICE_ID_SECRET_KEY: &str = "pc_lan_device_id_v1";
 
@@ -64,6 +66,14 @@ const MAX_PLAYLISTS_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HANDOFF_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TRANSPORT_BODY_BYTES: usize = 64 * 1024;
 const MAX_JOURNAL_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DIFF_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_EARLY_ERROR_DRAIN_BYTES: usize = 256 * 1024;
+const MAX_CONCURRENT_REVERSE_UPLOADS: usize = 2;
+const DEFAULT_REVERSE_SCAN_DEBOUNCE_MS: u64 = 1200;
+const MIN_REVERSE_UPLOAD_FREE_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
+const REVERSE_UPLOAD_SPACE_RECHECK_INTERVAL_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_REVERSE_REL_DEPTH: usize = 8;
+const MAX_REVERSE_REL_CHARS: usize = 400;
 const MAX_CONCURRENT_HTTP_CONNECTIONS: usize = 32;
 const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_TASK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -104,6 +114,10 @@ pub trait PcLanBridge: Send + Sync + 'static {
         cmd: LanTransportCommand,
     ) -> AppResult<LanNowPlayingSnapshot>;
     fn notify_library_changed(&self);
+    fn scan_imported_album_dir(&self, _album_dir: &Path) -> AppResult<()> {
+        self.notify_library_changed();
+        Ok(())
+    }
 }
 
 type CoverExistenceCache = Arc<RwLock<HashMap<String, (i64, u32, bool)>>>;
@@ -126,6 +140,11 @@ struct ConnectionContext {
     pin: Arc<RwLock<String>>,
     bridge: Arc<RwLock<Option<Arc<dyn PcLanBridge>>>>,
     cover_exists_cache: CoverExistenceCache,
+    upload_sem: Arc<Semaphore>,
+    scan_debounce: Arc<AsyncMutex<HashMap<PathBuf, u64>>>,
+    scan_debounce_ms: Arc<AtomicU64>,
+    test_free_space_override: Arc<StdMutex<Option<u64>>>,
+    cancel: CancellationToken,
     device_name: String,
     device_id: String,
     http_port: u16,
@@ -136,6 +155,10 @@ pub struct PcLanServer {
     db: Database,
     pin: Arc<RwLock<String>>,
     bridge: Arc<RwLock<Option<Arc<dyn PcLanBridge>>>>,
+    upload_sem: Arc<Semaphore>,
+    scan_debounce: Arc<AsyncMutex<HashMap<PathBuf, u64>>>,
+    scan_debounce_ms: Arc<AtomicU64>,
+    test_free_space_override: Arc<StdMutex<Option<u64>>>,
     device_id: String,
     device_name: String,
     lifecycle_lock: AsyncMutex<()>,
@@ -174,6 +197,10 @@ impl PcLanServer {
             db,
             pin: Arc::new(RwLock::new(pin)),
             bridge: Arc::new(RwLock::new(None)),
+            upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_REVERSE_UPLOADS)),
+            scan_debounce: Arc::new(AsyncMutex::new(HashMap::new())),
+            scan_debounce_ms: Arc::new(AtomicU64::new(DEFAULT_REVERSE_SCAN_DEBOUNCE_MS)),
+            test_free_space_override: Arc::new(StdMutex::new(None)),
             device_id,
             device_name,
             lifecycle_lock: AsyncMutex::new(()),
@@ -189,6 +216,20 @@ impl PcLanServer {
                 udp_task: None,
             })),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_free_space_override(&self, bytes: Option<u64>) {
+        let mut guard = self
+            .test_free_space_override
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = bytes;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_scan_debounce_ms(&self, ms: u64) {
+        self.scan_debounce_ms.store(ms, Ordering::SeqCst);
     }
 
     /// Attach or replace the desktop playback/handoff bridge (takes effect immediately even when
@@ -319,6 +360,11 @@ impl PcLanServer {
             pin: Arc::clone(&self.pin),
             bridge: Arc::clone(&self.bridge),
             cover_exists_cache: Arc::new(RwLock::new(HashMap::new())),
+            upload_sem: Arc::clone(&self.upload_sem),
+            scan_debounce: Arc::clone(&self.scan_debounce),
+            scan_debounce_ms: Arc::clone(&self.scan_debounce_ms),
+            test_free_space_override: Arc::clone(&self.test_free_space_override),
+            cancel: http_cancel.clone(),
             device_name: self.device_name.clone(),
             device_id: self.device_id.clone(),
             http_port: actual_http_port,
@@ -712,6 +758,7 @@ struct ParsedRequestHead {
     path: String,
     query: String,
     pin_header: Option<String>,
+    x_hires_rel: Option<String>,
     range_header: Option<String>,
     content_length: Option<u64>,
     is_chunked: bool,
@@ -784,6 +831,7 @@ async fn read_request_head(
 
     let mut total_hdr_bytes = n;
     let mut pin_header = None;
+    let mut x_hires_rel = None;
     let mut range_header = None;
     let mut content_length = None;
     let mut is_chunked = false;
@@ -808,6 +856,8 @@ async fn read_request_head(
             let val = v.trim();
             if key.eq_ignore_ascii_case(PC_LAN_PIN_HEADER) && !val.is_empty() {
                 pin_header = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case(PC_LAN_REL_HEADER) && !val.is_empty() {
+                x_hires_rel = Some(val.to_string());
             } else if key.eq_ignore_ascii_case("range") && !val.is_empty() {
                 range_header = Some(val.to_string());
             } else if key.eq_ignore_ascii_case("content-length") && !val.is_empty() {
@@ -832,6 +882,7 @@ async fn read_request_head(
         path,
         query,
         pin_header,
+        x_hires_rel,
         range_header,
         content_length,
         is_chunked,
@@ -904,25 +955,29 @@ async fn read_bounded_body(
     Ok(buf)
 }
 
-fn extract_query_param(query: &str, key: &str) -> Option<String> {
+fn extract_raw_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     for pair in query.split('&') {
         if pair.is_empty() {
             continue;
         }
         if let Some((k, v)) = pair.split_once('=') {
             if k == key {
-                return urlencoding::decode(v).ok().map(|c| c.into_owned());
+                return Some(v);
             }
         }
     }
     None
 }
 
+fn extract_query_param(query: &str, key: &str) -> Option<String> {
+    extract_raw_query_param(query, key).and_then(|v| urlencoding::decode(v).ok().map(|c| c.into_owned()))
+}
+
 async fn write_cors_preflight(stream: &mut TcpStream) -> AppResult<()> {
     let resp = "HTTP/1.1 204 No Content\r\n\
          Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type, Range, X-HiRes-Pin\r\n\
+         Access-Control-Allow-Methods: GET, POST, PUT, HEAD, OPTIONS\r\n\
+         Access-Control-Allow-Headers: Content-Type, Range, X-HiRes-Pin, X-HiRes-Rel\r\n\
          Access-Control-Expose-Headers: Accept-Ranges, Content-Range, Content-Length, X-HiRes-Cue-Start, X-HiRes-Cue-End\r\n\
          Access-Control-Max-Age: 600\r\n\
          Connection: close\r\n\r\n";
@@ -943,7 +998,7 @@ async fn write_json_response<T: Serialize>(
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
          Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Headers: Content-Type, Range, X-HiRes-Pin\r\n\
+         Access-Control-Allow-Headers: Content-Type, Range, X-HiRes-Pin, X-HiRes-Rel\r\n\
          Connection: close\r\n\r\n",
         payload.len()
     );
@@ -984,7 +1039,7 @@ async fn handle_http_connection(
     }
 
     let head_only = head.method == "HEAD";
-    if !matches!(head.method.as_str(), "GET" | "HEAD" | "POST") {
+    if !matches!(head.method.as_str(), "GET" | "HEAD" | "POST" | "PUT") {
         return write_error_json(
             reader.get_mut(),
             "405 Method Not Allowed",
@@ -1004,6 +1059,9 @@ async fn handle_http_connection(
         .as_deref()
         .is_some_and(|candidate| verify_pin_constant_time(&expected_pin, candidate));
     if !authorized {
+        if head.method == "PUT" {
+            drain_unread_body_bounded(&mut reader, &head, MAX_EARLY_ERROR_DRAIN_BYTES).await;
+        }
         return write_error_json(
             reader.get_mut(),
             "401 Unauthorized",
@@ -1074,6 +1132,12 @@ async fn handle_http_connection(
         ("POST", "/api/handoff") => {
             handle_api_handoff(&mut reader, &head, &ctx, &peer_ip).await
         }
+        ("POST", "/api/diff") => {
+            handle_api_diff(&mut reader, &head, &ctx).await
+        }
+        ("PUT", "/api/upload") => {
+            handle_api_upload(&mut reader, &head, &ctx).await
+        }
         (
             _,
             "/api/status"
@@ -1092,8 +1156,13 @@ async fn handle_http_connection(
             | "/api/favorites/sync"
             | "/api/playlists/sync"
             | "/api/journal/sync"
-            | "/api/handoff",
+            | "/api/handoff"
+            | "/api/diff"
+            | "/api/upload",
         ) => {
+            if head.method == "PUT" {
+                drain_unread_body_bounded(&mut reader, &head, MAX_EARLY_ERROR_DRAIN_BYTES).await;
+            }
             write_error_json(
                 reader.get_mut(),
                 "405 Method Not Allowed",
@@ -1102,7 +1171,12 @@ async fn handle_http_connection(
             )
             .await
         }
-        _ => write_error_json(reader.get_mut(), "404 Not Found", "not_found", head_only).await,
+        _ => {
+            if head.method == "PUT" {
+                drain_unread_body_bounded(&mut reader, &head, MAX_EARLY_ERROR_DRAIN_BYTES).await;
+            }
+            write_error_json(reader.get_mut(), "404 Not Found", "not_found", head_only).await
+        }
     }
 }
 
@@ -1119,6 +1193,9 @@ struct ApiStatusPayload<'a> {
     track_count: u32,
     http_port: u16,
     protocol_version: u32,
+    free_bytes: u64,
+    total_bytes: u64,
+    target_dir: String,
 }
 
 #[derive(Serialize)]
@@ -1912,10 +1989,22 @@ async fn handle_api_status(
     head_only: bool,
 ) -> AppResult<()> {
     let db = ctx.db.clone();
-    let (album_count, track_count) =
-        tokio::task::spawn_blocking(move || db.count_library().unwrap_or((0, 0)))
-            .await
-            .unwrap_or((0, 0));
+    let test_free_override = Arc::clone(&ctx.test_free_space_override);
+    let (album_count, track_count, free_bytes, total_bytes, target_dir) =
+        tokio::task::spawn_blocking(move || {
+            let (albums, tracks) = db.count_library().unwrap_or((0, 0));
+            let target_root = resolve_reverse_upload_target_root(&db);
+            let (free, total) = query_free_and_total_bytes(&target_root, &test_free_override);
+            (
+                albums,
+                tracks,
+                free,
+                total,
+                target_root.to_string_lossy().into_owned(),
+            )
+        })
+        .await
+        .unwrap_or_else(|_| (0, 0, 0, 0, String::new()));
 
     let payload = ApiStatusPayload {
         device_name: &ctx.device_name,
@@ -1924,6 +2013,9 @@ async fn handle_api_status(
         track_count,
         http_port: ctx.http_port,
         protocol_version: PC_LAN_PROTOCOL_VERSION,
+        free_bytes,
+        total_bytes,
+        target_dir,
     };
     write_json_response(stream, "200 OK", &payload, head_only).await
 }
@@ -2881,6 +2973,7 @@ fn journal_summary_has_changes(summary: &JournalMergeSummary) -> bool {
         || summary.updated_track_play_stats > 0
         || summary.updated_lyric_offsets > 0
         || summary.updated_album_dr_scores > 0
+        || summary.merged_track_bookmarks > 0
 }
 
 async fn handle_api_journal_sync(
@@ -3580,6 +3673,7 @@ async fn handle_api_booklet(
         let mut rip_logs =
             crate::audio::media_assets::read_rip_logs(&album.folder_path).unwrap_or_default();
         for log in &mut rip_logs {
+            log.sync_tool_fields();
             log.path = log.file_name.clone();
         }
 
@@ -3587,7 +3681,8 @@ async fn handle_api_booklet(
             ok: true,
             album_id: album.id,
             album_title: album.title,
-            files,
+            files: files.clone(),
+            booklets: files,
             rip_logs,
         }))
     })
@@ -4415,6 +4510,1104 @@ async fn stream_lossless_cue_slice(
 }
 
 // ============================================================================
+// Reverse Wireless Archive Upload (`POST /api/diff` & `PUT /api/upload`)
+// ============================================================================
+
+fn resolve_reverse_upload_target_root(db: &Database) -> PathBuf {
+    db.get_settings()
+        .ok()
+        .map(|s| s.default_download_dir.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(crate::models::AppSettings::default().default_download_dir)
+        })
+}
+
+#[cfg(windows)]
+fn query_os_free_and_total_bytes(target_dir: &Path) -> Option<(u64, u64)> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let mut probe = if target_dir.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(target_dir))
+            .unwrap_or_else(|_| target_dir.to_path_buf())
+    } else {
+        target_dir.to_path_buf()
+    };
+
+    while !probe.exists() {
+        match probe.parent() {
+            Some(parent) if parent != probe => probe = parent.to_path_buf(),
+            _ => break,
+        }
+    }
+    if !probe.exists() {
+        return None;
+    }
+
+    let wide: Vec<u16> = OsStr::new(probe.as_os_str())
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut free_bytes_available: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut total_free_bytes: u64 = 0;
+
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_bytes_available,
+            &mut total_bytes,
+            &mut total_free_bytes,
+        )
+    };
+    if ok == 0 {
+        None
+    } else {
+        Some((free_bytes_available, total_bytes))
+    }
+}
+
+#[cfg(not(windows))]
+fn query_os_free_and_total_bytes(_target_dir: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+fn query_free_and_total_bytes(
+    target_dir: &Path,
+    test_override: &Arc<StdMutex<Option<u64>>>,
+) -> (u64, u64) {
+    let os_pair = query_os_free_and_total_bytes(target_dir);
+    let forced = *test_override
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match (forced, os_pair) {
+        (Some(free), Some((_, total))) => (free, total.max(free)),
+        (Some(free), None) => (free, free),
+        (None, Some((free, total))) => (free, total),
+        (None, None) => (0, 0),
+    }
+}
+
+fn query_known_free_bytes(
+    target_dir: &Path,
+    test_override: &Arc<StdMutex<Option<u64>>>,
+) -> Option<u64> {
+    let forced = *test_override
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(free) = forced {
+        return Some(free);
+    }
+    query_os_free_and_total_bytes(target_dir).map(|(free, _)| free)
+}
+
+fn rel_path_to_forward_string(rel_path: &Path) -> String {
+    rel_path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn is_windows_reserved_device_stem(stem_lower: &str) -> bool {
+    matches!(
+        stem_lower,
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
+fn sanitize_reverse_upload_rel_path(raw: &str) -> AppResult<PathBuf> {
+    if raw.is_empty() {
+        return Err(AppError::InvalidInput("invalid_rel_path".to_string()));
+    }
+
+    let decoded = urlencoding::decode(raw)
+        .map_err(|_| AppError::InvalidInput("invalid_rel_path".to_string()))?;
+    if decoded.is_empty() || decoded.chars().count() > MAX_REVERSE_REL_CHARS {
+        return Err(AppError::InvalidInput("invalid_rel_path".to_string()));
+    }
+    if decoded.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(AppError::InvalidInput("invalid_rel_path".to_string()));
+    }
+    if decoded.starts_with('/') || decoded.starts_with('\\') {
+        return Err(AppError::InvalidInput("invalid_rel_path".to_string()));
+    }
+
+    let normalized = decoded.replace('\\', "/");
+    if normalized.starts_with('/') || normalized.ends_with('/') {
+        return Err(AppError::InvalidInput("invalid_rel_path".to_string()));
+    }
+
+    let segments: Vec<&str> = normalized.split('/').collect();
+    if segments.is_empty() || segments.len() > MAX_REVERSE_REL_DEPTH {
+        return Err(AppError::InvalidInput("invalid_rel_path".to_string()));
+    }
+
+    let mut rel_buf = PathBuf::new();
+    for seg in &segments {
+        if seg.is_empty() || *seg == "." || *seg == ".." {
+            return Err(AppError::InvalidInput("invalid_rel_path".to_string()));
+        }
+        if seg.ends_with('.') || seg.ends_with(' ') {
+            return Err(AppError::InvalidInput("invalid_rel_path".to_string()));
+        }
+        if seg
+            .chars()
+            .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        {
+            return Err(AppError::InvalidInput("invalid_rel_path".to_string()));
+        }
+
+        let lower = seg.to_ascii_lowercase();
+        let stem = lower.split('.').next().unwrap_or("");
+        if is_windows_reserved_device_stem(stem) {
+            return Err(AppError::InvalidInput("invalid_rel_path".to_string()));
+        }
+        if lower.starts_with("._")
+            || matches!(lower.as_str(), ".ds_store" | "thumbs.db" | "desktop.ini")
+            || lower.ends_with(".url")
+            || lower.ends_with(".lnk")
+            || lower.ends_with(".syncpart")
+            || lower.ends_with(".part")
+            || lower.ends_with(".tmp")
+        {
+            return Err(AppError::InvalidInput("invalid_rel_path".to_string()));
+        }
+
+        rel_buf.push(seg);
+    }
+
+    if rel_buf.components().count() != segments.len()
+        || !rel_buf
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(AppError::InvalidInput("invalid_rel_path".to_string()));
+    }
+
+    Ok(rel_buf)
+}
+
+fn is_allowed_reverse_upload_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .is_some_and(|ext| {
+            matches!(
+                ext.as_str(),
+                "flac"
+                    | "wav"
+                    | "wave"
+                    | "rf64"
+                    | "aif"
+                    | "aiff"
+                    | "aifc"
+                    | "dsf"
+                    | "dff"
+                    | "iso"
+                    | "m4a"
+                    | "alac"
+                    | "ape"
+                    | "wv"
+                    | "tak"
+                    | "tta"
+                    | "mp3"
+                    | "ogg"
+                    | "opus"
+                    | "aac"
+                    | "cue"
+                    | "lrc"
+                    | "log"
+                    | "txt"
+                    | "md5"
+                    | "ffp"
+                    | "accurip"
+                    | "m3u"
+                    | "m3u8"
+                    | "pdf"
+                    | "jpg"
+                    | "jpeg"
+                    | "png"
+                    | "webp"
+            )
+        })
+}
+
+fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn verify_no_symlink_escape(target_root: &Path, rel_path: &Path) -> AppResult<()> {
+    if rel_path.as_os_str().is_empty()
+        || !rel_path
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(AppError::SecurityViolation("invalid_rel_path".to_string()));
+    }
+    if !target_root.exists() {
+        return Ok(());
+    }
+
+    let canon_root = std::fs::canonicalize(target_root)
+        .map_err(|e| AppError::Io(format!("规范化上传根目录失败: {e}")))?;
+
+    let mut cursor = target_root.to_path_buf();
+    let mut deepest_existing = target_root.to_path_buf();
+
+    for comp in rel_path.components() {
+        let Component::Normal(part) = comp else {
+            return Err(AppError::SecurityViolation("invalid_rel_path".to_string()));
+        };
+        cursor.push(part);
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(AppError::SecurityViolation(
+                        "symlink_escape_blocked".to_string(),
+                    ));
+                }
+                deepest_existing = cursor.clone();
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                break;
+            }
+            Err(err) => {
+                return Err(AppError::Io(format!("检查上传目标路径失败: {err}")));
+            }
+        }
+    }
+
+    let canon_existing = std::fs::canonicalize(&deepest_existing)
+        .map_err(|e| AppError::Io(format!("规范化上传祖先目录失败: {e}")))?;
+    if !canon_existing.starts_with(&canon_root) {
+        return Err(AppError::SecurityViolation(
+            "symlink_escape_blocked".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+fn resolve_reverse_album_scan_dir(target_root: &Path, rel_path: &Path) -> PathBuf {
+    let mut comps = rel_path.components();
+    let first = comps.next();
+    let second = comps.next();
+    match (first, second) {
+        (Some(Component::Normal(top_dir)), Some(_)) => target_root.join(top_dir),
+        _ => target_root.to_path_buf(),
+    }
+}
+
+async fn drain_raw_bytes_bounded(reader: &mut BufReader<TcpStream>, max_bytes: u64) {
+    if max_bytes == 0 {
+        return;
+    }
+    let drain_timeout = Duration::from_millis(500);
+    let mut scratch = [0u8; 16 * 1024];
+    let mut remaining = max_bytes;
+    while remaining > 0 {
+        let want = (remaining as usize).min(scratch.len());
+        match tokio::time::timeout(drain_timeout, reader.read(&mut scratch[..want])).await {
+            Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
+            Ok(Ok(n)) => {
+                remaining = remaining.saturating_sub(n as u64);
+            }
+        }
+    }
+}
+
+/// Drain up to `max_bytes` of unread request payload before writing an early `400`/`401`/`507`
+/// error response so Windows Winsock closes cleanly without sending TCP RST to the client.
+async fn drain_unread_body_bounded(
+    reader: &mut BufReader<TcpStream>,
+    head: &ParsedRequestHead,
+    max_bytes: usize,
+) {
+    if max_bytes == 0 || head.expect_continue {
+        return;
+    }
+    let drain_timeout = Duration::from_millis(500);
+    let mut scratch = [0u8; 16 * 1024];
+
+    if head.is_chunked {
+        let mut drained: usize = 0;
+        loop {
+            if drained >= max_bytes {
+                break;
+            }
+            let mut size_line = String::new();
+            let line_res =
+                tokio::time::timeout(drain_timeout, reader.read_line(&mut size_line)).await;
+            let Ok(Ok(got)) = line_res else {
+                break;
+            };
+            if got == 0 {
+                break;
+            }
+            let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
+            let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
+                break;
+            };
+            if chunk_len == 0 {
+                loop {
+                    let mut trailer = String::new();
+                    match tokio::time::timeout(drain_timeout, reader.read_line(&mut trailer)).await {
+                        Ok(Ok(n)) if n > 0 && !trailer.trim().is_empty() => continue,
+                        _ => break,
+                    }
+                }
+                break;
+            }
+            let mut chunk_rem = chunk_len;
+            while chunk_rem > 0 && drained < max_bytes {
+                let want = chunk_rem
+                    .min(scratch.len())
+                    .min(max_bytes.saturating_sub(drained));
+                match tokio::time::timeout(drain_timeout, reader.read(&mut scratch[..want])).await {
+                    Ok(Ok(0)) | Err(_) | Ok(Err(_)) => return,
+                    Ok(Ok(n)) => {
+                        chunk_rem = chunk_rem.saturating_sub(n);
+                        drained = drained.saturating_add(n);
+                    }
+                }
+            }
+            if chunk_rem > 0 {
+                break;
+            }
+            let mut crlf = [0u8; 2];
+            if !matches!(
+                tokio::time::timeout(drain_timeout, reader.read_exact(&mut crlf)).await,
+                Ok(Ok(_))
+            ) {
+                break;
+            }
+        }
+        return;
+    }
+
+    let to_drain = head.content_length.unwrap_or(0).min(max_bytes as u64);
+    drain_raw_bytes_bounded(reader, to_drain).await;
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum ReverseDiffFileEntry {
+    PathOnly(String),
+    Detailed {
+        #[serde(
+            default,
+            alias = "path",
+            alias = "relativePath",
+            alias = "relative_path"
+        )]
+        rel: String,
+        #[serde(default, alias = "sizeBytes", alias = "size_bytes")]
+        size: Option<u64>,
+    },
+}
+
+impl ReverseDiffFileEntry {
+    fn into_rel_and_size(self) -> (String, Option<u64>) {
+        match self {
+            Self::PathOnly(rel) => (rel, None),
+            Self::Detailed { rel, size } => (rel, size),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReverseDiffRequestObj {
+    #[serde(default)]
+    albums: Vec<String>,
+    #[serde(default)]
+    files: Vec<ReverseDiffFileEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum ReverseDiffRequest {
+    BarePaths(Vec<String>),
+    Structured(ReverseDiffRequestObj),
+}
+
+struct ReverseDiffComputation {
+    missing_albums: Vec<String>,
+    missing_files: Vec<String>,
+    invalid_files: Vec<String>,
+    existing_count: u32,
+    target_dir: String,
+}
+
+fn compute_reverse_diff(
+    target_root: &Path,
+    albums: Vec<String>,
+    files: Vec<ReverseDiffFileEntry>,
+) -> ReverseDiffComputation {
+    let mut missing_albums = Vec::new();
+    let mut missing_files = Vec::new();
+    let mut invalid_files = Vec::new();
+    let mut existing_count: u32 = 0;
+
+    for raw_album in albums {
+        let trimmed = raw_album.trim_end_matches(['/', '\\']);
+        let Ok(rel_alb) = sanitize_reverse_upload_rel_path(trimmed) else {
+            invalid_files.push(raw_album);
+            continue;
+        };
+        if verify_no_symlink_escape(target_root, &rel_alb).is_err() {
+            invalid_files.push(raw_album);
+            continue;
+        }
+        let alb_dir = target_root.join(&rel_alb);
+        let exists_dir = std::fs::symlink_metadata(&alb_dir)
+            .ok()
+            .is_some_and(|meta| meta.is_dir() && !is_symlink_or_reparse_point(&meta));
+        if !exists_dir {
+            missing_albums.push(rel_path_to_forward_string(&rel_alb));
+        }
+    }
+
+    for entry in files {
+        let (raw_rel, expected_size) = entry.into_rel_and_size();
+        let Ok(rel_path) = sanitize_reverse_upload_rel_path(&raw_rel) else {
+            invalid_files.push(raw_rel);
+            continue;
+        };
+        if !is_allowed_reverse_upload_ext(&rel_path) {
+            invalid_files.push(raw_rel);
+            continue;
+        }
+        if verify_no_symlink_escape(target_root, &rel_path).is_err() {
+            invalid_files.push(raw_rel);
+            continue;
+        }
+        let dest = target_root.join(&rel_path);
+        let exists_matching = match std::fs::symlink_metadata(&dest) {
+            Ok(meta) if meta.is_file() && !is_symlink_or_reparse_point(&meta) => {
+                match expected_size {
+                    Some(sz) if sz > 0 => meta.len() == sz,
+                    _ => true,
+                }
+            }
+            _ => false,
+        };
+        if exists_matching {
+            existing_count = existing_count.saturating_add(1);
+        } else {
+            missing_files.push(rel_path_to_forward_string(&rel_path));
+        }
+    }
+
+    ReverseDiffComputation {
+        missing_albums,
+        missing_files,
+        invalid_files,
+        existing_count,
+        target_dir: target_root.to_string_lossy().into_owned(),
+    }
+}
+
+async fn handle_api_diff(
+    reader: &mut BufReader<TcpStream>,
+    head: &ParsedRequestHead,
+    ctx: &ConnectionContext,
+) -> AppResult<()> {
+    let body_bytes = match read_bounded_body(reader, head, MAX_DIFF_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(AppError::SecurityViolation(_)) => {
+            return write_error_json(
+                reader.get_mut(),
+                "413 Payload Too Large",
+                "payload_too_large",
+                false,
+            )
+            .await;
+        }
+        Err(err) => return Err(err),
+    };
+
+    let (albums, files) = if body_bytes.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        match serde_json::from_slice::<ReverseDiffRequest>(&body_bytes) {
+            Ok(ReverseDiffRequest::BarePaths(paths)) => (
+                Vec::new(),
+                paths
+                    .into_iter()
+                    .map(ReverseDiffFileEntry::PathOnly)
+                    .collect(),
+            ),
+            Ok(ReverseDiffRequest::Structured(obj)) => (obj.albums, obj.files),
+            Err(_) => {
+                return write_error_json(
+                    reader.get_mut(),
+                    "400 Bad Request",
+                    "invalid_diff_payload",
+                    false,
+                )
+                .await;
+            }
+        }
+    };
+
+    let db = ctx.db.clone();
+    let diff = tokio::task::spawn_blocking(move || {
+        let target_root = resolve_reverse_upload_target_root(&db);
+        compute_reverse_diff(&target_root, albums, files)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("执行反向上传差异计算失败: {e}")))?;
+
+    write_json_response(
+        reader.get_mut(),
+        "200 OK",
+        &serde_json::json!({
+            "ok": true,
+            "missingAlbums": diff.missing_albums,
+            "missingFiles": &diff.missing_files,
+            "needUpload": &diff.missing_files,
+            "invalidFiles": diff.invalid_files,
+            "existingCount": diff.existing_count,
+            "targetDir": diff.target_dir,
+        }),
+        false,
+    )
+    .await
+}
+
+struct SyncPartCleanupGuard {
+    path: Option<PathBuf>,
+}
+
+impl SyncPartCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for SyncPartCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+enum StreamUploadOutcome {
+    Completed(u64),
+    InsufficientStorage { unread_hint: u64 },
+    BadRequest(&'static str),
+}
+
+async fn stream_upload_body_to_file(
+    reader: &mut BufReader<TcpStream>,
+    head: &ParsedRequestHead,
+    tmp_file: &mut File,
+    target_root: &Path,
+    test_free_space_override: &Arc<StdMutex<Option<u64>>>,
+) -> AppResult<StreamUploadOutcome> {
+    let mut written: u64 = 0;
+    let mut bytes_since_space_check: u64 = 0;
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+
+    if head.is_chunked {
+        loop {
+            let mut size_line = String::new();
+            let got = read_line_with_timeout(reader, &mut size_line).await?;
+            if got == 0 {
+                return Err(AppError::Network("局域网上传 chunked 流意外中断".to_string()));
+            }
+            let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
+            let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
+                return Ok(StreamUploadOutcome::BadRequest("invalid_chunked_encoding"));
+            };
+            if chunk_len == 0 {
+                loop {
+                    let mut trailer = String::new();
+                    let n = read_line_with_timeout(reader, &mut trailer).await?;
+                    if n == 0 || trailer.trim().is_empty() {
+                        break;
+                    }
+                }
+                break;
+            }
+            let mut chunk_rem = chunk_len;
+            while chunk_rem > 0 {
+                let want = chunk_rem.min(buf.len());
+                let n = tokio::time::timeout(IDLE_CONNECTION_TIMEOUT, reader.read(&mut buf[..want]))
+                    .await
+                    .map_err(|_| AppError::Network("局域网上传读取超时".to_string()))?
+                    .map_err(AppError::from)?;
+                if n == 0 {
+                    return Err(AppError::Network("局域网上传连接意外中断".to_string()));
+                }
+                tmp_file.write_all(&buf[..n]).await?;
+                written = written.saturating_add(n as u64);
+                bytes_since_space_check = bytes_since_space_check.saturating_add(n as u64);
+                chunk_rem = chunk_rem.saturating_sub(n);
+
+                if bytes_since_space_check >= REVERSE_UPLOAD_SPACE_RECHECK_INTERVAL_BYTES {
+                    bytes_since_space_check = 0;
+                    let tr_chk = target_root.to_path_buf();
+                    let ov_chk = Arc::clone(test_free_space_override);
+                    let free_opt = tokio::task::spawn_blocking(move || {
+                        query_known_free_bytes(&tr_chk, &ov_chk)
+                    })
+                    .await
+                    .unwrap_or(None);
+                    if let Some(free_bytes) = free_opt {
+                        if free_bytes < MIN_REVERSE_UPLOAD_FREE_RESERVE_BYTES {
+                            return Ok(StreamUploadOutcome::InsufficientStorage {
+                                unread_hint: MAX_EARLY_ERROR_DRAIN_BYTES as u64,
+                            });
+                        }
+                    }
+                }
+            }
+            let mut crlf = [0u8; 2];
+            read_exact_with_timeout(reader, &mut crlf).await?;
+            if crlf != *b"\r\n" {
+                return Ok(StreamUploadOutcome::BadRequest("invalid_chunked_encoding"));
+            }
+        }
+        return Ok(StreamUploadOutcome::Completed(written));
+    }
+
+    let mut remaining = head.content_length.unwrap_or(0);
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = tokio::time::timeout(IDLE_CONNECTION_TIMEOUT, reader.read(&mut buf[..want]))
+            .await
+            .map_err(|_| AppError::Network("局域网上传读取超时".to_string()))?
+            .map_err(AppError::from)?;
+        if n == 0 {
+            return Err(AppError::Network("局域网上传连接意外中断".to_string()));
+        }
+        tmp_file.write_all(&buf[..n]).await?;
+        written = written.saturating_add(n as u64);
+        remaining = remaining.saturating_sub(n as u64);
+        bytes_since_space_check = bytes_since_space_check.saturating_add(n as u64);
+
+        if bytes_since_space_check >= REVERSE_UPLOAD_SPACE_RECHECK_INTERVAL_BYTES {
+            bytes_since_space_check = 0;
+            let tr_chk = target_root.to_path_buf();
+            let ov_chk = Arc::clone(test_free_space_override);
+            let free_opt =
+                tokio::task::spawn_blocking(move || query_known_free_bytes(&tr_chk, &ov_chk))
+                    .await
+                    .unwrap_or(None);
+            if let Some(free_bytes) = free_opt {
+                if free_bytes < remaining.saturating_add(MIN_REVERSE_UPLOAD_FREE_RESERVE_BYTES) {
+                    return Ok(StreamUploadOutcome::InsufficientStorage {
+                        unread_hint: remaining.min(MAX_EARLY_ERROR_DRAIN_BYTES as u64),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(StreamUploadOutcome::Completed(written))
+}
+
+async fn schedule_debounced_album_scan(ctx: &ConnectionContext, scan_dir: PathBuf) {
+    let delay_ms = ctx.scan_debounce_ms.load(Ordering::SeqCst);
+    let generation = {
+        let mut map = ctx.scan_debounce.lock().await;
+        let entry = map.entry(scan_dir.clone()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    };
+
+    let debounce_map = Arc::clone(&ctx.scan_debounce);
+    let bridge_lock = Arc::clone(&ctx.bridge);
+    let cancel = ctx.cancel.clone();
+
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                let mut map = debounce_map.lock().await;
+                if map.get(&scan_dir).copied() == Some(generation) {
+                    map.remove(&scan_dir);
+                }
+                return;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+        }
+
+        let is_latest = {
+            let mut map = debounce_map.lock().await;
+            if map.get(&scan_dir).copied() == Some(generation) {
+                map.remove(&scan_dir);
+                true
+            } else {
+                false
+            }
+        };
+
+        if !is_latest {
+            return;
+        }
+
+        if let Some(bridge) = read_bridge(&bridge_lock) {
+            let dir_for_scan = scan_dir.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                bridge.scan_imported_album_dir(&dir_for_scan)
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => {
+                    info!(
+                        "PC LAN reverse upload auto-scanned album directory: {}",
+                        scan_dir.display()
+                    );
+                }
+                Ok(Err(err)) => {
+                    warn!(
+                        "PC LAN reverse upload auto-scan failed for {}: {err}",
+                        scan_dir.display()
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        "PC LAN reverse upload auto-scan task join error for {}: {err}",
+                        scan_dir.display()
+                    );
+                }
+            }
+        }
+    });
+}
+
+async fn handle_api_upload(
+    reader: &mut BufReader<TcpStream>,
+    head: &ParsedRequestHead,
+    ctx: &ConnectionContext,
+) -> AppResult<()> {
+    let raw_rel_opt = head
+        .x_hires_rel
+        .as_deref()
+        .map(str::to_string)
+        .or_else(|| extract_raw_query_param(&head.query, "rel").map(str::to_string))
+        .filter(|s| !s.is_empty());
+
+    let Some(raw_rel) = raw_rel_opt else {
+        drain_unread_body_bounded(reader, head, MAX_EARLY_ERROR_DRAIN_BYTES).await;
+        return write_error_json(
+            reader.get_mut(),
+            "400 Bad Request",
+            "missing_rel_path",
+            false,
+        )
+        .await;
+    };
+
+    let rel_path = match sanitize_reverse_upload_rel_path(&raw_rel) {
+        Ok(path) => path,
+        Err(_) => {
+            drain_unread_body_bounded(reader, head, MAX_EARLY_ERROR_DRAIN_BYTES).await;
+            return write_error_json(
+                reader.get_mut(),
+                "400 Bad Request",
+                "invalid_rel_path",
+                false,
+            )
+            .await;
+        }
+    };
+
+    if !is_allowed_reverse_upload_ext(&rel_path) {
+        drain_unread_body_bounded(reader, head, MAX_EARLY_ERROR_DRAIN_BYTES).await;
+        return write_error_json(
+            reader.get_mut(),
+            "400 Bad Request",
+            "unsupported_file_type",
+            false,
+        )
+        .await;
+    }
+
+    let db = ctx.db.clone();
+    let target_root = tokio::task::spawn_blocking(move || resolve_reverse_upload_target_root(&db))
+        .await
+        .map_err(|e| AppError::Internal(format!("读取桌面曲库根目录失败: {e}")))?;
+
+    if let Err(err) = fs::create_dir_all(&target_root).await {
+        drain_unread_body_bounded(reader, head, MAX_EARLY_ERROR_DRAIN_BYTES).await;
+        return write_json_response(
+            reader.get_mut(),
+            "500 Internal Server Error",
+            &serde_json::json!({
+                "ok": false,
+                "error": "target_dir_unavailable",
+                "message": err.to_string(),
+            }),
+            false,
+        )
+        .await;
+    }
+
+    let tr_pre = target_root.clone();
+    let rp_pre = rel_path.clone();
+    let pre_check = tokio::task::spawn_blocking(move || verify_no_symlink_escape(&tr_pre, &rp_pre))
+        .await
+        .map_err(|e| AppError::Internal(format!("校验上传路径安全失败: {e}")))?;
+    if pre_check.is_err() {
+        drain_unread_body_bounded(reader, head, MAX_EARLY_ERROR_DRAIN_BYTES).await;
+        return write_error_json(
+            reader.get_mut(),
+            "400 Bad Request",
+            "symlink_escape_blocked",
+            false,
+        )
+        .await;
+    }
+
+    let dest_path = target_root.join(&rel_path);
+    if let Ok(existing_meta) = fs::symlink_metadata(&dest_path).await {
+        if existing_meta.is_dir() || is_symlink_or_reparse_point(&existing_meta) {
+            drain_unread_body_bounded(reader, head, MAX_EARLY_ERROR_DRAIN_BYTES).await;
+            return write_error_json(
+                reader.get_mut(),
+                "400 Bad Request",
+                "invalid_rel_path",
+                false,
+            )
+            .await;
+        }
+    }
+
+    let Some(parent_dir) = dest_path.parent().map(Path::to_path_buf) else {
+        drain_unread_body_bounded(reader, head, MAX_EARLY_ERROR_DRAIN_BYTES).await;
+        return write_error_json(
+            reader.get_mut(),
+            "400 Bad Request",
+            "invalid_rel_path",
+            false,
+        )
+        .await;
+    };
+    let Some(file_name) = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+    else {
+        drain_unread_body_bounded(reader, head, MAX_EARLY_ERROR_DRAIN_BYTES).await;
+        return write_error_json(
+            reader.get_mut(),
+            "400 Bad Request",
+            "invalid_rel_path",
+            false,
+        )
+        .await;
+    };
+
+    let Ok(_upload_permit) = ctx.upload_sem.acquire().await else {
+        drain_unread_body_bounded(reader, head, MAX_EARLY_ERROR_DRAIN_BYTES).await;
+        return write_error_json(
+            reader.get_mut(),
+            "503 Service Unavailable",
+            "upload_unavailable",
+            false,
+        )
+        .await;
+    };
+
+    // Pre-flight disk free space check before creating parent subdirectories or `.syncpart`.
+    let required_bytes = head
+        .content_length
+        .unwrap_or(0)
+        .saturating_add(MIN_REVERSE_UPLOAD_FREE_RESERVE_BYTES);
+    let tr_space = target_root.clone();
+    let ov_space = Arc::clone(&ctx.test_free_space_override);
+    let free_opt =
+        tokio::task::spawn_blocking(move || query_known_free_bytes(&tr_space, &ov_space))
+            .await
+            .unwrap_or(None);
+    if let Some(free_bytes) = free_opt {
+        if free_bytes < required_bytes {
+            drain_unread_body_bounded(reader, head, MAX_EARLY_ERROR_DRAIN_BYTES).await;
+            return write_error_json(
+                reader.get_mut(),
+                "507 Insufficient Storage",
+                "insufficient_storage",
+                false,
+            )
+            .await;
+        }
+    }
+
+    if let Err(err) = fs::create_dir_all(&parent_dir).await {
+        drain_unread_body_bounded(reader, head, MAX_EARLY_ERROR_DRAIN_BYTES).await;
+        return write_json_response(
+            reader.get_mut(),
+            "500 Internal Server Error",
+            &serde_json::json!({
+                "ok": false,
+                "error": "create_dir_failed",
+                "message": err.to_string(),
+            }),
+            false,
+        )
+        .await;
+    }
+
+    // Re-verify canonical containment AFTER `create_dir_all(parent)` to prevent TOCTOU symlink escape.
+    let tr_post = target_root.clone();
+    let rp_post = rel_path.clone();
+    let post_check =
+        tokio::task::spawn_blocking(move || verify_no_symlink_escape(&tr_post, &rp_post))
+            .await
+            .map_err(|e| AppError::Internal(format!("二次校验上传路径安全失败: {e}")))?;
+    if post_check.is_err() {
+        drain_unread_body_bounded(reader, head, MAX_EARLY_ERROR_DRAIN_BYTES).await;
+        return write_error_json(
+            reader.get_mut(),
+            "400 Bad Request",
+            "symlink_escape_blocked",
+            false,
+        )
+        .await;
+    }
+
+    if head.expect_continue {
+        write_all_with_timeout(reader.get_mut(), b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+        tokio::time::timeout(IDLE_CONNECTION_TIMEOUT, reader.get_mut().flush())
+            .await
+            .map_err(|_| AppError::Network("局域网 HTTP 刷新超时".to_string()))?
+            .map_err(AppError::from)?;
+    }
+
+    let tmp_path = parent_dir.join(format!(
+        ".{file_name}.{}.syncpart",
+        Uuid::new_v4().simple()
+    ));
+    // Declare guard BEFORE `tmp_file` so `tmp_file` always drops (closes handle) before cleanup.
+    let mut tmp_guard = SyncPartCleanupGuard::new(tmp_path.clone());
+    let mut tmp_file = File::create(&tmp_path).await?;
+
+    let stream_res = stream_upload_body_to_file(
+        reader,
+        head,
+        &mut tmp_file,
+        &target_root,
+        &ctx.test_free_space_override,
+    )
+    .await;
+
+    let written = match stream_res {
+        Ok(StreamUploadOutcome::Completed(bytes_written)) => bytes_written,
+        Ok(StreamUploadOutcome::InsufficientStorage { unread_hint }) => {
+            drop(tmp_file);
+            let _ = fs::remove_file(&tmp_path).await;
+            tmp_guard.disarm();
+            drain_raw_bytes_bounded(reader, unread_hint).await;
+            return write_error_json(
+                reader.get_mut(),
+                "507 Insufficient Storage",
+                "insufficient_storage",
+                false,
+            )
+            .await;
+        }
+        Ok(StreamUploadOutcome::BadRequest(code)) => {
+            drop(tmp_file);
+            let _ = fs::remove_file(&tmp_path).await;
+            tmp_guard.disarm();
+            return write_error_json(reader.get_mut(), "400 Bad Request", code, false).await;
+        }
+        Err(err) => {
+            drop(tmp_file);
+            let _ = fs::remove_file(&tmp_path).await;
+            tmp_guard.disarm();
+            return Err(err);
+        }
+    };
+
+    tmp_file.flush().await?;
+    drop(tmp_file);
+
+    if let Ok(existing_meta) = fs::symlink_metadata(&dest_path).await {
+        if is_symlink_or_reparse_point(&existing_meta) || existing_meta.is_dir() {
+            let _ = fs::remove_file(&tmp_path).await;
+            tmp_guard.disarm();
+            return write_error_json(
+                reader.get_mut(),
+                "400 Bad Request",
+                "symlink_escape_blocked",
+                false,
+            )
+            .await;
+        }
+        let _ = fs::remove_file(&dest_path).await;
+    }
+
+    fs::rename(&tmp_path, &dest_path).await?;
+    tmp_guard.disarm();
+
+    let scan_dir = resolve_reverse_album_scan_dir(&target_root, &rel_path);
+    schedule_debounced_album_scan(ctx, scan_dir).await;
+
+    let rel_display = rel_path_to_forward_string(&rel_path);
+    write_json_response(
+        reader.get_mut(),
+        "200 OK",
+        &serde_json::json!({
+            "ok": true,
+            "rel": rel_display,
+            "bytesWritten": written,
+        }),
+        false,
+    )
+    .await
+}
+
+// ============================================================================
 // Comprehensive Unit & Integration Tests
 // ============================================================================
 
@@ -4771,7 +5964,7 @@ mod tests {
         assert_eq!(json["deviceName"], status.device_name);
         assert_eq!(json["deviceId"], status.device_id);
         assert_eq!(json["httpPort"], status.http_port);
-        assert_eq!(json["protocolVersion"], 2);
+        assert_eq!(json["protocolVersion"], 3);
 
         // Security iron rule: UDP discovery beacon MUST NEVER contain the PIN
         assert!(json.get("pin").is_none());
@@ -4893,7 +6086,10 @@ mod tests {
         assert_eq!(st_json["albumCount"], 2);
         assert_eq!(st_json["trackCount"], 3);
         assert_eq!(st_json["httpPort"], status.http_port);
-        assert_eq!(st_json["protocolVersion"], 2);
+        assert_eq!(st_json["protocolVersion"], 3);
+        assert!(st_json.get("freeBytes").is_some());
+        assert!(st_json.get("totalBytes").is_some());
+        assert!(st_json["targetDir"].is_string());
 
         // /api/library
         let lib_resp = client
@@ -5322,6 +6518,7 @@ mod tests {
         handoff_result: StdMutex<Option<AppResult<LanHandoffResult>>>,
         received_handoffs: StdMutex<Vec<(LanHandoffRequest, String)>>,
         received_transports: StdMutex<Vec<LanTransportCommand>>,
+        scanned_album_dirs: StdMutex<Vec<PathBuf>>,
         pause_calls: std::sync::atomic::AtomicUsize,
         library_changed_calls: std::sync::atomic::AtomicUsize,
     }
@@ -5333,6 +6530,7 @@ mod tests {
                 handoff_result: StdMutex::new(None),
                 received_handoffs: StdMutex::new(Vec::new()),
                 received_transports: StdMutex::new(Vec::new()),
+                scanned_album_dirs: StdMutex::new(Vec::new()),
                 pause_calls: std::sync::atomic::AtomicUsize::new(0),
                 library_changed_calls: std::sync::atomic::AtomicUsize::new(0),
             }
@@ -5352,6 +6550,13 @@ mod tests {
         fn library_changed_count(&self) -> usize {
             self.library_changed_calls
                 .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn scanned_album_dirs(&self) -> Vec<PathBuf> {
+            self.scanned_album_dirs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
         }
     }
 
@@ -5487,6 +6692,15 @@ mod tests {
         fn notify_library_changed(&self) {
             self.library_changed_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn scan_imported_album_dir(&self, album_dir: &Path) -> AppResult<()> {
+            self.scanned_album_dirs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(album_dir.to_path_buf());
+            self.notify_library_changed();
+            Ok(())
         }
     }
 
@@ -8250,6 +9464,446 @@ mod tests {
             .await
             .expect("get booklet index 99");
         assert_eq!(oob_idx.status().as_u16(), 404);
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn api_booklet_outputs_dual_files_and_booklets_and_ripper_tool_hint() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Database::new_in_memory().expect("in-memory db");
+        let now = Utc::now().timestamp();
+
+        let album_dir = tmp.path().join("V13_Dual_Booklet_Album");
+        let scans_dir = album_dir.join("scans");
+        std::fs::create_dir_all(&scans_dir).expect("create scans dir");
+
+        let pdf_path = album_dir.join("LinerNotes.pdf");
+        let mut pdf_bytes = Vec::with_capacity(1024);
+        pdf_bytes.extend_from_slice(b"%PDF-1.7\n%Dual-Key Booklet Test\n");
+        pdf_bytes.resize(1024, b'A');
+        std::fs::write(&pdf_path, &pdf_bytes).expect("write pdf");
+
+        let png_path = scans_dir.join("back_inlay.png");
+        let mut png_bytes = Vec::with_capacity(6144);
+        png_bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png_bytes.resize(6144, 0x5A);
+        std::fs::write(&png_path, &png_bytes).expect("write png");
+
+        let log_path = album_dir.join("eac_verify.log");
+        std::fs::write(
+            &log_path,
+            "Exact Audio Copy V1.6 from 23. October 2020\n\
+             EAC extraction logfile\n\
+             All tracks accurately ripped\n\
+             No errors occurred\n",
+        )
+        .expect("write rip log");
+
+        db.upsert_local_album(&LocalAlbum {
+            id: "alb-dual-bk".to_string(),
+            title: "Dual Key Edition".to_string(),
+            artist: "Quartet V13".to_string(),
+            format_badge: "FLAC 24bit/192kHz".to_string(),
+            sample_rate: 192_000,
+            bit_depth: 24,
+            folder_path: album_dir.to_string_lossy().into_owned(),
+            track_count: 1,
+            total_duration_secs: 300.0,
+            is_favorite: false,
+            added_at: now,
+            ..Default::default()
+        })
+        .expect("upsert dual booklet album");
+
+        let server = PcLanServer::new(db);
+        let status = server.start_on_ports(0, 0).await.expect("start server");
+        let base = format!("http://127.0.0.1:{}", status.http_port);
+        let client = test_http_client();
+
+        let resp = client
+            .get(format!("{base}/api/booklet?albumId=alb-dual-bk"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get /api/booklet");
+        assert_eq!(resp.status().as_u16(), 200);
+        let raw_text = resp.text().await.expect("booklet text");
+
+        // Zero host path leakage
+        let raw_folder = album_dir.to_string_lossy().into_owned();
+        let fwd_folder = raw_folder.replace('\\', "/");
+        let escaped_folder = raw_folder.replace('\\', "\\\\");
+        assert!(!raw_text.contains(&raw_folder));
+        assert!(!raw_text.contains(&fwd_folder));
+        assert!(!raw_text.contains(&escaped_folder));
+        assert!(!raw_text.contains(":\\\\") && !raw_text.contains(":/"));
+
+        let json: Value = serde_json::from_str(&raw_text).expect("parse json value");
+        assert_eq!(json["ok"], true);
+        let files_arr = json["files"].as_array().expect("files array present");
+        let booklets_arr = json["booklets"].as_array().expect("booklets array present");
+        assert_eq!(files_arr.len(), 2);
+        assert_eq!(booklets_arr.len(), 2);
+        assert_eq!(
+            json["files"], json["booklets"],
+            "JSON must emit identical 'files' and 'booklets' arrays"
+        );
+
+        let logs_arr = json["ripLogs"].as_array().expect("ripLogs array");
+        assert_eq!(logs_arr.len(), 1);
+        assert_eq!(logs_arr[0]["fileName"], "eac_verify.log");
+        assert_eq!(logs_arr[0]["path"], "eac_verify.log");
+        assert_eq!(logs_arr[0]["toolHint"], "EAC");
+        assert_eq!(logs_arr[0]["ripper"], "EAC");
+
+        let catalog: RemoteBookletCatalog =
+            serde_json::from_str(&raw_text).expect("deserialize RemoteBookletCatalog");
+        assert_eq!(catalog.files.len(), 2);
+        assert_eq!(catalog.booklets.len(), 2);
+        assert_eq!(catalog.rip_logs[0].tool_hint, "EAC");
+        assert_eq!(catalog.rip_logs[0].ripper, "EAC");
+        assert_eq!(catalog.rip_logs[0].path, "eac_verify.log");
+
+        // Confirm journal_summary_has_changes accounts for merged_track_bookmarks
+        let bookmark_only_summary = JournalMergeSummary {
+            merged_track_bookmarks: 1,
+            ..Default::default()
+        };
+        assert!(journal_summary_has_changes(&bookmark_only_summary));
+        assert!(!journal_summary_has_changes(&JournalMergeSummary::default()));
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn api_reverse_diff_and_upload_streams_syncpart_atomically_and_debounces_album_scan() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Database::new_in_memory().expect("in-memory db");
+        let mut settings = crate::models::AppSettings::default();
+        settings.default_download_dir = tmp.path().to_string_lossy().into_owned();
+        db.save_settings(&settings).expect("save download dir settings");
+
+        let album_rel_dir = "Miles Davis - Kind of Blue";
+        let album_disk_dir = tmp.path().join(album_rel_dir);
+        std::fs::create_dir_all(&album_disk_dir).expect("create existing album dir");
+        let existing_bytes = vec![0x42u8; 128];
+        std::fs::write(album_disk_dir.join("00_existing.flac"), &existing_bytes)
+            .expect("write existing flac");
+
+        let bridge = Arc::new(MockPcLanBridge::new(LanNowPlayingSnapshot::default()));
+        let server = PcLanServer::new(db);
+        server.set_bridge(Arc::clone(&bridge) as Arc<dyn PcLanBridge>);
+        server.set_test_scan_debounce_ms(250);
+        let status = server.start_on_ports(0, 0).await.expect("start server");
+        let base = format!("http://127.0.0.1:{}", status.http_port);
+        let client = test_http_client();
+
+        // 1. Enriched /api/status reports protocolVersion=3, targetDir, freeBytes & totalBytes
+        let st_json: Value = client
+            .get(format!("{base}/api/status"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get /api/status")
+            .json()
+            .await
+            .expect("parse /api/status");
+        assert_eq!(st_json["protocolVersion"], 3);
+        assert_eq!(st_json["targetDir"], settings.default_download_dir);
+        #[cfg(windows)]
+        {
+            assert!(st_json["totalBytes"].as_u64().unwrap_or(0) > 0);
+            assert!(st_json["freeBytes"].as_u64().unwrap_or(0) > 0);
+        }
+
+        // 2. Auth and 405 enforcement on /api/diff and /api/upload
+        let diff_unauth = client
+            .post(format!("{base}/api/diff"))
+            .json(&serde_json::json!({ "files": [] }))
+            .send()
+            .await
+            .expect("unauth diff");
+        assert_eq!(diff_unauth.status().as_u16(), 401);
+
+        let upload_unauth = client
+            .put(format!("{base}/api/upload"))
+            .header(PC_LAN_REL_HEADER, "Test/01.flac")
+            .body(vec![1u8; 16])
+            .send()
+            .await
+            .expect("unauth upload");
+        assert_eq!(upload_unauth.status().as_u16(), 401);
+
+        let diff_405 = client
+            .get(format!("{base}/api/diff"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get /api/diff 405");
+        assert_eq!(diff_405.status().as_u16(), 405);
+
+        let upload_405 = client
+            .get(format!("{base}/api/upload"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get /api/upload 405");
+        assert_eq!(upload_405.status().as_u16(), 405);
+
+        // 3. POST /api/diff computes missingAlbums, missingFiles, needUpload, invalidFiles, existingCount
+        let mut track1_bytes = Vec::with_capacity(140_000);
+        track1_bytes.extend_from_slice(b"fLaC");
+        for i in 4..140_000usize {
+            track1_bytes.push(((i * 17 + 9) % 256) as u8);
+        }
+        let mut track2_bytes = Vec::with_capacity(8_192);
+        track2_bytes.extend_from_slice(b"fLaC");
+        for i in 4..8_192usize {
+            track2_bytes.push(((i * 29 + 3) % 256) as u8);
+        }
+
+        let diff_resp = client
+            .post(format!("{base}/api/diff"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .json(&serde_json::json!({
+                "albums": [album_rel_dir, "Bill Evans - Waltz for Debby"],
+                "files": [
+                    { "rel": format!("{album_rel_dir}/00_existing.flac"), "size": existing_bytes.len() },
+                    { "rel": format!("{album_rel_dir}/01 So What.flac"), "size": track1_bytes.len() },
+                    { "path": format!("{album_rel_dir}/02 Freddie Freeloader.flac"), "sizeBytes": track2_bytes.len() },
+                    { "relativePath": "../escape.flac", "size": 10 },
+                    { "rel": format!("{album_rel_dir}/bad.exe"), "size": 10 }
+                ]
+            }))
+            .send()
+            .await
+            .expect("post /api/diff");
+        assert_eq!(diff_resp.status().as_u16(), 200);
+        let diff_json: Value = diff_resp.json().await.expect("parse /api/diff");
+        assert_eq!(diff_json["ok"], true);
+        assert_eq!(diff_json["existingCount"], 1);
+        assert_eq!(diff_json["targetDir"], settings.default_download_dir);
+        assert_eq!(
+            diff_json["missingAlbums"],
+            serde_json::json!(["Bill Evans - Waltz for Debby"])
+        );
+        let expected_missing = serde_json::json!([
+            format!("{album_rel_dir}/01 So What.flac"),
+            format!("{album_rel_dir}/02 Freddie Freeloader.flac")
+        ]);
+        assert_eq!(diff_json["missingFiles"], expected_missing);
+        assert_eq!(diff_json["needUpload"], expected_missing);
+        let invalid = diff_json["invalidFiles"].as_array().expect("invalidFiles array");
+        assert_eq!(invalid.len(), 2);
+
+        // Also verify bare Vec<String> payload format
+        let bare_diff: Value = client
+            .post(format!("{base}/api/diff"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .json(&vec![
+                format!("{album_rel_dir}/00_existing.flac"),
+                format!("{album_rel_dir}/01 So What.flac"),
+            ])
+            .send()
+            .await
+            .expect("bare diff")
+            .json()
+            .await
+            .expect("bare diff json");
+        assert_eq!(bare_diff["existingCount"], 1);
+        assert_eq!(
+            bare_diff["missingFiles"],
+            serde_json::json!([format!("{album_rel_dir}/01 So What.flac")])
+        );
+
+        // 4. Two sequential PUT /api/upload calls into the same album folder:
+        //    Upload #1 uses Content-Length + URL-encoded X-HiRes-Rel header (> 128 KiB multi-chunk)
+        let rel1 = format!("{album_rel_dir}/01 So What.flac");
+        let encoded_rel1 = urlencoding::encode(&rel1).into_owned();
+        let up1_resp = client
+            .put(format!("{base}/api/upload"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .header(PC_LAN_REL_HEADER, encoded_rel1)
+            .body(track1_bytes.clone())
+            .send()
+            .await
+            .expect("put upload #1");
+        assert_eq!(up1_resp.status().as_u16(), 200);
+        let up1_json: Value = up1_resp.json().await.expect("upload #1 json");
+        assert_eq!(up1_json["ok"], true);
+        assert_eq!(up1_json["rel"], rel1);
+        assert_eq!(up1_json["bytesWritten"], track1_bytes.len() as u64);
+
+        //    Upload #2 uses Transfer-Encoding: chunked + ?rel= query param right away (within 120ms debounce)
+        let rel2 = format!("{album_rel_dir}/02 Freddie Freeloader.flac");
+        let encoded_rel2 = urlencoding::encode(&rel2).into_owned();
+        let chunks2: Vec<Result<Vec<u8>, std::io::Error>> = track2_bytes
+            .chunks(2048)
+            .map(|c| Ok(c.to_vec()))
+            .collect();
+        let up2_resp = client
+            .put(format!("{base}/api/upload?rel={encoded_rel2}"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .body(reqwest::Body::wrap_stream(futures_util::stream::iter(chunks2)))
+            .send()
+            .await
+            .expect("put upload #2 chunked");
+        assert_eq!(up2_resp.status().as_u16(), 200);
+        let up2_json: Value = up2_resp.json().await.expect("upload #2 json");
+        assert_eq!(up2_json["ok"], true);
+        assert_eq!(up2_json["rel"], rel2);
+        assert_eq!(up2_json["bytesWritten"], track2_bytes.len() as u64);
+
+        // 5. Verify bit-exact files on disk and ZERO leftover `.syncpart` files
+        assert_eq!(
+            std::fs::read(album_disk_dir.join("01 So What.flac")).expect("read track1"),
+            track1_bytes
+        );
+        assert_eq!(
+            std::fs::read(album_disk_dir.join("02 Freddie Freeloader.flac")).expect("read track2"),
+            track2_bytes
+        );
+        for entry in walkdir::WalkDir::new(tmp.path()).into_iter().flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            assert!(
+                !name.ends_with(".syncpart"),
+                "no leftover .syncpart allowed, found: {}",
+                entry.path().display()
+            );
+        }
+
+        // 6. Verify debounced `scan_imported_album_dir` fires ONCE for the album directory
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if !bridge.scanned_album_dirs().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        // Sleep past another full debounce window to confirm no duplicate scan fires
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let scanned = bridge.scanned_album_dirs();
+        assert_eq!(
+            scanned.len(),
+            1,
+            "debounced scan_imported_album_dir must fire exactly ONCE (got: {scanned:?})"
+        );
+        assert_eq!(scanned[0], album_disk_dir);
+
+        // 7. Re-diff reports all 3 files existing and zero missing
+        let post_diff: Value = client
+            .post(format!("{base}/api/diff"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .json(&serde_json::json!({
+                "files": [
+                    { "rel": format!("{album_rel_dir}/00_existing.flac"), "size": existing_bytes.len() },
+                    { "rel": rel1, "size": track1_bytes.len() },
+                    { "rel": rel2, "size": track2_bytes.len() }
+                ]
+            }))
+            .send()
+            .await
+            .expect("post re-diff")
+            .json()
+            .await
+            .expect("post re-diff json");
+        assert_eq!(post_diff["existingCount"], 3);
+        assert!(post_diff["missingFiles"].as_array().expect("missing").is_empty());
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn api_reverse_upload_blocks_traversal_junk_bad_ext_and_returns_507_on_low_disk() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Database::new_in_memory().expect("in-memory db");
+        let mut settings = crate::models::AppSettings::default();
+        settings.default_download_dir = tmp.path().to_string_lossy().into_owned();
+        db.save_settings(&settings).expect("save download dir settings");
+
+        let server = PcLanServer::new(db);
+        let status = server.start_on_ports(0, 0).await.expect("start server");
+        let base = format!("http://127.0.0.1:{}", status.http_port);
+        let client = test_http_client();
+
+        // 1. Traversal & system junk rejected with 400 Bad Request
+        let bad_paths = [
+            ("../escape.flac", "invalid_rel_path"),
+            ("Album/../../escape.flac", "invalid_rel_path"),
+            ("/abs/escape.flac", "invalid_rel_path"),
+            ("C:/Windows/escape.flac", "invalid_rel_path"),
+            ("Album/._junk.flac", "invalid_rel_path"),
+            ("Album/.DS_Store", "invalid_rel_path"),
+            ("Album/track.flac.syncpart", "invalid_rel_path"),
+            ("Album/malware.exe", "unsupported_file_type"),
+            ("Album/script.bat", "unsupported_file_type"),
+        ];
+
+        for (raw_rel, expected_err) in bad_paths {
+            let encoded = urlencoding::encode(raw_rel).into_owned();
+            let resp = client
+                .put(format!("{base}/api/upload"))
+                .header(PC_LAN_PIN_HEADER, &status.pin)
+                .header(PC_LAN_REL_HEADER, encoded)
+                .body(vec![0xABu8; 4096])
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("PUT {raw_rel} failed at transport layer: {e}"));
+            assert_eq!(
+                resp.status().as_u16(),
+                400,
+                "expected 400 for {raw_rel}, got {}",
+                resp.status()
+            );
+            let body: Value = resp.json().await.expect("parse 400 json");
+            assert_eq!(
+                body["error"], expected_err,
+                "unexpected error code for {raw_rel}"
+            );
+        }
+
+        // 2. Low-disk override -> /api/status reflects override & PUT /api/upload returns 507 with zero leftover .syncpart
+        let low_free = 10 * 1024 * 1024; // 10 MiB < 64 MiB reserve
+        server.set_test_free_space_override(Some(low_free));
+
+        let st_low: Value = client
+            .get(format!("{base}/api/status"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .send()
+            .await
+            .expect("get status under low-disk override")
+            .json()
+            .await
+            .expect("parse status json");
+        assert_eq!(st_low["freeBytes"], low_free);
+
+        let resp_507 = client
+            .put(format!("{base}/api/upload"))
+            .header(PC_LAN_PIN_HEADER, &status.pin)
+            .header(
+                PC_LAN_REL_HEADER,
+                urlencoding::encode("Valid_Album/01_track.flac").into_owned(),
+            )
+            .body(vec![0x55u8; 32 * 1024])
+            .send()
+            .await
+            .expect("put under low disk should receive 507 without TCP RST");
+        assert_eq!(resp_507.status().as_u16(), 507);
+        let body_507: Value = resp_507.json().await.expect("parse 507 json");
+        assert_eq!(body_507["error"], "insufficient_storage");
+
+        // Verify zero files and zero leftover `.syncpart` files exist on disk
+        let disk_files: Vec<PathBuf> = walkdir::WalkDir::new(tmp.path())
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.into_path())
+            .collect();
+        assert!(
+            disk_files.is_empty(),
+            "rejected & 507 uploads must leave zero files or .syncpart behind (found: {disk_files:?})"
+        );
 
         server.stop().await;
     }

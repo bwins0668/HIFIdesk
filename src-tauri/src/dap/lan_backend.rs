@@ -2741,6 +2741,8 @@ struct JournalMergeSummaryWire {
     updated_lyric_offsets: u32,
     #[serde(default, alias = "updated_album_dr_scores")]
     updated_album_dr_scores: u32,
+    #[serde(default, alias = "merged_track_bookmarks")]
+    merged_track_bookmarks: u32,
 }
 
 impl From<JournalMergeSummaryWire> for JournalMergeSummary {
@@ -2754,6 +2756,7 @@ impl From<JournalMergeSummaryWire> for JournalMergeSummary {
             updated_track_play_stats: w.updated_track_play_stats,
             updated_lyric_offsets: w.updated_lyric_offsets,
             updated_album_dr_scores: w.updated_album_dr_scores,
+            merged_track_bookmarks: w.merged_track_bookmarks,
         }
     }
 }
@@ -2863,7 +2866,9 @@ pub async fn sync_lan_journal_async(
             || parsed_val.get("albumPlayStats").is_some()
             || parsed_val.get("trackPlayStats").is_some()
             || parsed_val.get("lyricOffsets").is_some()
-            || parsed_val.get("albumDrScores").is_some());
+            || parsed_val.get("albumDrScores").is_some()
+            || parsed_val.get("albumDrs").is_some()
+            || parsed_val.get("trackBookmarks").is_some());
 
     if is_bare_bundle {
         let bundle: CollectionJournalBundle = serde_json::from_value(parsed_val)
@@ -2984,8 +2989,8 @@ fn parse_remote_lyrics_response(
                 }
                 let time_secs = line
                     .time_secs
-                    .or_else(|| line.time_ms.map(|ms| ms / 1000.0))
                     .filter(|t| t.is_finite())
+                    .or_else(|| line.time_ms.filter(|ms| ms.is_finite()).map(|ms| ms / 1000.0))
                     .map(|t| t.max(0.0))
                     .unwrap_or(0.0);
                 Some(LyricLine { time_secs, text })
@@ -3128,6 +3133,8 @@ struct RemoteRipLogItemWire {
     encoding: String,
     #[serde(default, alias = "tool_hint")]
     tool_hint: String,
+    #[serde(default)]
+    ripper: String,
     #[serde(default, alias = "summary_badge")]
     summary_badge: String,
     #[serde(default)]
@@ -3150,6 +3157,8 @@ struct RemoteBookletCatalogWire {
         alias = "booklet_files"
     )]
     files: Vec<RemoteBookletFileItemWire>,
+    #[serde(default)]
+    booklets: Vec<RemoteBookletFileItemWire>,
     #[serde(default, alias = "rip_logs", alias = "logs")]
     rip_logs: Vec<RemoteRipLogItemWire>,
 }
@@ -3194,8 +3203,12 @@ fn parse_remote_booklet_catalog(
         raw_album_id.to_string()
     };
 
-    let files: Vec<RemoteBookletFileItem> = wire
-        .files
+    let raw_files = if !wire.files.is_empty() {
+        wire.files
+    } else {
+        wire.booklets
+    };
+    let files: Vec<RemoteBookletFileItem> = raw_files
         .into_iter()
         .enumerate()
         .map(|(pos, item)| {
@@ -3242,13 +3255,24 @@ fn parse_remote_booklet_catalog(
             } else {
                 file_name.clone()
             };
+            let resolved_tool = if !log.tool_hint.trim().is_empty() {
+                log.tool_hint.trim().to_string()
+            } else {
+                log.ripper.trim().to_string()
+            };
+            let summary_badge = if !log.summary_badge.trim().is_empty() {
+                log.summary_badge.trim().to_string()
+            } else {
+                resolved_tool.clone()
+            };
             RipLogItem {
                 path,
                 file_name,
                 size_bytes: log.size_bytes,
                 encoding: log.encoding,
-                tool_hint: log.tool_hint,
-                summary_badge: log.summary_badge,
+                tool_hint: resolved_tool.clone(),
+                ripper: resolved_tool,
+                summary_badge,
                 content: log.content,
             }
         })
@@ -3258,7 +3282,8 @@ fn parse_remote_booklet_catalog(
         ok: wire.ok.unwrap_or(true),
         album_id,
         album_title: wire.album_title.trim().to_string(),
-        files,
+        files: files.clone(),
+        booklets: files,
         rip_logs,
     })
 }
@@ -7101,5 +7126,233 @@ mod tests {
         assert!(empty_booklet.rip_logs.is_empty());
 
         legacy_handle.abort();
+    }
+
+    #[test]
+    fn v13_android_v12_booklet_manifest_and_dual_keys_parse_booklets_and_ripper() {
+        let ep = LanEndpoint {
+            device_id: "lan::android-v12".to_string(),
+            device_name: "HiResDesk Android".to_string(),
+            last_ip: "192.168.1.42".to_string(),
+            port: 28920,
+            pin: "8246".to_string(),
+            paired_at: Utc::now().timestamp(),
+        };
+
+        // Test A: verbatim Android v12.0 (8011bd2) `/api/booklet` response
+        // (`"booklets"` without `"files"` or `"url"`, and `"ripper"` without `"toolHint"` or `"summaryBadge"`).
+        let android_v12_payload = serde_json::json!({
+            "ok": true,
+            "albumId": "alb-android-v12",
+            "albumTitle": "The Koln Concert",
+            "booklets": [
+                {
+                    "index": 0,
+                    "fileName": "Booklet.pdf",
+                    "kind": "pdf",
+                    "mimeType": "application/pdf",
+                    "sizeBytes": 12345
+                }
+            ],
+            "ripLogs": [
+                {
+                    "fileName": "EAC.log",
+                    "path": "EAC.log",
+                    "sizeBytes": 420,
+                    "ripper": "EAC",
+                    "encoding": "UTF-8",
+                    "content": "Exact Audio Copy..."
+                }
+            ]
+        })
+        .to_string();
+
+        let catalog = parse_remote_booklet_catalog(
+            android_v12_payload.as_bytes(),
+            &ep,
+            "8246",
+            "alb-android-v12",
+        )
+        .expect("Android v12.0 /api/booklet response must parse cleanly");
+        assert!(catalog.ok);
+        assert_eq!(catalog.album_id, "alb-android-v12");
+        assert_eq!(catalog.album_title, "The Koln Concert");
+        assert_eq!(catalog.files.len(), 1);
+        assert_eq!(catalog.booklets.len(), 1);
+        let expected_android_url =
+            "http://192.168.1.42:28920/api/booklet/file?albumId=alb-android-v12&index=0&pin=8246";
+        assert_eq!(catalog.files[0].file_name, "Booklet.pdf");
+        assert_eq!(catalog.files[0].kind, "pdf");
+        assert_eq!(catalog.files[0].mime_type, "application/pdf");
+        assert_eq!(catalog.files[0].size_bytes, 12345);
+        assert_eq!(catalog.files[0].url, expected_android_url);
+        assert_eq!(catalog.booklets[0].url, expected_android_url);
+        assert_eq!(catalog.rip_logs.len(), 1);
+        assert_eq!(catalog.rip_logs[0].file_name, "EAC.log");
+        assert_eq!(catalog.rip_logs[0].path, "EAC.log");
+        assert_eq!(catalog.rip_logs[0].size_bytes, 420);
+        assert_eq!(catalog.rip_logs[0].encoding, "UTF-8");
+        assert_eq!(catalog.rip_logs[0].tool_hint, "EAC");
+        assert_eq!(catalog.rip_logs[0].ripper, "EAC");
+        assert_eq!(catalog.rip_logs[0].summary_badge, "EAC");
+        assert_eq!(catalog.rip_logs[0].content, "Exact Audio Copy...");
+
+        // Test B: v13.0 dual-key JSON containing BOTH `"files"` AND `"booklets"`,
+        // and BOTH `"toolHint"` AND `"ripper"` simultaneously (zero serde duplicate-field error).
+        let dual_v13_payload = serde_json::json!({
+            "ok": true,
+            "albumId": "alb-dual-v13",
+            "albumTitle": "Kind of Blue",
+            "files": [
+                {
+                    "index": 0,
+                    "fileName": "LinerNotes.pdf",
+                    "kind": "pdf",
+                    "mimeType": "application/pdf",
+                    "sizeBytes": 65432,
+                    "url": "/api/booklet/file?albumId=alb-dual-v13&index=0"
+                }
+            ],
+            "booklets": [
+                {
+                    "index": 0,
+                    "fileName": "LinerNotes.pdf",
+                    "kind": "pdf",
+                    "mimeType": "application/pdf",
+                    "sizeBytes": 65432,
+                    "url": "/api/booklet/file?albumId=alb-dual-v13&index=0"
+                }
+            ],
+            "ripLogs": [
+                {
+                    "fileName": "XLD.log",
+                    "path": "XLD.log",
+                    "sizeBytes": 512,
+                    "toolHint": "XLD",
+                    "ripper": "XLD",
+                    "summaryBadge": "Accurately ripped",
+                    "encoding": "UTF-8",
+                    "content": "X Lossless Decoder..."
+                }
+            ]
+        })
+        .to_string();
+
+        let dual_catalog = parse_remote_booklet_catalog(
+            dual_v13_payload.as_bytes(),
+            &ep,
+            "8246",
+            "alb-dual-v13",
+        )
+        .expect("v13.0 dual files+booklets and toolHint+ripper JSON must parse without duplicate-field error");
+        assert!(dual_catalog.ok);
+        assert_eq!(dual_catalog.album_id, "alb-dual-v13");
+        assert_eq!(dual_catalog.files.len(), 1);
+        assert_eq!(dual_catalog.booklets.len(), 1);
+        let expected_dual_url =
+            "http://192.168.1.42:28920/api/booklet/file?albumId=alb-dual-v13&index=0&pin=8246";
+        assert_eq!(dual_catalog.files[0].file_name, "LinerNotes.pdf");
+        assert_eq!(dual_catalog.files[0].url, expected_dual_url);
+        assert_eq!(dual_catalog.booklets[0].url, expected_dual_url);
+        assert_eq!(dual_catalog.rip_logs.len(), 1);
+        assert_eq!(dual_catalog.rip_logs[0].tool_hint, "XLD");
+        assert_eq!(dual_catalog.rip_logs[0].ripper, "XLD");
+        assert_eq!(dual_catalog.rip_logs[0].summary_badge, "Accurately ripped");
+
+        // Also verify empty `"files": []` gracefully falls back to populated `"booklets"`.
+        let fallback_payload = serde_json::json!({
+            "ok": true,
+            "albumId": "alb-fallback",
+            "files": [],
+            "booklets": [
+                {
+                    "index": 0,
+                    "fileName": "Scan.jpg",
+                    "kind": "image",
+                    "mimeType": "image/jpeg",
+                    "sizeBytes": 4096
+                }
+            ],
+            "ripLogs": []
+        })
+        .to_string();
+        let fallback_catalog = parse_remote_booklet_catalog(
+            fallback_payload.as_bytes(),
+            &ep,
+            "8246",
+            "alb-fallback",
+        )
+        .expect("empty files with populated booklets must fall back cleanly");
+        assert_eq!(fallback_catalog.files.len(), 1);
+        assert_eq!(fallback_catalog.booklets.len(), 1);
+        assert_eq!(fallback_catalog.files[0].file_name, "Scan.jpg");
+    }
+
+    #[test]
+    fn v13_remote_lyrics_handles_time_secs_time_ms_and_dual_fields() {
+        let payload = serde_json::json!({
+            "ok": true,
+            "trackId": "trk-v13-lyrics",
+            "hasLyrics": true,
+            "lyricSource": "lrcFile",
+            "lyricOffsetMs": -100,
+            "syncedLyrics": [
+                { "timeSecs": 3.5, "text": "Line with timeSecs only" },
+                { "timeMs": 12500, "text": "Line with Android timeMs only" },
+                { "time_ms": 25750, "text": "Line with snake_case time_ms" },
+                { "timeSecs": 40.25, "timeMs": 40250, "text": "Line with both timeSecs and timeMs" },
+                { "time_secs": 52.0, "time_ms": 52000, "text": "Line with both snake_case fields" },
+                { "timeMs": -500, "text": "Negative timeMs clamps to zero" }
+            ],
+            "plainLyrics": "Line with timeSecs only\nLine with Android timeMs only"
+        })
+        .to_string();
+
+        let parsed = parse_remote_lyrics_response(payload.as_bytes(), "trk-v13-lyrics")
+            .expect("syncedLyrics with timeSecs, timeMs, and dual fields must parse cleanly");
+        assert!(parsed.ok);
+        assert_eq!(parsed.track_id, "trk-v13-lyrics");
+        assert!(parsed.has_lyrics);
+        assert_eq!(parsed.lyric_source.as_deref(), Some("lrcFile"));
+        assert_eq!(parsed.lyric_offset_ms, -100);
+        assert_eq!(parsed.synced_lyrics.len(), 6);
+
+        assert!((parsed.synced_lyrics[0].time_secs - 3.5).abs() < 1e-6);
+        assert_eq!(parsed.synced_lyrics[0].text, "Line with timeSecs only");
+
+        assert!((parsed.synced_lyrics[1].time_secs - 12.5).abs() < 1e-6);
+        assert_eq!(parsed.synced_lyrics[1].text, "Line with Android timeMs only");
+
+        assert!((parsed.synced_lyrics[2].time_secs - 25.75).abs() < 1e-6);
+        assert_eq!(parsed.synced_lyrics[2].text, "Line with snake_case time_ms");
+
+        assert!((parsed.synced_lyrics[3].time_secs - 40.25).abs() < 1e-6);
+        assert_eq!(
+            parsed.synced_lyrics[3].text,
+            "Line with both timeSecs and timeMs"
+        );
+
+        assert!((parsed.synced_lyrics[4].time_secs - 52.0).abs() < 1e-6);
+        assert_eq!(
+            parsed.synced_lyrics[4].text,
+            "Line with both snake_case fields"
+        );
+
+        assert!((parsed.synced_lyrics[5].time_secs - 0.0).abs() < 1e-6);
+        assert_eq!(parsed.synced_lyrics[5].text, "Negative timeMs clamps to zero");
+
+        // Verify direct LyricLine deserialization also accepts timeMs and simultaneous dual fields.
+        let direct_ms: LyricLine =
+            serde_json::from_str(r#"{"timeMs":12500,"text":"Direct Android timeMs"}"#)
+                .expect("LyricLine must accept timeMs");
+        assert!((direct_ms.time_secs - 12.5).abs() < 1e-6);
+        assert_eq!(direct_ms.text, "Direct Android timeMs");
+
+        let direct_dual: LyricLine = serde_json::from_str(
+            r#"{"timeSecs":18.75,"timeMs":18750,"text":"Direct dual fields"}"#,
+        )
+        .expect("LyricLine must accept simultaneous timeSecs + timeMs");
+        assert!((direct_dual.time_secs - 18.75).abs() < 1e-6);
+        assert_eq!(direct_dual.text, "Direct dual fields");
     }
 }

@@ -14,6 +14,7 @@ import { AlbumDetailModal } from './components/AlbumDetailModal';
 import { BaiduSetupWizard } from './components/BaiduSetupWizard';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
 import { CueSplitModal } from './components/CueSplitModal';
+import { EditionDiffModal } from './components/EditionDiffModal';
 import { LoginModal } from './components/LoginModal';
 import { MasterPurityModal } from './components/MasterPurityModal';
 import { MiniTransportBar } from './components/MiniTransportBar';
@@ -363,6 +364,11 @@ export const App: React.FC = () => {
           }
           return;
         }
+        if (s.editionDiffModalOpen) {
+          e.preventDefault();
+          s.closeEditionDiffModal();
+          return;
+        }
         if (s.purityModalOpen) {
           e.preventDefault();
           s.closePurityModal();
@@ -449,6 +455,7 @@ export const App: React.FC = () => {
         const anyModalOpen =
           s.opticalRipModalOpen ||
           s.cueSplitModalOpen ||
+          s.editionDiffModalOpen ||
           s.purityModalOpen ||
           s.repackageModalOpen ||
           s.tagFilenameModalOpen ||
@@ -578,6 +585,7 @@ export const App: React.FC = () => {
       <PasswordPromptModal />
       <CommandPaletteModal />
       <MasterPurityModal />
+      <EditionDiffModal />
       <RepackageModal />
       <TagFilenameModal />
       <CueSplitModal />

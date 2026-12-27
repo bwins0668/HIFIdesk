@@ -350,6 +350,7 @@ export interface RipLogItem {
   sizeBytes: number;
   encoding: string;
   toolHint: string;
+  ripper?: string;
   summaryBadge: string;
   content: string;
 }
@@ -1927,6 +1928,13 @@ export interface JournalAlbumDrEntry {
   officialDr: number;
 }
 
+export interface JournalTrackBookmarkEntry {
+  track: JournalTrackEntry;
+  positionSecs: number;
+  label: string;
+  updatedAt: number;
+}
+
 export interface CollectionJournalBundle {
   formatVersion: number;
   exportedAt: number;
@@ -1939,6 +1947,8 @@ export interface CollectionJournalBundle {
   trackPlayStats: JournalTrackPlayStat[];
   lyricOffsets: JournalLyricOffsetEntry[];
   albumDrScores?: JournalAlbumDrEntry[];
+  albumDrs?: JournalAlbumEntry[];
+  trackBookmarks?: JournalTrackBookmarkEntry[];
 }
 
 export interface JournalMergeSummary {
@@ -1950,6 +1960,7 @@ export interface JournalMergeSummary {
   updatedTrackPlayStats: number;
   updatedLyricOffsets: number;
   updatedAlbumDrScores?: number;
+  mergedTrackBookmarks?: number;
 }
 
 export interface JournalSyncResult {
@@ -2104,7 +2115,91 @@ export interface RemoteBookletCatalog {
   albumId: string;
   albumTitle: string;
   files: RemoteBookletFileItem[];
+  booklets?: RemoteBookletFileItem[];
   ripLogs: RipLogItem[];
+}
+
+// ============================================================================
+// v13.0 Shared DTOs (Edition Diff Laboratory, Track Bookmarks & A-B Loop)
+// ============================================================================
+
+export interface EditionDiffRequest {
+  trackAId?: string | null;
+  fileAPath?: string | null;
+  labelA?: string | null;
+  trackBId?: string | null;
+  fileBPath?: string | null;
+  labelB?: string | null;
+}
+
+export interface EditionTrackMetrics {
+  trackId: string | null;
+  title: string;
+  artist: string;
+  albumTitle: string;
+  editionLabel: string;
+  filePath: string;
+  format: string;
+  sampleRate: number;
+  channels: number;
+  durationSecs: number;
+  containerBitDepth: number;
+  effectiveBitDepth: number;
+  isBitPadded: boolean;
+  isDsd: boolean;
+  purityVerdict: string;
+  purityLabel: string;
+  dynamicRangeDr: number | null;
+  peakDbfs: number | null;
+  rmsDbfs: number | null;
+  crestFactorDb: number | null;
+  clippedSamples: number;
+  spectrumBinsDbfs: number[];
+  alignedBinsDbfs: number[];
+  validBinCount: number;
+  nyquistHz: number;
+  cutoffFreqHz: number | null;
+  audibleBandMeanDbfs: number;
+  ultrasonicBandMeanDbfs: number | null;
+  spectrumVerdict: string;
+  spectrumVerdictLabel: string;
+}
+
+export interface EditionDiffReport {
+  trackA: EditionTrackMetrics;
+  trackB: EditionTrackMetrics;
+  sharedMaxFreqHz: number;
+  drDelta: number | null;
+  rmsDeltaDb: number | null;
+  peakDeltaDb: number | null;
+  ultrasonicDeltaDb: number | null;
+  clippedDelta: number;
+  loudnessWarWarning: boolean;
+  fakeHiresWarning: boolean;
+  summaryVerdict: string;
+}
+
+export interface TrackBookmark {
+  id: string;
+  trackId: string;
+  positionSecs: number;
+  label: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface TrackBookmarkUpsertRequest {
+  id?: string | null;
+  trackId: string;
+  positionSecs: number;
+  label?: string | null;
+}
+
+export interface AbPassageLoopState {
+  mode: 'off' | 'pointA' | 'looping';
+  trackId: string | null;
+  pointASecs: number | null;
+  pointBSecs: number | null;
 }
 
 // Tauri Event Names & Payloads

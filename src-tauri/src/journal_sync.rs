@@ -12,7 +12,7 @@ use crate::error::{AppError, AppResult};
 use crate::models::{
     CollectionJournalBundle, JournalAlbumDrEntry, JournalAlbumEntry, JournalAlbumPlayStat,
     JournalExportResult, JournalLyricOffsetEntry, JournalMergeSummary, JournalPlaylistEntry,
-    JournalTrackEntry, JournalTrackPlayStat, LocalAlbum, LocalTrack,
+    JournalTrackBookmarkEntry, JournalTrackEntry, JournalTrackPlayStat, LocalAlbum, LocalTrack,
 };
 
 pub const JOURNAL_FORMAT_VERSION: u32 = 1;
@@ -175,7 +175,8 @@ fn track_to_journal_entry(track: &LocalTrack, album: Option<&LocalAlbum>) -> Jou
 }
 
 /// Export a path-agnostic, secret-free Collection Journal Bundle covering favorites, playlists,
-/// album/track play statistics, and non-zero lyric timing offsets.
+/// album/track play statistics, non-zero lyric timing offsets, measured album DR scores, and
+/// track reference bookmarks.
 ///
 /// Security guarantee: NEVER reads `kv_secrets`, `tasks`, `settings`, cookies, BDUSS, OAuth tokens,
 /// or pairing PINs.
@@ -290,6 +291,39 @@ pub fn export_journal_bundle(
         })
         .collect();
 
+    let album_drs: Vec<JournalAlbumEntry> = albums
+        .iter()
+        .filter(|a| a.official_dr > 0)
+        .map(album_to_journal_entry)
+        .collect();
+
+    let raw_bookmarks = db.list_all_track_bookmarks()?;
+    let mut track_bookmarks = Vec::with_capacity(raw_bookmarks.len());
+    for bk in raw_bookmarks {
+        let Some(clean_pos) = Database::normalize_track_bookmark_position(bk.position_secs) else {
+            continue;
+        };
+        let matched = tracks_by_id
+            .get(bk.track_id.as_str())
+            .copied()
+            .or_else(|| {
+                tracks_by_norm_path
+                    .get(&norm_path_lookup_key(&bk.track_id))
+                    .copied()
+            });
+        if let Some(trk) = matched {
+            track_bookmarks.push(JournalTrackBookmarkEntry {
+                track: track_to_journal_entry(
+                    trk,
+                    albums_by_id.get(trk.album_id.as_str()).copied(),
+                ),
+                position_secs: clean_pos,
+                label: Database::sanitize_track_bookmark_label(&bk.label),
+                updated_at: bk.updated_at,
+            });
+        }
+    }
+
     Ok(CollectionJournalBundle {
         format_version: JOURNAL_FORMAT_VERSION,
         exported_at: Utc::now().timestamp(),
@@ -302,6 +336,8 @@ pub fn export_journal_bundle(
         track_play_stats,
         lyric_offsets,
         album_dr_scores,
+        album_drs,
+        track_bookmarks,
     })
 }
 
@@ -934,6 +970,16 @@ pub fn merge_journal_bundle(
                     &mut summary.updated_album_dr_scores,
                 )?;
             }
+            for dr_entry in &bundle.album_drs {
+                if let Some(dr) = dr_entry.official_dr {
+                    apply_album_dr(
+                        &mut matcher,
+                        dr_entry,
+                        dr,
+                        &mut summary.updated_album_dr_scores,
+                    )?;
+                }
+            }
             for fav_entry in &bundle.favorite_albums {
                 if let Some(dr) = fav_entry.official_dr {
                     apply_album_dr(
@@ -952,6 +998,29 @@ pub fn merge_journal_bundle(
                         dr,
                         &mut summary.updated_album_dr_scores,
                     )?;
+                }
+            }
+        }
+
+        // 6. Track Reference Bookmarks (0.15s bucket dedup + latest-wins label update)
+        {
+            for entry in &bundle.track_bookmarks {
+                if !entry.position_secs.is_finite() || entry.position_secs < 0.0 {
+                    continue;
+                }
+                let Some(tidx) = matcher.match_track(&entry.track) else {
+                    continue;
+                };
+                let track_id = &matcher.tracks[tidx].id;
+                if Database::merge_track_bookmark_on_conn(
+                    tx,
+                    track_id,
+                    entry.position_secs,
+                    &entry.label,
+                    entry.updated_at,
+                )? {
+                    summary.merged_track_bookmarks =
+                        summary.merged_track_bookmarks.saturating_add(1);
                 }
             }
         }
@@ -1763,5 +1832,180 @@ mod tests {
                 "Exported v12 journal leaked forbidden string: {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn v13_journal_sync_roundtrips_track_bookmarks_and_android_album_drs() {
+        let db = Database::new_in_memory().unwrap();
+        seed_windows_library(&db);
+
+        // Seed secrets to guarantee exported journal JSON never leaks them
+        db.set_secret("pc_lan_pin", "518293").unwrap();
+        db.set_secret("site_cookie", "BDUSS=SECRET_V13_COOKIE_TOKEN")
+            .unwrap();
+
+        // Real Android v12 JSON payload wrapped in `"bundle"` containing `"albumDrs"` and `"trackBookmarks"`
+        let android_v12_payload = r#"{
+            "bundle": {
+                "formatVersion": 1,
+                "exportedAt": 1735500000,
+                "deviceName": "FiiO M15S Android v12",
+                "albumDrs": [
+                    {
+                        "folderLeaf": "Karajan - Mahler 5",
+                        "title": "Symphony No. 5",
+                        "artist": "Berliner Philharmoniker",
+                        "officialDr": 14
+                    }
+                ],
+                "trackBookmarks": [
+                    {
+                        "track": {
+                            "albumLeaf": "Karajan - Mahler 5",
+                            "fileName": "01 - Trauermarsch.dsf",
+                            "title": "I. Trauermarsch",
+                            "artist": "Berliner Philharmoniker",
+                            "album": "Symphony No. 5",
+                            "discNo": 1,
+                            "trackNo": 1
+                        },
+                        "positionSecs": 134.5,
+                        "label": "华彩乐段",
+                        "updatedAt": 1735500100
+                    }
+                ]
+            }
+        }"#;
+
+        let parsed = parse_incoming_journal_bundle(android_v12_payload.as_bytes()).unwrap();
+        assert_eq!(parsed.album_drs.len(), 1);
+        assert_eq!(parsed.album_drs[0].folder_leaf, "Karajan - Mahler 5");
+        assert_eq!(parsed.album_drs[0].official_dr, Some(14));
+        assert_eq!(parsed.track_bookmarks.len(), 1);
+        assert!((parsed.track_bookmarks[0].position_secs - 134.5).abs() < 1e-9);
+        assert_eq!(parsed.track_bookmarks[0].label, "华彩乐段");
+
+        // Merge updates BOTH `local_albums.official_dr` and `track_bookmarks`
+        let summary = merge_journal_bundle(&db, &parsed).unwrap();
+        assert_eq!(summary.updated_album_dr_scores, 1);
+        assert_eq!(summary.merged_track_bookmarks, 1);
+
+        let mahler = db.get_local_album("win-alb-mahler").unwrap().unwrap();
+        assert_eq!(mahler.official_dr, 14);
+
+        let bookmarks = db.list_track_bookmarks("win-trk-mahler1").unwrap();
+        assert_eq!(bookmarks.len(), 1);
+        assert!((bookmarks[0].position_secs - 134.5).abs() < 1e-9);
+        assert_eq!(bookmarks[0].label, "华彩乐段");
+        assert_eq!(bookmarks[0].updated_at, 1_735_500_100);
+
+        // Idempotent re-merge produces zero changes
+        let summary_repeat = merge_journal_bundle(&db, &parsed).unwrap();
+        assert_eq!(summary_repeat.updated_album_dr_scores, 0);
+        assert_eq!(summary_repeat.merged_track_bookmarks, 0);
+
+        // Stale update within 0.15s bucket is ignored; newer label update within 0.15s bucket applies
+        let mut stale_bundle = parsed.clone();
+        stale_bundle.track_bookmarks[0].position_secs = 134.60;
+        stale_bundle.track_bookmarks[0].label = "过期标注".to_string();
+        stale_bundle.track_bookmarks[0].updated_at = 1_735_500_050;
+        assert_eq!(
+            merge_journal_bundle(&db, &stale_bundle)
+                .unwrap()
+                .merged_track_bookmarks,
+            0
+        );
+
+        let mut newer_bundle = parsed.clone();
+        newer_bundle.track_bookmarks[0].position_secs = 134.60;
+        newer_bundle.track_bookmarks[0].label = "华彩乐段".to_string();
+        newer_bundle.track_bookmarks[0].updated_at = 1_735_500_200;
+        // Same label does not count as a change
+        assert_eq!(
+            merge_journal_bundle(&db, &newer_bundle)
+                .unwrap()
+                .merged_track_bookmarks,
+            0
+        );
+
+        newer_bundle.track_bookmarks[0].label = "华彩乐段·铜管齐奏".to_string();
+        newer_bundle.track_bookmarks[0].updated_at = 1_735_500_300;
+        assert_eq!(
+            merge_journal_bundle(&db, &newer_bundle)
+                .unwrap()
+                .merged_track_bookmarks,
+            1
+        );
+        let updated_bks = db.list_track_bookmarks("win-trk-mahler1").unwrap();
+        assert_eq!(updated_bks.len(), 1);
+        assert_eq!(updated_bks[0].label, "华彩乐段·铜管齐奏");
+        assert_eq!(updated_bks[0].updated_at, 1_735_500_300);
+
+        // Re-export emits BOTH `albumDrScores` & `albumDrs` AND `trackBookmarks` with zero secrets
+        let exported = export_journal_bundle(&db, "HiResDesk-PC", "pc-v13").unwrap();
+        assert_eq!(exported.album_dr_scores.len(), 1);
+        assert_eq!(exported.album_drs.len(), 1);
+        assert_eq!(exported.album_drs[0].album_leaf, "Karajan - Mahler 5");
+        assert_eq!(exported.album_drs[0].folder_leaf, "Karajan - Mahler 5");
+        assert_eq!(exported.album_drs[0].official_dr, Some(14));
+        assert_eq!(exported.track_bookmarks.len(), 1);
+        assert!((exported.track_bookmarks[0].position_secs - 134.5).abs() < 1e-9);
+        assert_eq!(exported.track_bookmarks[0].label, "华彩乐段·铜管齐奏");
+        assert_eq!(exported.track_bookmarks[0].updated_at, 1_735_500_300);
+
+        let exported_json = serde_json::to_string(&exported).unwrap();
+        let exported_val: serde_json::Value = serde_json::from_str(&exported_json).unwrap();
+        assert_eq!(exported_val["albumDrScores"].as_array().unwrap().len(), 1);
+        assert_eq!(exported_val["albumDrs"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            exported_val["albumDrs"][0]["albumLeaf"],
+            "Karajan - Mahler 5"
+        );
+        assert_eq!(
+            exported_val["albumDrs"][0]["folderLeaf"],
+            "Karajan - Mahler 5"
+        );
+        assert_eq!(exported_val["albumDrs"][0]["officialDr"], 14);
+        assert_eq!(exported_val["trackBookmarks"].as_array().unwrap().len(), 1);
+        assert_eq!(exported_val["trackBookmarks"][0]["positionSecs"], 134.5);
+        assert_eq!(
+            exported_val["trackBookmarks"][0]["label"],
+            "华彩乐段·铜管齐奏"
+        );
+        assert_eq!(
+            exported_val["trackBookmarks"][0]["updatedAt"],
+            1_735_500_300
+        );
+
+        for forbidden in [
+            "518293",
+            "BDUSS",
+            "SECRET_V13_COOKIE_TOKEN",
+            "kv_secrets",
+            r"D:\HiRes",
+        ] {
+            assert!(
+                !exported_json.contains(forbidden),
+                "Exported v13 journal leaked forbidden string: {forbidden}"
+            );
+        }
+
+        // Full roundtrip into a second clean DB verifies zero double-counting across albumDrScores + albumDrs
+        let db2 = Database::new_in_memory().unwrap();
+        seed_windows_library(&db2);
+        let reparsed = parse_incoming_journal_bundle(exported_json.as_bytes()).unwrap();
+        let rt_summary = merge_journal_bundle(&db2, &reparsed).unwrap();
+        assert_eq!(rt_summary.updated_album_dr_scores, 1);
+        assert_eq!(rt_summary.merged_track_bookmarks, 1);
+        assert_eq!(
+            db2.get_local_album("win-alb-mahler")
+                .unwrap()
+                .unwrap()
+                .official_dr,
+            14
+        );
+        let rt_bks = db2.list_track_bookmarks("win-trk-mahler1").unwrap();
+        assert_eq!(rt_bks.len(), 1);
+        assert_eq!(rt_bks[0].label, "华彩乐段·铜管齐奏");
     }
 }

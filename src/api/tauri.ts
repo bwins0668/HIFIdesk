@@ -74,6 +74,8 @@ import {
   type DedupScanProgressEvent,
   type DownloadTask,
   type DuplicateEditionGroup,
+  type EditionDiffReport,
+  type EditionDiffRequest,
   type EnqueueTaskRequest,
   type FullLibraryDedupReport,
   type GracefulStopMode,
@@ -132,6 +134,8 @@ import {
   type TagFilenameApplyResult,
   type TagFilenamePreviewRequest,
   type TagFilenamePreviewResult,
+  type TrackBookmark,
+  type TrackBookmarkUpsertRequest,
   type TrackMediaAssets,
   type UpdateLocalAlbumMetaRequest,
   type WaveformEnvelope,
@@ -1405,6 +1409,22 @@ export const tauriApi = {
     return invoke<boolean>('smart_playlist_delete', { smartId });
   },
 
+  libraryCompareEditions(req: EditionDiffRequest): Promise<EditionDiffReport> {
+    return invoke<EditionDiffReport>('library_compare_editions', { req });
+  },
+
+  trackBookmarksList(trackId: string): Promise<TrackBookmark[]> {
+    return invoke<TrackBookmark[]>('track_bookmarks_list', { trackId });
+  },
+
+  trackBookmarkUpsert(req: TrackBookmarkUpsertRequest): Promise<TrackBookmark> {
+    return invoke<TrackBookmark>('track_bookmark_upsert', { req });
+  },
+
+  trackBookmarkDelete(bookmarkId: string): Promise<boolean> {
+    return invoke<boolean>('track_bookmark_delete', { bookmarkId });
+  },
+
   // --- Audio Player (`libmpv`) ---
   playerGetState(): Promise<PlaybackState> {
     return invoke<PlaybackState>('player_get_state');
@@ -1545,6 +1565,10 @@ export const tauriApi = {
 
   playerClearPlayedQueue(): Promise<PlaybackState> {
     return invoke<PlaybackState>('player_clear_played_queue');
+  },
+
+  playerGroupQueueClockDomain(): Promise<PlaybackState> {
+    return invoke<PlaybackState>('player_group_queue_clock_domain');
   },
 
   playerSetGracefulStop(

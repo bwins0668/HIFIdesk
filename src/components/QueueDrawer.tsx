@@ -7,12 +7,14 @@ import {
   Disc3,
   Eraser,
   Filter,
+  Layers,
   ListPlus,
   ListStart,
   Loader2,
   LocateFixed,
   Play,
   Plus,
+  Radio,
   Timer,
   Trash2,
   X,
@@ -51,6 +53,114 @@ const GRACEFUL_STOP_OPTIONS: readonly { mode: GracefulStopOptionMode; label: str
 interface IndexedQueueEntry {
   idx: number;
   track: LocalTrack;
+}
+
+export interface ClockDomainStats {
+  upcomingSwitches: number;
+  switchesAfterGrouping: number;
+  canImproveOrGroup: boolean;
+}
+
+export function classifyClockDomain(track: LocalTrack): [number, number] {
+  const sr =
+    typeof track.sampleRate === 'number' &&
+    Number.isFinite(track.sampleRate) &&
+    track.sampleRate > 0
+      ? Math.trunc(track.sampleRate)
+      : 0;
+  const fmtUpper = (track.format || '').trim().toUpperCase();
+  const isDsd =
+    track.bitDepth === 1 ||
+    sr >= 2_800_000 ||
+    fmtUpper.includes('DSD') ||
+    fmtUpper.includes('SACD') ||
+    fmtUpper.includes('DSF') ||
+    fmtUpper.includes('DFF');
+
+  if (isDsd) {
+    return [2, Math.max(sr, 2_822_400)];
+  }
+  if (sr > 0 && sr % 44_100 === 0) {
+    return [0, sr];
+  }
+  if (sr > 0 && sr % 48_000 === 0) {
+    return [1, sr];
+  }
+  return [3, sr];
+}
+
+export function countUpcomingClockSwitches(
+  queue: LocalTrack[],
+  activeIndex: number,
+): number {
+  if (queue.length <= 1) return 0;
+  const clampedActive = Math.max(0, Math.min(activeIndex, queue.length - 1));
+  let switches = 0;
+  let prevIsDsd: boolean | null = null;
+  let prevRate = 0;
+
+  for (let i = clampedActive; i < queue.length; i += 1) {
+    const [domain, rate] = classifyClockDomain(queue[i]);
+    if (domain === 3 && rate === 0) continue;
+    const isDsd = domain === 2;
+    if (prevIsDsd !== null && (isDsd !== prevIsDsd || rate !== prevRate)) {
+      switches += 1;
+    }
+    prevIsDsd = isDsd;
+    prevRate = rate;
+  }
+  return switches;
+}
+
+export function computeClockDomainStats(
+  queue: LocalTrack[],
+  activeIndex: number,
+): ClockDomainStats {
+  if (queue.length <= 1) {
+    return {
+      upcomingSwitches: 0,
+      switchesAfterGrouping: 0,
+      canImproveOrGroup: false,
+    };
+  }
+  const clampedActive = Math.max(0, Math.min(activeIndex, queue.length - 1));
+  const upcomingSwitches = countUpcomingClockSwitches(queue, clampedActive);
+  if (clampedActive + 1 >= queue.length) {
+    return {
+      upcomingSwitches,
+      switchesAfterGrouping: upcomingSwitches,
+      canImproveOrGroup: false,
+    };
+  }
+
+  const tail = queue.slice(clampedActive + 1);
+  const sortedTail = [...tail].sort((a, b) => {
+    const [domainA, rateA] = classifyClockDomain(a);
+    const [domainB, rateB] = classifyClockDomain(b);
+    if (domainA !== domainB) return domainA - domainB;
+    return rateA - rateB;
+  });
+
+  let movedSlots = 0;
+  for (let i = 0; i < tail.length; i += 1) {
+    if (sortedTail[i].id !== tail[i].id) {
+      movedSlots += 1;
+    }
+  }
+
+  const groupedQueue = [...queue.slice(0, clampedActive + 1), ...sortedTail];
+  const switchesAfterGrouping = countUpcomingClockSwitches(
+    groupedQueue,
+    clampedActive,
+  );
+  const canImproveOrGroup =
+    switchesAfterGrouping < upcomingSwitches || movedSlots > 0;
+
+  return {
+    upcomingSwitches,
+    switchesAfterGrouping,
+    canImproveOrGroup,
+  };
 }
 
 interface QueueCoverThumbProps {
@@ -108,6 +218,7 @@ const QueueDrawerContent: React.FC = () => {
   const promoteQueueIndices = useAppStore((s) => s.promoteQueueIndices);
   const deduplicateQueue = useAppStore((s) => s.deduplicateQueue);
   const clearPlayedQueue = useAppStore((s) => s.clearPlayedQueue);
+  const groupQueueByClockDomain = useAppStore((s) => s.groupQueueByClockDomain);
   const clearPlaybackQueue = useAppStore((s) => s.clearPlaybackQueue);
   const saveQueueAsPlaylist = useAppStore((s) => s.saveQueueAsPlaylist);
   const batchAddTracksToPlaylist = useAppStore((s) => s.batchAddTracksToPlaylist);
@@ -124,6 +235,7 @@ const QueueDrawerContent: React.FC = () => {
   // v4.0 Queue Hygiene & Multi-Select State
   const [batchMode, setBatchMode] = useState(false);
   const [hygieneBusy, setHygieneBusy] = useState(false);
+  const [clockGroupingBusy, setClockGroupingBusy] = useState(false);
   const [batchBusy, setBatchBusy] = useState(false);
   const [batchPlaylistOpen, setBatchPlaylistOpen] = useState(false);
   const [batchPlaylistMode, setBatchPlaylistMode] = useState<'existing' | 'new'>('existing');
@@ -326,6 +438,7 @@ const QueueDrawerContent: React.FC = () => {
         s.opticalRipModalOpen ||
           s.cueSplitModalOpen ||
           s.purityModalOpen ||
+          s.editionDiffModalOpen ||
           s.batchPurityModalOpen ||
           s.duplicateEditionsModalOpen ||
           s.coverRematchModalOpen ||
@@ -437,6 +550,20 @@ const QueueDrawerContent: React.FC = () => {
 
   const playedBeforeCount = Math.max(0, effectiveLocalQueueIndex);
 
+  const showClockDomainStrip = !hasCloudQueue && queue.length > 1;
+
+  const clockDomainStats = useMemo<ClockDomainStats>(() => {
+    if (!showClockDomainStrip) {
+      return {
+        upcomingSwitches: 0,
+        switchesAfterGrouping: 0,
+        canImproveOrGroup: false,
+      };
+    }
+    const clampedIdx = effectiveLocalQueueIndex >= 0 ? effectiveLocalQueueIndex : 0;
+    return computeClockDomainStats(queue, clampedIdx);
+  }, [showClockDomainStrip, queue, effectiveLocalQueueIndex]);
+
   const canPromoteSelected = useMemo(() => {
     if (selectedNumericIndices.length === 0 || queue.length <= 1) return false;
     const clampedActive = effectiveLocalQueueIndex >= 0 ? effectiveLocalQueueIndex : 0;
@@ -514,6 +641,36 @@ const QueueDrawerContent: React.FC = () => {
       }
     }
   }, [hasDuplicateTracks, hygieneBusy, deduplicateQueue, clearSelection]);
+
+  const handleGroupClockDomain = useCallback(async () => {
+    if (
+      hygieneBusy ||
+      clockDomainStats.upcomingSwitches <= 0 ||
+      !clockDomainStats.canImproveOrGroup
+    ) {
+      return;
+    }
+    setHygieneBusy(true);
+    setClockGroupingBusy(true);
+    try {
+      await groupQueueByClockDomain();
+      if (mountedRef.current) {
+        clearSelection();
+        setBatchPlaylistOpen(false);
+      }
+    } finally {
+      if (mountedRef.current) {
+        setHygieneBusy(false);
+        setClockGroupingBusy(false);
+      }
+    }
+  }, [
+    hygieneBusy,
+    clockDomainStats.upcomingSwitches,
+    clockDomainStats.canImproveOrGroup,
+    groupQueueByClockDomain,
+    clearSelection,
+  ]);
 
   const handleBatchPromoteNext = useCallback(async () => {
     if (batchBusy || !canPromoteSelected || selectedNumericIndices.length === 0) return;
@@ -670,15 +827,25 @@ const QueueDrawerContent: React.FC = () => {
   // Complete literal Tailwind max-height classes so VirtualList always measures cleanly and footers never clip
   const listMaxHeightClass = !showHygieneHeaderStrip
     ? 'flex-initial min-h-[120px] overflow-y-auto overscroll-contain max-h-[calc(72vh-144px)]'
-    : showBatchFooterBar && batchPlaylistOpen && saveFormOpen
-      ? 'flex-initial min-h-[116px] overflow-y-auto overscroll-contain max-h-[calc(72vh-384px)]'
-      : showBatchFooterBar && (batchPlaylistOpen || saveFormOpen)
-        ? 'flex-initial min-h-[116px] overflow-y-auto overscroll-contain max-h-[calc(72vh-340px)]'
-        : showBatchFooterBar
-          ? 'flex-initial min-h-[120px] overflow-y-auto overscroll-contain max-h-[calc(72vh-262px)]'
-          : saveFormOpen
-            ? 'flex-initial min-h-[120px] overflow-y-auto overscroll-contain max-h-[calc(72vh-226px)]'
-            : 'flex-initial min-h-[120px] overflow-y-auto overscroll-contain max-h-[calc(72vh-182px)]';
+    : showClockDomainStrip
+      ? showBatchFooterBar && batchPlaylistOpen && saveFormOpen
+        ? 'flex-initial min-h-[112px] overflow-y-auto overscroll-contain max-h-[calc(72vh-418px)]'
+        : showBatchFooterBar && (batchPlaylistOpen || saveFormOpen)
+          ? 'flex-initial min-h-[112px] overflow-y-auto overscroll-contain max-h-[calc(72vh-374px)]'
+          : showBatchFooterBar
+            ? 'flex-initial min-h-[116px] overflow-y-auto overscroll-contain max-h-[calc(72vh-296px)]'
+            : saveFormOpen
+              ? 'flex-initial min-h-[116px] overflow-y-auto overscroll-contain max-h-[calc(72vh-260px)]'
+              : 'flex-initial min-h-[116px] overflow-y-auto overscroll-contain max-h-[calc(72vh-216px)]'
+      : showBatchFooterBar && batchPlaylistOpen && saveFormOpen
+        ? 'flex-initial min-h-[116px] overflow-y-auto overscroll-contain max-h-[calc(72vh-384px)]'
+        : showBatchFooterBar && (batchPlaylistOpen || saveFormOpen)
+          ? 'flex-initial min-h-[116px] overflow-y-auto overscroll-contain max-h-[calc(72vh-340px)]'
+          : showBatchFooterBar
+            ? 'flex-initial min-h-[120px] overflow-y-auto overscroll-contain max-h-[calc(72vh-262px)]'
+            : saveFormOpen
+              ? 'flex-initial min-h-[120px] overflow-y-auto overscroll-contain max-h-[calc(72vh-226px)]'
+              : 'flex-initial min-h-[120px] overflow-y-auto overscroll-contain max-h-[calc(72vh-182px)]';
 
   const getLocalTrackKey = useCallback(
     (track: LocalTrack, idx: number) => `${track.id}-${idx}`,
@@ -1170,6 +1337,63 @@ const QueueDrawerContent: React.FC = () => {
                   <span>多选</span>
                 </button>
               </div>
+            </div>
+          )}
+
+          {/* DAC Crystal Clock-Domain Status & Grouping Strip */}
+          {showClockDomainStrip && (
+            <div className="pt-1.5 border-t border-white/[0.07] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <Radio
+                  className={`w-3 h-3 shrink-0 ${
+                    clockDomainStats.upcomingSwitches === 0
+                      ? 'text-emerald-400'
+                      : 'text-[#D4A853]'
+                  }`}
+                />
+                {clockDomainStats.upcomingSwitches === 0 ? (
+                  <span className="text-[11px] font-mono tabular-nums text-emerald-300 whitespace-nowrap truncate">
+                    同采样率零切换
+                  </span>
+                ) : (
+                  <span className="text-[11px] font-mono tabular-nums text-[#9BA1AE] whitespace-nowrap truncate">
+                    预计时钟切换{' '}
+                    <span className="text-[#D4A853] font-medium">
+                      {clockDomainStats.upcomingSwitches}
+                    </span>{' '}
+                    次
+                  </span>
+                )}
+              </div>
+
+              <button
+                type="button"
+                disabled={
+                  clockDomainStats.upcomingSwitches <= 0 ||
+                  !clockDomainStats.canImproveOrGroup ||
+                  hygieneBusy
+                }
+                onClick={() => void handleGroupClockDomain()}
+                title={
+                  clockDomainStats.upcomingSwitches === 0
+                    ? '待播队列采样率与时钟域一致，无需归并'
+                    : !clockDomainStats.canImproveOrGroup
+                      ? '待播队列已按 DAC 晶振域有序分组'
+                      : clockDomainStats.switchesAfterGrouping <
+                          clockDomainStats.upcomingSwitches
+                        ? `按 44.1k / 48k / DSD 晶振域归并待播队列（预计时钟切换 ${clockDomainStats.upcomingSwitches} → ${clockDomainStats.switchesAfterGrouping} 次，不中断当前播放）`
+                        : '按 44.1k / 48k / DSD 晶振域归并待播队列（不中断当前播放）'
+                }
+                aria-label="同钟域归并"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-[#161920] border border-white/[0.08] text-[#ECEEF2] hover:text-[#D4A853] hover:border-[#D4A853]/40 disabled:opacity-35 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0"
+              >
+                {clockGroupingBusy ? (
+                  <Loader2 className="w-3 h-3 animate-spin text-[#D4A853] shrink-0" />
+                ) : (
+                  <Layers className="w-3 h-3 text-[#D4A853] shrink-0" />
+                )}
+                <span>同钟域归并</span>
+              </button>
             </div>
           )}
         </div>

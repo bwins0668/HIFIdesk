@@ -181,9 +181,9 @@ fn generate_synthetic_cdda_range(start_lba: u32, sector_count: u32) -> Vec<u8> {
 
 #[test]
 fn test_v5_version_and_settings_defaults() {
-    assert_eq!(CURRENT_APP_VERSION, "12.0.0");
-    assert_eq!(parse_semver_tuple(CURRENT_APP_VERSION), (12, 0, 0));
-    assert_eq!(format_display_version(CURRENT_APP_VERSION), "12.0");
+    assert_eq!(CURRENT_APP_VERSION, "13.0.0");
+    assert_eq!(parse_semver_tuple(CURRENT_APP_VERSION), (13, 0, 0));
+    assert_eq!(format_display_version(CURRENT_APP_VERSION), "13.0");
 
     let settings = AppSettings::default();
     assert!(settings.release_exclusive_on_pause);

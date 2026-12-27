@@ -895,8 +895,8 @@ fn test_v3_catalog_batch_upgrade_matcher_taskbar_and_updater_version() {
     assert_eq!(compute_taskbar_progress_permille(10.0, 0.0), (0, 1000));
     assert_eq!(compute_taskbar_progress_permille(f64::NAN, 120.0), (0, 1000));
 
-    // 3. Updater version bump verification for v12.0 release.
-    assert_eq!(CURRENT_APP_VERSION, "12.0.0");
-    assert_eq!(format_display_version(CURRENT_APP_VERSION), "12.0");
-    assert_eq!(parse_semver_tuple(CURRENT_APP_VERSION), (12, 0, 0));
+    // 3. Updater version bump verification for v13.0 release.
+    assert_eq!(CURRENT_APP_VERSION, "13.0.0");
+    assert_eq!(format_display_version(CURRENT_APP_VERSION), "13.0");
+    assert_eq!(parse_semver_tuple(CURRENT_APP_VERSION), (13, 0, 0));
 }

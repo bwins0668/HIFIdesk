@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ArrowLeftRight, Eye, EyeOff, RotateCcw, X } from 'lucide-react';
+import { ArrowLeftRight, Eye, EyeOff, GitCompare, RotateCcw, X } from 'lucide-react';
 import { formatDuration } from '../api/tauri';
 import { useAppStore } from '../store/useAppStore';
 import type { LocalTrack } from '../types/ipc';
@@ -102,6 +102,7 @@ export const AbCompareBar: React.FC = () => {
   const listenAbxCompare = useAppStore((s) => s.listenAbxCompare);
   const submitAbxGuess = useAppStore((s) => s.submitAbxGuess);
   const clearAbCompare = useAppStore((s) => s.clearAbCompare);
+  const openEditionDiffModal = useAppStore((s) => s.openEditionDiffModal);
 
   const [selectedTrials, setSelectedTrials] = useState<5 | 10>(5);
   const [busyAction, setBusyAction] = useState<
@@ -222,6 +223,18 @@ export const AbCompareBar: React.FC = () => {
     } finally {
       setBusyAction(null);
     }
+  };
+
+  const handleOpenEditionDiff = () => {
+    if (!slotA || !slotB) return;
+    openEditionDiffModal({
+      trackAId: slotA.track.id,
+      fileAPath: slotA.track.filePath,
+      labelA: slotA.editionLabel,
+      trackBId: slotB.track.id,
+      fileBPath: slotB.track.filePath,
+      labelB: slotB.editionLabel,
+    });
   };
 
   const renderTrialCountToggle = () => (
@@ -415,6 +428,18 @@ export const AbCompareBar: React.FC = () => {
                 <RotateCcw className="w-3.5 h-3.5 text-[#D4A853] shrink-0" />
                 <span>再来一轮</span>
               </button>
+              {bothReady && (
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={handleOpenEditionDiff}
+                  title="对比当前 A/B 版本的动态范围、有效位深与频谱曲线"
+                  className="h-[30px] px-2.5 rounded-lg border border-white/[0.08] bg-[#161920] hover:bg-[#2DD4BF]/12 hover:border-[#2DD4BF]/40 text-[#ECEEF2] hover:text-[#2DD4BF] text-[12px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-40"
+                >
+                  <GitCompare className="w-3.5 h-3.5 text-[#2DD4BF] shrink-0" />
+                  <span>声学对比</span>
+                </button>
+              )}
             </>
           )}
 
@@ -648,6 +673,19 @@ export const AbCompareBar: React.FC = () => {
           >
             <Eye className="w-3.5 h-3.5 shrink-0" />
             <span>揭晓</span>
+          </button>
+        )}
+
+        {bothReady && !isBlindMasked && (
+          <button
+            type="button"
+            onClick={handleOpenEditionDiff}
+            disabled={busyAction !== null}
+            title="对比当前 A/B 版本的动态范围、有效位深与频谱曲线"
+            className="h-[30px] px-2.5 rounded-lg border border-white/[0.08] bg-[#161920] hover:bg-[#2DD4BF]/12 hover:border-[#2DD4BF]/40 text-[#ECEEF2] hover:text-[#2DD4BF] text-[12px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <GitCompare className="w-3.5 h-3.5 text-[#2DD4BF] shrink-0" />
+            <span>声学对比</span>
           </button>
         )}
 

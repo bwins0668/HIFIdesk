@@ -64,18 +64,19 @@ use crate::models::{
     CatalogSection, CloudStreamPlayRequest, DacCapabilities, DapCacheStats, DapDeleteRequest,
     DapDeleteResult, DapDeviceInfo, DapFolderEntry, DapImportToLocalResult, DapJunkCleanupResult,
     DapLibrarySnapshot, DapModifyResult, DapSyncRequest, DapSyncResult, DapTrack,
-    DapUpdateAlbumRequest, DapUpdateTrackRequest, DownloadTask, EnqueueTaskRequest,
-    HandoffTrackDescriptor, JournalExportResult, JournalMergeSummary, JournalSyncResult,
-    LanDiscoveredDap, LanFavoritesSyncResult, LanHandoffRequest, LanHandoffResult,
-    LanNowPlayingSnapshot, LanPairRequest, LanTransportCommand, LibraryDeleteResult,
-    LibraryFolderBrowseResult, LibraryPlayHistorySnapshot, LibraryScanSummary, LocalAlbum,
-    LocalTrack, NewReleaseNotice, OnlineCoverCandidate, OpticalDiscSnapshot, OpticalRipRequest,
-    OpticalRipResult, OpticalUpdateMetaRequest, PcLanServerStatus, PlaybackState, Playlist,
-    RemoteBookletCatalog, RemoteLyricsResponse, RepackageExecuteRequest, RepackageExecuteResult,
-    RepackagePreview, RipLogItem, SiteAuthStatus, SmartPlaylistEvaluation, SmartPlaylistRecord,
+    DapUpdateAlbumRequest, DapUpdateTrackRequest, DownloadTask, EditionDiffReport,
+    EditionDiffRequest, EnqueueTaskRequest, HandoffTrackDescriptor, JournalExportResult,
+    JournalMergeSummary, JournalSyncResult, LanDiscoveredDap, LanFavoritesSyncResult,
+    LanHandoffRequest, LanHandoffResult, LanNowPlayingSnapshot, LanPairRequest,
+    LanTransportCommand, LibraryDeleteResult, LibraryFolderBrowseResult,
+    LibraryPlayHistorySnapshot, LibraryScanSummary, LocalAlbum, LocalTrack, NewReleaseNotice,
+    OnlineCoverCandidate, OpticalDiscSnapshot, OpticalRipRequest, OpticalRipResult,
+    OpticalUpdateMetaRequest, PcLanServerStatus, PlaybackState, Playlist, RemoteBookletCatalog,
+    RemoteLyricsResponse, RepackageExecuteRequest, RepackageExecuteResult, RepackagePreview,
+    RipLogItem, SiteAuthStatus, SmartPlaylistEvaluation, SmartPlaylistRecord,
     SmartPlaylistUpsertRequest, StereoTelemetrySnapshot, TagFilenameApplyRequest,
-    TagFilenameApplyResult, TagFilenamePreviewRequest, TagFilenamePreviewResult,
-    UpdateLocalAlbumMetaRequest,
+    TagFilenameApplyResult, TagFilenamePreviewRequest, TagFilenamePreviewResult, TrackBookmark,
+    TrackBookmarkUpsertRequest, UpdateLocalAlbumMetaRequest,
 };
 use crate::optical::OpticalService;
 use crate::pipeline::batch_manage::PipelineBatchResult;
@@ -1602,6 +1603,41 @@ fn smart_playlist_delete(state: State<'_, AppState>, smart_id: String) -> AppRes
     state.db.delete_smart_playlist(&smart_id)
 }
 
+#[tauri::command]
+async fn library_compare_editions(
+    state: State<'_, AppState>,
+    req: EditionDiffRequest,
+) -> AppResult<EditionDiffReport> {
+    let db = state.db.clone();
+    let ab_compare = Arc::clone(&state.ab_compare);
+    tokio::task::spawn_blocking(move || {
+        crate::audio::edition_diff::compare_track_editions(&db, Some(ab_compare.as_ref()), &req)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Compare track editions task failed: {e}")))?
+}
+
+#[tauri::command]
+fn track_bookmarks_list(
+    state: State<'_, AppState>,
+    track_id: String,
+) -> AppResult<Vec<TrackBookmark>> {
+    state.db.list_track_bookmarks(&track_id)
+}
+
+#[tauri::command]
+fn track_bookmark_upsert(
+    state: State<'_, AppState>,
+    req: TrackBookmarkUpsertRequest,
+) -> AppResult<TrackBookmark> {
+    state.db.upsert_track_bookmark(&req)
+}
+
+#[tauri::command]
+fn track_bookmark_delete(state: State<'_, AppState>, bookmark_id: String) -> AppResult<bool> {
+    state.db.delete_track_bookmark(&bookmark_id)
+}
+
 // ============================================================================
 // Audio Player (`libmpv`) Commands
 // ============================================================================
@@ -1870,6 +1906,11 @@ fn player_deduplicate_queue(state: State<'_, AppState>) -> AppResult<PlaybackSta
 #[tauri::command]
 fn player_clear_played_queue(state: State<'_, AppState>) -> AppResult<PlaybackState> {
     state.audio.clear_played_queue()
+}
+
+#[tauri::command]
+fn player_group_queue_clock_domain(state: State<'_, AppState>) -> AppResult<PlaybackState> {
+    state.audio.group_queue_by_clock_domain()
 }
 
 #[tauri::command]
@@ -3184,6 +3225,7 @@ fn apply_handoff_to_desktop(
 
 struct DesktopPcLanBridge {
     db: Database,
+    library: LibraryService,
     audio: Arc<AudioService>,
     app_handle: AppHandle,
     device_name: String,
@@ -3368,6 +3410,12 @@ impl crate::dap::pc_lan_server::PcLanBridge for DesktopPcLanBridge {
 
     fn notify_library_changed(&self) {
         let _ = self.app_handle.emit("library:auto-refreshed", ());
+    }
+
+    fn scan_imported_album_dir(&self, album_dir: &Path) -> AppResult<()> {
+        let _ = self.library.scan_album_folder(album_dir)?;
+        self.notify_library_changed();
+        Ok(())
     }
 }
 
@@ -4167,6 +4215,7 @@ pub fn run() {
                 .unwrap_or_else(|| "HiResDesk PC".to_string());
             pc_lan_server.set_bridge(Arc::new(DesktopPcLanBridge {
                 db: db.clone(),
+                library: library.clone(),
                 audio: Arc::clone(&audio),
                 app_handle: handle.clone(),
                 device_name: desktop_device_name,
@@ -4544,6 +4593,10 @@ pub fn run() {
             smart_playlist_evaluate,
             smart_playlist_upsert,
             smart_playlist_delete,
+            library_compare_editions,
+            track_bookmarks_list,
+            track_bookmark_upsert,
+            track_bookmark_delete,
             // Audio Player (`libmpv`)
             player_get_state,
             player_play_album,
@@ -4573,6 +4626,7 @@ pub fn run() {
             player_promote_queue_indices,
             player_deduplicate_queue,
             player_clear_played_queue,
+            player_group_queue_clock_domain,
             player_set_graceful_stop,
             player_set_ram_preload,
             player_probe_dac_capabilities,

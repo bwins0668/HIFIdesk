@@ -413,6 +413,92 @@ pub fn clear_played_before_active(
     active
 }
 
+/// Classify a track into its DAC crystal clock domain and effective sample rate for continuous
+/// zero-reclock playback grouping:
+/// - `(0, sample_rate)`: 44.1 kHz crystal family (`22.5792 MHz`: 44.1 / 88.2 / 176.4 / 352.8 kHz)
+/// - `(1, sample_rate)`: 48 kHz crystal family (`24.576 MHz`: 48 / 96 / 192 / 384 kHz)
+/// - `(2, effective_dsd_rate)`: 1-bit DSD domain (`DSD64` / `DSD128` / `DSD256` / `DSD512`)
+/// - `(3, sample_rate)`: other or unprobed (`0 Hz`) tracks
+pub fn classify_track_clock_domain(track: &LocalTrack) -> (u8, u32) {
+    let format_upper = track.format.trim().to_ascii_uppercase();
+    let is_dsd = track.bit_depth == 1
+        || track.sample_rate >= 2_800_000
+        || format_upper.contains("DSD")
+        || format_upper.contains("SACD")
+        || format_upper.contains("DSF")
+        || format_upper.contains("DFF");
+    if is_dsd {
+        return (2, track.sample_rate.max(2_822_400));
+    }
+    if track.sample_rate > 0 && track.sample_rate % 44_100 == 0 {
+        return (0, track.sample_rate);
+    }
+    if track.sample_rate > 0 && track.sample_rate % 48_000 == 0 {
+        return (1, track.sample_rate);
+    }
+    (3, track.sample_rate)
+}
+
+/// Count how many DAC clock / sample-rate transitions occur across the active track and all
+/// upcoming tracks (`queue[clamped_active..]`), skipping unprobed `(3, 0)` placeholders.
+pub fn count_upcoming_clock_switches(queue: &[LocalTrack], active_index: usize) -> usize {
+    if queue.len() <= 1 {
+        return 0;
+    }
+    let clamped_active = active_index.min(queue.len() - 1);
+    let mut switches = 0usize;
+    let mut prev: Option<(bool, u32)> = None;
+    for track in &queue[clamped_active..] {
+        let (domain, rate) = classify_track_clock_domain(track);
+        if domain == 3 && rate == 0 {
+            continue;
+        }
+        let key = (domain == 2, rate);
+        if let Some(prev_key) = prev {
+            if prev_key != key {
+                switches += 1;
+            }
+        }
+        prev = Some(key);
+    }
+    switches
+}
+
+/// Stably group all upcoming tracks strictly after `active_index` (`queue[clamped_active + 1..]`)
+/// by `(clock_domain, sample_rate)`, leaving `queue[..=clamped_active]` untouched and preserving
+/// relative album/track order within identical `(domain, sample_rate)` buckets.
+///
+/// Returns `(switches_before, switches_after, moved_slots)`.
+pub fn group_upcoming_by_clock_domain(
+    queue: &mut [LocalTrack],
+    active_index: usize,
+) -> (usize, usize, usize) {
+    if queue.len() <= 1 {
+        return (0, 0, 0);
+    }
+    let clamped_active = active_index.min(queue.len() - 1);
+    if clamped_active + 1 >= queue.len() {
+        return (0, 0, 0);
+    }
+
+    let switches_before = count_upcoming_clock_switches(queue, clamped_active);
+    let before_ids: Vec<String> = queue[clamped_active + 1..]
+        .iter()
+        .map(|track| track.id.clone())
+        .collect();
+
+    queue[clamped_active + 1..].sort_by_key(classify_track_clock_domain);
+
+    let switches_after = count_upcoming_clock_switches(queue, clamped_active);
+    let moved_slots = queue[clamped_active + 1..]
+        .iter()
+        .zip(before_ids.iter())
+        .filter(|(track, prev_id)| track.id != **prev_id)
+        .count();
+
+    (switches_before, switches_after, moved_slots)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1090,5 +1176,102 @@ mod tests {
         assert_eq!(clear_played_before_active(&mut tail, &mut tail_stale), 2);
         assert_eq!(queue_ids(&tail), vec!["c"]);
         assert_eq!(tail_stale, 0);
+    }
+
+    fn make_rated_track(id: &str, format: &str, sample_rate: u32, bit_depth: u16) -> LocalTrack {
+        let mut t = make_track(id);
+        t.format = format.to_string();
+        t.sample_rate = sample_rate;
+        t.bit_depth = bit_depth;
+        t
+    }
+
+    #[test]
+    fn v13_clock_domain_queue_grouping_minimizes_switches_and_preserves_active_and_order() {
+        // Domain classification coverage
+        assert_eq!(
+            classify_track_clock_domain(&make_rated_track("c1", "FLAC", 44_100, 16)),
+            (0, 44_100)
+        );
+        assert_eq!(
+            classify_track_clock_domain(&make_rated_track("c2", "WAV", 176_400, 24)),
+            (0, 176_400)
+        );
+        assert_eq!(
+            classify_track_clock_domain(&make_rated_track("c3", "FLAC", 96_000, 24)),
+            (1, 96_000)
+        );
+        assert_eq!(
+            classify_track_clock_domain(&make_rated_track("c4", "DSF", 2_822_400, 1)),
+            (2, 2_822_400)
+        );
+        assert_eq!(
+            classify_track_clock_domain(&make_rated_track("c5", "SACD DSD64", 0, 1)),
+            (2, 2_822_400)
+        );
+        assert_eq!(
+            classify_track_clock_domain(&make_rated_track("c6", "FLAC", 0, 0)),
+            (3, 0)
+        );
+
+        // Edge cases: empty, single, active at tail
+        let mut empty: Vec<LocalTrack> = Vec::new();
+        assert_eq!(group_upcoming_by_clock_domain(&mut empty, 0), (0, 0, 0));
+        assert_eq!(count_upcoming_clock_switches(&empty, 0), 0);
+
+        let mut tail_only = vec![
+            make_rated_track("p0", "FLAC", 44_100, 16),
+            make_rated_track("p1", "FLAC", 96_000, 24),
+        ];
+        assert_eq!(group_upcoming_by_clock_domain(&mut tail_only, 1), (0, 0, 0));
+
+        // Mixed upcoming queue: played[0], active[1], interleaved 96k/44.1k/DSD/48k/88.2k/unprobed
+        let mut queue = vec![
+            make_rated_track("played-96", "FLAC", 96_000, 24),
+            make_rated_track("active-192", "FLAC", 192_000, 24),
+            make_rated_track("u-96-a", "FLAC", 96_000, 24),
+            make_rated_track("u-44-a", "FLAC", 44_100, 16),
+            make_rated_track("u-dsd128", "DFF", 5_644_800, 1),
+            make_rated_track("u-48-a", "WAV", 48_000, 24),
+            make_rated_track("u-44-b", "FLAC", 44_100, 16),
+            make_rated_track("u-dsd64", "DSF", 2_822_400, 1),
+            make_rated_track("u-unprobed", "FLAC", 0, 0),
+            make_rated_track("u-88", "FLAC", 88_200, 24),
+            make_rated_track("u-96-b", "FLAC", 96_000, 24),
+        ];
+
+        // Upcoming switches from active[1] before grouping:
+        // 192 -> 96 -> 44.1 -> DSD128 -> 48 -> 44.1 -> DSD64 -> (skip 0Hz) -> 88.2 -> 96 = 8 switches
+        assert_eq!(count_upcoming_clock_switches(&queue, 1), 8);
+
+        let (before, after, moved) = group_upcoming_by_clock_domain(&mut queue, 1);
+        assert_eq!(before, 8);
+        assert!(after < before);
+        assert_eq!(after, 6); // 192 -> 44.1 -> 88.2 -> 48 -> 96 -> DSD64 -> DSD128 (6 transitions)
+        assert!(moved > 0);
+
+        // Played prefix and active track are 100% untouched; relative order inside same (domain, rate) is preserved!
+        assert_eq!(
+            queue_ids(&queue),
+            vec![
+                "played-96",
+                "active-192",
+                "u-44-a",
+                "u-44-b",
+                "u-88",
+                "u-48-a",
+                "u-96-a",
+                "u-96-b",
+                "u-dsd64",
+                "u-dsd128",
+                "u-unprobed",
+            ]
+        );
+
+        // Idempotent on second call (0 slots moved)
+        let (before2, after2, moved2) = group_upcoming_by_clock_domain(&mut queue, 1);
+        assert_eq!(before2, 6);
+        assert_eq!(after2, 6);
+        assert_eq!(moved2, 0);
     }
 }

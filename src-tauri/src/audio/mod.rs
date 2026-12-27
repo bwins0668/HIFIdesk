@@ -6,6 +6,7 @@ pub mod cue;
 pub mod cue_splitter;
 pub mod dac_caps;
 pub mod dop_stream;
+pub mod edition_diff;
 pub mod full_dedup;
 pub mod gapless_cue;
 pub mod history;

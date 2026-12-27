@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   AlignLeft,
+  Bookmark,
+  BookmarkPlus,
   BookOpen,
   ChevronDown,
   ChevronLeft,
@@ -17,8 +19,10 @@ import {
   Music2,
   Radio,
   RefreshCw,
+  Repeat,
   Save,
   Upload,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -136,6 +140,7 @@ function hasBlockingHigherOverlay(): boolean {
   return Boolean(
     s.opticalRipModalOpen ||
       s.cueSplitModalOpen ||
+      s.editionDiffModalOpen ||
       s.purityModalOpen ||
       s.batchPurityModalOpen ||
       s.duplicateEditionsModalOpen ||
@@ -283,6 +288,21 @@ function formatLyricOffsetLabel(offsetMs: number): string {
   const secs = offsetMs / 1000;
   if (Math.abs(secs) < 0.001) return '0.0s';
   return `${secs > 0 ? '+' : ''}${secs.toFixed(1)}s`;
+}
+
+function formatPreciseDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '00:00.0';
+  const tenthsTotal = Math.round(seconds * 10);
+  const tenths = tenthsTotal % 10;
+  const totalWholeSecs = Math.floor(tenthsTotal / 10);
+  const hrs = Math.floor(totalWholeSecs / 3600);
+  const mins = Math.floor((totalWholeSecs % 3600) / 60);
+  const secs = totalWholeSecs % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  if (hrs > 0) {
+    return `${hrs}:${pad(mins)}:${pad(secs)}.${tenths}`;
+  }
+  return `${pad(mins)}:${pad(secs)}.${tenths}`;
 }
 
 // ============================================================================
@@ -1588,6 +1608,13 @@ const NowPlayingDrawerContent: React.FC = () => {
   const importLocalLrcForCurrentTrack = useAppStore((s) => s.importLocalLrcForCurrentTrack);
   const saveCachedLrcToMusicDir = useAppStore((s) => s.saveCachedLrcToMusicDir);
   const seekPlayer = useAppStore((s) => s.seekPlayer);
+  const currentTrackBookmarks = useAppStore((s) => s.currentTrackBookmarks);
+  const loadCurrentTrackBookmarks = useAppStore((s) => s.loadCurrentTrackBookmarks);
+  const abPassageLoop = useAppStore((s) => s.abPassageLoop);
+  const cycleAbPassageLoop = useAppStore((s) => s.cycleAbPassageLoop);
+  const clearAbPassageLoop = useAppStore((s) => s.clearAbPassageLoop);
+  const upsertTrackBookmark = useAppStore((s) => s.upsertTrackBookmark);
+  const deleteTrackBookmark = useAppStore((s) => s.deleteTrackBookmark);
   const localAlbums = useAppStore((s) => s.localAlbums);
   const dapAlbums = useAppStore((s) => s.dapSnapshot.albums);
   const opticalCoverPath = useAppStore((s) => s.opticalSnapshot?.coverPath ?? null);
@@ -1603,6 +1630,9 @@ const NowPlayingDrawerContent: React.FC = () => {
   const [coverErr, setCoverErr] = useState(false);
   const [pureFocusMode, setPureFocusMode] = useState(false);
   const [telemetryOpen, setTelemetryOpen] = useState(false);
+  const [bookmarksOpen, setBookmarksOpen] = useState(false);
+  const [bookmarkNote, setBookmarkNote] = useState('');
+  const [bookmarkSaving, setBookmarkSaving] = useState(false);
   const [focusIdle, setFocusIdle] = useState(false);
   const [stopTimerTick, setStopTimerTick] = useState(0);
   const [assetsSettledTrackId, setAssetsSettledTrackId] = useState<string | null>(null);
@@ -1843,6 +1873,49 @@ const NowPlayingDrawerContent: React.FC = () => {
   const hasTrack = Boolean(currentTrack || auditionTrack);
   const isCloudStream = Boolean(isAudition && auditionTrack?.isCloudStream);
   const isDapTrack = Boolean(!isAudition && currentTrack?.id.startsWith('dap::'));
+  const isLocalBookmarkTrack = Boolean(
+    activeTrackId && !isAudition && !isDapTrack && !isOpticalTrack,
+  );
+  const trackBookmarks = useMemo(() => {
+    if (!isLocalBookmarkTrack || !activeTrackId) return [];
+    return currentTrackBookmarks.filter((bm) => bm.trackId === activeTrackId);
+  }, [isLocalBookmarkTrack, activeTrackId, currentTrackBookmarks]);
+
+  const activeAbLoopMode =
+    !isAudition && activeTrackId && abPassageLoop.trackId === activeTrackId
+      ? abPassageLoop.mode
+      : 'off';
+
+  useEffect(() => {
+    if (!isLocalBookmarkTrack || !activeTrackId) {
+      setBookmarksOpen(false);
+      setBookmarkNote('');
+      return;
+    }
+    void loadCurrentTrackBookmarks(activeTrackId);
+  }, [isLocalBookmarkTrack, activeTrackId, loadCurrentTrackBookmarks]);
+
+  const handleSubmitBookmark = useCallback(
+    async (e?: React.FormEvent) => {
+      if (e) e.preventDefault();
+      if (!isLocalBookmarkTrack || bookmarkSaving) return;
+      const state = useAppStore.getState();
+      const prog = state.playbackProgress;
+      const hasLive =
+        prog.positionSecs > 0 || prog.durationSecs > 0 || prog.isPlaying;
+      const livePos = hasLive ? prog.positionSecs : state.playback.positionSecs || 0;
+      setBookmarkSaving(true);
+      try {
+        const saved = await upsertTrackBookmark(livePos, bookmarkNote);
+        if (saved) {
+          setBookmarkNote('');
+        }
+      } finally {
+        setBookmarkSaving(false);
+      }
+    },
+    [isLocalBookmarkTrack, bookmarkSaving, upsertTrackBookmark, bookmarkNote],
+  );
 
   const opticalTransportLabel = useMemo(() => {
     if (!isOpticalTrack || !currentTrack) return null;
@@ -2088,6 +2161,73 @@ const NowPlayingDrawerContent: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {!isAudition && activeTrackId && (
+            activeAbLoopMode === 'off' ? (
+              <button
+                type="button"
+                onClick={cycleAbPassageLoop}
+                title="乐段 A-B 循环（点击设定 A 点）"
+                className="px-2.5 py-1.5 rounded-lg border bg-[#161920] hover:bg-white/[0.08] border-white/[0.08] text-[#9BA1AE] hover:text-[#ECEEF2] text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors shrink-0 whitespace-nowrap"
+              >
+                <Repeat className="w-3.5 h-3.5 shrink-0" />
+                <span className="font-mono tabular-nums">A-B</span>
+              </button>
+            ) : (
+              <div className="inline-flex items-center rounded-lg border border-[#D4A853]/35 bg-[#D4A853]/12 overflow-hidden shrink-0 whitespace-nowrap">
+                <button
+                  type="button"
+                  onClick={cycleAbPassageLoop}
+                  title={
+                    activeAbLoopMode === 'looping'
+                      ? '点击关闭 A-B 乐段循环'
+                      : '再次点击设定 B 点开始循环'
+                  }
+                  className="px-2.5 py-1.5 text-[12px] font-medium text-[#D4A853] hover:bg-[#D4A853]/15 inline-flex items-center gap-1.5 transition-colors"
+                >
+                  <Repeat className="w-3.5 h-3.5 shrink-0" />
+                  <span>{activeAbLoopMode === 'looping' ? 'A-B 循环' : '已设 A 点'}</span>
+                  {abPassageLoop.pointASecs !== null && (
+                    <span className="font-mono text-[11px] tabular-nums text-[#ECEEF2]/90">
+                      {activeAbLoopMode === 'looping' && abPassageLoop.pointBSecs !== null
+                        ? `${formatPreciseDuration(abPassageLoop.pointASecs)}–${formatPreciseDuration(abPassageLoop.pointBSecs)}`
+                        : formatPreciseDuration(abPassageLoop.pointASecs)}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={clearAbPassageLoop}
+                  aria-label="清除 A-B 循环"
+                  title="清除 A-B 循环"
+                  className="px-1.5 py-1.5 border-l border-[#D4A853]/25 text-[#D4A853]/80 hover:text-[#ECEEF2] hover:bg-[#D4A853]/20 transition-colors"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )
+          )}
+
+          {isLocalBookmarkTrack && (
+            <button
+              type="button"
+              onClick={() => setBookmarksOpen((prev) => !prev)}
+              aria-expanded={bookmarksOpen}
+              title={bookmarksOpen ? '收起乐段书签栏' : '展开乐段书签栏'}
+              className={`px-2.5 py-1.5 rounded-lg border text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors shrink-0 whitespace-nowrap ${
+                bookmarksOpen || trackBookmarks.length > 0
+                  ? bookmarksOpen
+                    ? 'bg-[#D4A853]/15 text-[#D4A853] border-[#D4A853]/35'
+                    : 'bg-[#161920] hover:bg-white/[0.08] border-[#D4A853]/25 text-[#ECEEF2] hover:text-[#D4A853]'
+                  : 'bg-[#161920] hover:bg-white/[0.08] border-white/[0.08] text-[#9BA1AE] hover:text-[#ECEEF2]'
+              }`}
+            >
+              <Bookmark className="w-3.5 h-3.5 shrink-0" />
+              <span className="tabular-nums">
+                {trackBookmarks.length > 0 ? `书签 ${trackBookmarks.length}` : '书签'}
+              </span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setTelemetryOpen((prev) => !prev)}
@@ -2479,6 +2619,94 @@ const NowPlayingDrawerContent: React.FC = () => {
               </span>
             )}
           </div>
+
+          {/* Collapsible Passage Bookmarks Strip (Inside Right Column Only — Zero Left-Column Height Impact) */}
+          {bookmarksOpen && isLocalBookmarkTrack && (
+            <div
+              className={`px-6 py-2.5 border-b border-white/[0.06] bg-[#121419]/75 shrink-0 space-y-2 ${chromeFadeClass}`}
+            >
+              <form
+                onSubmit={(e) => void handleSubmitBookmark(e)}
+                className="flex items-center gap-2"
+              >
+                <input
+                  type="text"
+                  value={bookmarkNote}
+                  onChange={(e) => setBookmarkNote(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.stopPropagation();
+                      e.preventDefault();
+                      setBookmarksOpen(false);
+                    }
+                  }}
+                  maxLength={64}
+                  placeholder="乐段备注，如 华彩乐段"
+                  aria-label="乐段书签备注"
+                  className="flex-1 min-w-0 max-w-[280px] px-2.5 py-1 rounded-lg bg-[#0C0D10] border border-white/[0.09] focus:border-[#D4A853]/50 focus:outline-none text-[12px] text-[#ECEEF2] placeholder:text-[#636978]"
+                />
+                <button
+                  type="submit"
+                  disabled={bookmarkSaving}
+                  className="px-2.5 py-1 rounded-lg bg-[#D4A853]/15 hover:bg-[#D4A853]/25 border border-[#D4A853]/35 text-[#D4A853] text-[12px] font-medium inline-flex items-center gap-1 shrink-0 transition-colors disabled:opacity-50"
+                >
+                  {bookmarkSaving ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  ) : (
+                    <BookmarkPlus className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>打点</span>
+                </button>
+                {trackBookmarks.length === 0 && (
+                  <span className="hidden xl:inline text-[11px] text-[#636978] truncate">
+                    点击「打点」记录当前乐段位置，点击书签可跳转
+                  </span>
+                )}
+              </form>
+
+              {trackBookmarks.length > 0 && (
+                <div className="flex items-center gap-1.5 flex-wrap max-h-[68px] overflow-y-auto">
+                  {trackBookmarks.map((bm) => {
+                    const ts = formatPreciseDuration(bm.positionSecs);
+                    return (
+                      <div
+                        key={bm.id}
+                        className="inline-flex items-center rounded-lg bg-[#161920] border border-white/[0.08] hover:border-[#D4A853]/35 overflow-hidden transition-colors max-w-full"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => void seekPlayer(bm.positionSecs)}
+                          title={`${ts}${bm.label ? ` · ${bm.label}` : ''} · 点击跳转`}
+                          className="px-2 py-1 inline-flex items-center gap-1.5 text-left min-w-0 hover:bg-white/[0.04] transition-colors"
+                        >
+                          <span className="font-mono tabular-nums text-[11px] text-[#D4A853] shrink-0">
+                            {ts}
+                          </span>
+                          {bm.label && (
+                            <>
+                              <span className="text-[#4B5160] text-[11px] shrink-0">·</span>
+                              <span className="text-[12px] text-[#ECEEF2] truncate max-w-[160px]">
+                                {bm.label}
+                              </span>
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void deleteTrackBookmark(bm.id)}
+                          aria-label={`删除书签 ${ts}`}
+                          title="删除书签"
+                          className="px-1.5 py-1 border-l border-white/[0.06] text-[#636978] hover:text-rose-300 hover:bg-white/[0.06] transition-colors shrink-0"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Active Tab Viewport */}
           {activeTab === 'lyrics' ? (

@@ -3,7 +3,8 @@ use crate::error::{AppError, AppResult};
 use crate::models::{
     AppSettings, CachedDapTrackMeta, DapLibrarySnapshot, DownloadTask, LibraryPlayHistorySnapshot,
     LocalAlbum, LocalTrack, Playlist, SmartPlaylistEvaluation, SmartPlaylistRecord,
-    SmartPlaylistRules, SmartPlaylistUpsertRequest, TaskStage,
+    SmartPlaylistRules, SmartPlaylistUpsertRequest, TaskStage, TrackBookmark,
+    TrackBookmarkUpsertRequest,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -11,6 +12,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+
+const TRACK_BOOKMARK_DEDUP_TOLERANCE_SECS: f64 = 0.150_000_001;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -295,6 +298,17 @@ impl Database {
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS track_bookmarks (
+                id TEXT PRIMARY KEY,
+                track_id TEXT NOT NULL,
+                position_secs REAL NOT NULL,
+                label TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_track_bookmarks_track
+                ON track_bookmarks(track_id, position_secs ASC);
             "#,
         )?;
 
@@ -1509,10 +1523,17 @@ impl Database {
     }
 
     pub fn delete_local_album(&self, id: &str) -> AppResult<()> {
-        let conn = self.lock()?;
-        conn.execute("DELETE FROM local_albums WHERE id = ?1", params![id])?;
-        let _ = crate::audio::history::delete_album_play_stat(&conn, id);
-        let _ = crate::audio::history::delete_track_play_stats_by_album(&conn, id);
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM track_bookmarks
+             WHERE track_id IN (SELECT id FROM local_tracks WHERE album_id = ?1)",
+            params![id],
+        )?;
+        tx.execute("DELETE FROM local_albums WHERE id = ?1", params![id])?;
+        let _ = crate::audio::history::delete_album_play_stat(&tx, id);
+        let _ = crate::audio::history::delete_track_play_stats_by_album(&tx, id);
+        tx.commit()?;
         Ok(())
     }
 
@@ -1666,6 +1687,10 @@ impl Database {
         };
 
         tx.execute("DELETE FROM local_tracks WHERE id = ?1", params![track_id])?;
+        tx.execute(
+            "DELETE FROM track_bookmarks WHERE track_id = ?1",
+            params![track_id],
+        )?;
         let _ = crate::audio::history::delete_track_play_stat(&tx, track_id);
 
         let (remaining, total_duration): (i64, f64) = tx.query_row(
@@ -2175,6 +2200,10 @@ impl Database {
                 "DELETE FROM playlist_tracks
                  WHERE track_id IN (SELECT id FROM local_tracks WHERE album_id = ?1)",
             )?;
+            let mut del_track_bookmarks = tx.prepare(
+                "DELETE FROM track_bookmarks
+                 WHERE track_id IN (SELECT id FROM local_tracks WHERE album_id = ?1)",
+            )?;
             let mut del_tracks = tx.prepare("DELETE FROM local_tracks WHERE album_id = ?1")?;
             let mut del_cover_attempts =
                 tx.prepare("DELETE FROM cover_fetch_attempts WHERE album_id = ?1")?;
@@ -2186,6 +2215,7 @@ impl Database {
                     continue;
                 }
                 del_playlist_tracks.execute(params![album_id])?;
+                del_track_bookmarks.execute(params![album_id])?;
                 del_tracks.execute(params![album_id])?;
                 del_cover_attempts.execute(params![album_id])?;
                 let _ = crate::audio::history::delete_album_play_stat(&tx, album_id);
@@ -3767,6 +3797,255 @@ impl Database {
             tracing::info!("Pruned {} orphan cached cover file(s)", pruned);
         }
         Ok(pruned)
+    }
+
+    // -------------------------------------------------------------------------
+    // Track Reference Bookmarks (`track_bookmarks`)
+    // -------------------------------------------------------------------------
+
+    pub(crate) fn normalize_track_bookmark_position(position_secs: f64) -> Option<f64> {
+        if !position_secs.is_finite() || position_secs < 0.0 {
+            return None;
+        }
+        let rounded = (position_secs.max(0.0) * 100.0).round() / 100.0;
+        Some(if rounded == 0.0 { 0.0 } else { rounded })
+    }
+
+    pub(crate) fn sanitize_track_bookmark_label(raw: &str) -> String {
+        raw.trim().chars().take(64).collect()
+    }
+
+    fn row_to_track_bookmark(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrackBookmark> {
+        Ok(TrackBookmark {
+            id: row.get(0)?,
+            track_id: row.get(1)?,
+            position_secs: row.get(2)?,
+            label: row.get(3)?,
+            created_at: row.get(4)?,
+            updated_at: row.get(5)?,
+        })
+    }
+
+    pub fn list_track_bookmarks(&self, track_id: &str) -> AppResult<Vec<TrackBookmark>> {
+        let tid = track_id.trim();
+        if tid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, track_id, position_secs, label, created_at, updated_at
+             FROM track_bookmarks
+             WHERE track_id = ?1
+             ORDER BY position_secs ASC, created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![tid], Self::row_to_track_bookmark)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_track_bookmarks(&self) -> AppResult<Vec<TrackBookmark>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, track_id, position_secs, label, created_at, updated_at
+             FROM track_bookmarks
+             ORDER BY track_id ASC, position_secs ASC, created_at ASC",
+        )?;
+        let rows = stmt.query_map([], Self::row_to_track_bookmark)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_track_bookmark(
+        &self,
+        req: &TrackBookmarkUpsertRequest,
+    ) -> AppResult<TrackBookmark> {
+        let track_id = req.track_id.trim();
+        if track_id.is_empty() {
+            return Err(AppError::InvalidInput("曲目 ID 不能为空".to_string()));
+        }
+        let Some(rounded_pos) = Self::normalize_track_bookmark_position(req.position_secs) else {
+            return Err(AppError::InvalidInput("书签时间位置无效".to_string()));
+        };
+        let label = Self::sanitize_track_bookmark_label(req.label.as_deref().unwrap_or(""));
+        let now = Utc::now().timestamp();
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        if let Some(req_id) = req.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let existing: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT track_id, created_at FROM track_bookmarks WHERE id = ?1",
+                    params![req_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((existing_track_id, created_at)) = existing {
+                tx.execute(
+                    "UPDATE track_bookmarks
+                     SET position_secs = ?1, label = ?2, updated_at = ?3
+                     WHERE id = ?4",
+                    params![rounded_pos, label, now, req_id],
+                )?;
+                tx.commit()?;
+                return Ok(TrackBookmark {
+                    id: req_id.to_string(),
+                    track_id: existing_track_id,
+                    position_secs: rounded_pos,
+                    label,
+                    created_at,
+                    updated_at: now,
+                });
+            }
+        }
+
+        let nearby: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT id, created_at
+                 FROM track_bookmarks
+                 WHERE track_id = ?1 AND ABS(position_secs - ?2) <= ?3
+                 ORDER BY ABS(position_secs - ?2) ASC, created_at ASC
+                 LIMIT 1",
+                params![track_id, rounded_pos, TRACK_BOOKMARK_DEDUP_TOLERANCE_SECS],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        if let Some((existing_id, created_at)) = nearby {
+            tx.execute(
+                "UPDATE track_bookmarks
+                 SET position_secs = ?1, label = ?2, updated_at = ?3
+                 WHERE id = ?4",
+                params![rounded_pos, label, now, existing_id],
+            )?;
+            tx.commit()?;
+            return Ok(TrackBookmark {
+                id: existing_id,
+                track_id: track_id.to_string(),
+                position_secs: rounded_pos,
+                label,
+                created_at,
+                updated_at: now,
+            });
+        }
+
+        let new_id = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO track_bookmarks (
+                 id, track_id, position_secs, label, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![new_id, track_id, rounded_pos, label, now, now],
+        )?;
+        tx.commit()?;
+
+        Ok(TrackBookmark {
+            id: new_id,
+            track_id: track_id.to_string(),
+            position_secs: rounded_pos,
+            label,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub fn merge_track_bookmark_on_conn(
+        conn: &Connection,
+        track_id: &str,
+        position_secs: f64,
+        label: &str,
+        updated_at: i64,
+    ) -> AppResult<bool> {
+        let tid = track_id.trim();
+        if tid.is_empty() {
+            return Ok(false);
+        }
+        let Some(rounded) = Self::normalize_track_bookmark_position(position_secs) else {
+            return Ok(false);
+        };
+        let clean_label = Self::sanitize_track_bookmark_label(label);
+
+        let existing: Option<(String, String, i64)> = conn
+            .query_row(
+                "SELECT id, label, updated_at
+                 FROM track_bookmarks
+                 WHERE track_id = ?1 AND ABS(position_secs - ?2) <= ?3
+                 ORDER BY ABS(position_secs - ?2) ASC, created_at ASC
+                 LIMIT 1",
+                params![tid, rounded, TRACK_BOOKMARK_DEDUP_TOLERANCE_SECS],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+
+        match existing {
+            None => {
+                let effective_ts = if updated_at > 0 {
+                    updated_at
+                } else {
+                    Utc::now().timestamp()
+                };
+                let new_id = Uuid::new_v4().to_string();
+                conn.execute(
+                    "INSERT INTO track_bookmarks (
+                         id, track_id, position_secs, label, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![new_id, tid, rounded, clean_label, effective_ts, effective_ts],
+                )?;
+                Ok(true)
+            }
+            Some((existing_id, existing_label, existing_updated_at)) => {
+                if updated_at > existing_updated_at && clean_label != existing_label {
+                    conn.execute(
+                        "UPDATE track_bookmarks
+                         SET label = ?1, updated_at = ?2
+                         WHERE id = ?3",
+                        params![clean_label, updated_at, existing_id],
+                    )?;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+    }
+
+    pub fn merge_track_bookmark_from_journal(
+        &self,
+        track_id: &str,
+        position_secs: f64,
+        label: &str,
+        updated_at: i64,
+    ) -> AppResult<bool> {
+        let conn = self.lock()?;
+        Self::merge_track_bookmark_on_conn(&conn, track_id, position_secs, label, updated_at)
+    }
+
+    pub fn delete_track_bookmark(&self, bookmark_id: &str) -> AppResult<bool> {
+        let id = bookmark_id.trim();
+        if id.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.lock()?;
+        let rows = conn.execute("DELETE FROM track_bookmarks WHERE id = ?1", params![id])?;
+        Ok(rows > 0)
+    }
+
+    pub fn clear_track_bookmarks(&self, track_id: &str) -> AppResult<u32> {
+        let tid = track_id.trim();
+        if tid.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.lock()?;
+        let rows = conn.execute(
+            "DELETE FROM track_bookmarks WHERE track_id = ?1",
+            params![tid],
+        )?;
+        Ok(rows as u32)
     }
 }
 
@@ -6130,5 +6409,260 @@ mod tests {
             db.evaluate_smart_playlist(&custom.id),
             Err(AppError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn v13_track_bookmarks_crud_dedup_ordering_and_cascade_cleanup() {
+        let db = Database::new_in_memory().unwrap();
+        let now = Utc::now().timestamp();
+
+        // Verify index exists & blank track_id list returns empty
+        {
+            let conn = db.lock().unwrap();
+            let idx_exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(1) FROM sqlite_master WHERE type = 'index' AND name = 'idx_track_bookmarks_track'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(idx_exists, 1);
+        }
+        assert!(db.list_track_bookmarks("   ").unwrap().is_empty());
+
+        // Validation guards
+        assert!(matches!(
+            db.upsert_track_bookmark(&TrackBookmarkUpsertRequest {
+                id: None,
+                track_id: "   ".to_string(),
+                position_secs: 10.0,
+                label: Some("Invalid".to_string()),
+            }),
+            Err(AppError::InvalidInput(_))
+        ));
+        for bad_pos in [-0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(
+                db.upsert_track_bookmark(&TrackBookmarkUpsertRequest {
+                    id: None,
+                    track_id: "trk-1".to_string(),
+                    position_secs: bad_pos,
+                    label: None,
+                }),
+                Err(AppError::InvalidInput(_))
+            ));
+        }
+
+        // Seed two albums & three tracks for CRUD + cascade cleanup tests
+        db.upsert_local_album(&LocalAlbum {
+            id: "alb-bk-1".to_string(),
+            title: "Album One".to_string(),
+            artist: "Artist A".to_string(),
+            format_badge: "FLAC 24bit/96kHz".to_string(),
+            sample_rate: 96_000,
+            bit_depth: 24,
+            folder_path: r"C:\Music\BK\Album1".to_string(),
+            track_count: 2,
+            total_duration_secs: 600.0,
+            added_at: now,
+            ..Default::default()
+        })
+        .unwrap();
+        db.upsert_local_album(&LocalAlbum {
+            id: "alb-bk-2".to_string(),
+            title: "Album Two".to_string(),
+            artist: "Artist B".to_string(),
+            format_badge: "DSD64".to_string(),
+            sample_rate: 2_822_400,
+            bit_depth: 1,
+            folder_path: r"C:\Music\BK\Album2".to_string(),
+            track_count: 1,
+            total_duration_secs: 400.0,
+            added_at: now,
+            ..Default::default()
+        })
+        .unwrap();
+        db.replace_album_tracks(
+            "alb-bk-1",
+            &[
+                LocalTrack {
+                    id: "trk-bk-1".to_string(),
+                    album_id: "alb-bk-1".to_string(),
+                    disc_no: 1,
+                    track_no: 1,
+                    title: "Movement I".to_string(),
+                    artist: "Artist A".to_string(),
+                    file_path: r"C:\Music\BK\Album1\01.flac".to_string(),
+                    duration_secs: 300.0,
+                    format: "FLAC".to_string(),
+                    sample_rate: 96_000,
+                    bit_depth: 24,
+                    channels: 2,
+                    ..Default::default()
+                },
+                LocalTrack {
+                    id: "trk-bk-2".to_string(),
+                    album_id: "alb-bk-1".to_string(),
+                    disc_no: 1,
+                    track_no: 2,
+                    title: "Movement II".to_string(),
+                    artist: "Artist A".to_string(),
+                    file_path: r"C:\Music\BK\Album1\02.flac".to_string(),
+                    duration_secs: 300.0,
+                    format: "FLAC".to_string(),
+                    sample_rate: 96_000,
+                    bit_depth: 24,
+                    channels: 2,
+                    ..Default::default()
+                },
+            ],
+        )
+        .unwrap();
+        db.replace_album_tracks(
+            "alb-bk-2",
+            &[LocalTrack {
+                id: "trk-bk-3".to_string(),
+                album_id: "alb-bk-2".to_string(),
+                disc_no: 1,
+                track_no: 1,
+                title: "Solo Encore".to_string(),
+                artist: "Artist B".to_string(),
+                file_path: r"C:\Music\BK\Album2\01.dsf".to_string(),
+                duration_secs: 400.0,
+                format: "DSD64".to_string(),
+                sample_rate: 2_822_400,
+                bit_depth: 1,
+                channels: 2,
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+
+        // Insert out-of-order bookmarks, verify 0.01s rounding & safe 64-char Unicode truncation
+        let long_cjk_label = format!("  {}  ", "华".repeat(80));
+        let bk_late = db
+            .upsert_track_bookmark(&TrackBookmarkUpsertRequest {
+                id: None,
+                track_id: "trk-bk-1".to_string(),
+                position_secs: 134.567,
+                label: Some(long_cjk_label),
+            })
+            .unwrap();
+        assert!((bk_late.position_secs - 134.57).abs() < 1e-9);
+        assert_eq!(bk_late.label.chars().count(), 64);
+        assert_eq!(bk_late.label, "华".repeat(64));
+
+        let bk_early = db
+            .upsert_track_bookmark(&TrackBookmarkUpsertRequest {
+                id: None,
+                track_id: "trk-bk-1".to_string(),
+                position_secs: 10.004,
+                label: Some("  引子  ".to_string()),
+            })
+            .unwrap();
+        assert!((bk_early.position_secs - 10.0).abs() < 1e-9);
+        assert_eq!(bk_early.label, "引子");
+
+        let bk_mid = db
+            .upsert_track_bookmark(&TrackBookmarkUpsertRequest {
+                id: None,
+                track_id: "trk-bk-1".to_string(),
+                position_secs: 60.0,
+                label: Some("主题展开".to_string()),
+            })
+            .unwrap();
+
+        // Verify ASC ordering by position_secs
+        let ordered = db.list_track_bookmarks("trk-bk-1").unwrap();
+        assert_eq!(ordered.len(), 3);
+        assert_eq!(
+            ordered.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(),
+            vec![bk_early.id.as_str(), bk_mid.id.as_str(), bk_late.id.as_str()]
+        );
+
+        // 0.15s deduplication (exact +0.15s IEEE-754 boundary updates in place rather than duplicating)
+        let deduped = db
+            .upsert_track_bookmark(&TrackBookmarkUpsertRequest {
+                id: None,
+                track_id: "trk-bk-1".to_string(),
+                position_secs: 10.15,
+                label: Some("引子微调".to_string()),
+            })
+            .unwrap();
+        assert_eq!(deduped.id, bk_early.id);
+        assert_eq!(deduped.created_at, bk_early.created_at);
+        assert!((deduped.position_secs - 10.15).abs() < 1e-9);
+        assert_eq!(deduped.label, "引子微调");
+        assert_eq!(db.list_track_bookmarks("trk-bk-1").unwrap().len(), 3);
+
+        // Explicit rename/move by id
+        let renamed = db
+            .upsert_track_bookmark(&TrackBookmarkUpsertRequest {
+                id: Some(bk_mid.id.clone()),
+                track_id: "trk-bk-1".to_string(),
+                position_secs: 61.25,
+                label: Some("高潮进入".to_string()),
+            })
+            .unwrap();
+        assert_eq!(renamed.id, bk_mid.id);
+        assert_eq!(renamed.created_at, bk_mid.created_at);
+        assert!((renamed.position_secs - 61.25).abs() < 1e-9);
+        assert_eq!(renamed.label, "高潮进入");
+
+        // Journal merge helper: insert absent, ignore stale/same-label, apply newer different label
+        assert!(db
+            .merge_track_bookmark_from_journal("trk-bk-2", 42.345, "定音鼓齐奏", 1_735_000_200)
+            .unwrap());
+        assert!(!db
+            .merge_track_bookmark_from_journal("trk-bk-2", 42.40, "旧标签", 1_735_000_100)
+            .unwrap());
+        assert!(!db
+            .merge_track_bookmark_from_journal("trk-bk-2", 42.40, "定音鼓齐奏", 1_735_000_300)
+            .unwrap());
+        assert!(db
+            .merge_track_bookmark_from_journal("trk-bk-2", 42.40, "定音鼓强奏", 1_735_000_400)
+            .unwrap());
+        let trk2_bks = db.list_track_bookmarks("trk-bk-2").unwrap();
+        assert_eq!(trk2_bks.len(), 1);
+        assert!((trk2_bks[0].position_secs - 42.35).abs() < 1e-9);
+        assert_eq!(trk2_bks[0].label, "定音鼓强奏");
+        assert_eq!(trk2_bks[0].updated_at, 1_735_000_400);
+
+        // Bookmark on second album's track + `list_all_track_bookmarks` ordering
+        let bk_t3 = db
+            .upsert_track_bookmark(&TrackBookmarkUpsertRequest {
+                id: None,
+                track_id: "trk-bk-3".to_string(),
+                position_secs: 88.8,
+                label: Some("安可尾声".to_string()),
+            })
+            .unwrap();
+        let all_bks = db.list_all_track_bookmarks().unwrap();
+        assert_eq!(all_bks.len(), 5);
+        assert_eq!(all_bks[0].track_id, "trk-bk-1");
+        assert_eq!(all_bks[3].track_id, "trk-bk-2");
+        assert_eq!(all_bks[4].track_id, "trk-bk-3");
+
+        // Delete single bookmark
+        assert!(db.delete_track_bookmark(&bk_late.id).unwrap());
+        assert!(!db.delete_track_bookmark(&bk_late.id).unwrap());
+        assert!(!db.delete_track_bookmark("   ").unwrap());
+        assert_eq!(db.list_track_bookmarks("trk-bk-1").unwrap().len(), 2);
+
+        // Cascade cleanup on `delete_local_track`
+        let del_res = db.delete_local_track("trk-bk-1").unwrap();
+        assert_eq!(del_res, Some(("alb-bk-1".to_string(), false)));
+        assert!(db.list_track_bookmarks("trk-bk-1").unwrap().is_empty());
+        assert_eq!(db.list_track_bookmarks("trk-bk-2").unwrap().len(), 1);
+
+        // Cascade cleanup on `delete_local_album`
+        db.delete_local_album("alb-bk-1").unwrap();
+        assert!(db.list_track_bookmarks("trk-bk-2").unwrap().is_empty());
+        assert_eq!(db.list_track_bookmarks("trk-bk-3").unwrap().len(), 1);
+        assert_eq!(db.list_track_bookmarks("trk-bk-3").unwrap()[0].id, bk_t3.id);
+
+        // Clear remaining bookmarks on track 3
+        assert_eq!(db.clear_track_bookmarks("trk-bk-3").unwrap(), 1);
+        assert_eq!(db.clear_track_bookmarks("trk-bk-3").unwrap(), 0);
+        assert!(db.list_all_track_bookmarks().unwrap().is_empty());
     }
 }

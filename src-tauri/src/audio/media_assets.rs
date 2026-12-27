@@ -46,11 +46,41 @@ const LRC_METADATA_KEYS: &[&str] = &[
     "hash", "sign", "qq", "total", "composer", "lyricist",
 ];
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LyricLine {
     pub time_secs: f64,
     pub text: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LyricLineWire {
+    #[serde(default, alias = "time_secs", alias = "time")]
+    time_secs: Option<f64>,
+    #[serde(default, alias = "time_ms")]
+    time_ms: Option<f64>,
+    #[serde(default)]
+    text: String,
+}
+
+impl<'de> Deserialize<'de> for LyricLine {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = LyricLineWire::deserialize(deserializer)?;
+        let time_secs = wire
+            .time_secs
+            .filter(|v| v.is_finite())
+            .or_else(|| wire.time_ms.filter(|v| v.is_finite()).map(|ms| ms / 1000.0))
+            .map(|v| v.max(0.0))
+            .unwrap_or(0.0);
+        Ok(Self {
+            time_secs,
+            text: wire.text,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -72,13 +102,34 @@ pub struct BookletPdfItem {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RipLogItem {
+    #[serde(default)]
     pub path: String,
+    #[serde(default)]
     pub file_name: String,
+    #[serde(default)]
     pub size_bytes: u64,
+    #[serde(default)]
     pub encoding: String,
+    #[serde(default)]
     pub tool_hint: String,
+    #[serde(default)]
+    pub ripper: String,
+    #[serde(default)]
     pub summary_badge: String,
+    #[serde(default)]
     pub content: String,
+}
+
+impl RipLogItem {
+    /// Synchronize `tool_hint` (Desktop) and `ripper` (Android) so cross-device
+    /// JSON consumers always see both populated when either is non-empty.
+    pub fn sync_tool_fields(&mut self) {
+        if self.tool_hint.trim().is_empty() && !self.ripper.trim().is_empty() {
+            self.tool_hint = self.ripper.trim().to_string();
+        } else if self.ripper.trim().is_empty() && !self.tool_hint.trim().is_empty() {
+            self.ripper = self.tool_hint.trim().to_string();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -935,7 +986,7 @@ pub fn read_rip_logs(target_path: &str) -> AppResult<Vec<RipLogItem>> {
         }
 
         let (content, encoding) = decode_rip_log_bytes(&bytes);
-        let tool_hint = detect_rip_log_tool_hint(&content);
+        let tool_hint = detect_rip_log_tool_hint(&content).to_string();
         let summary_badge = detect_rip_log_summary_badge(&content);
 
         items.push(RipLogItem {
@@ -943,7 +994,8 @@ pub fn read_rip_logs(target_path: &str) -> AppResult<Vec<RipLogItem>> {
             file_name: file_name.to_string(),
             size_bytes: bytes.len() as u64,
             encoding: encoding.to_string(),
-            tool_hint: tool_hint.to_string(),
+            ripper: tool_hint.clone(),
+            tool_hint,
             summary_badge: summary_badge.to_string(),
             content,
         });

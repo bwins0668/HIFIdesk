@@ -8,6 +8,7 @@ import {
   FileAudio,
   FileText,
   FolderOpen,
+  GitCompare,
   Info,
   Loader2,
   RefreshCw,
@@ -597,6 +598,7 @@ const MasterPurityModalContent: React.FC = () => {
   const integrityProgress = useAppStore((s) => s.integrityProgress);
   const setPurityModalTab = useAppStore((s) => s.setPurityModalTab);
   const closePurityModal = useAppStore((s) => s.closePurityModal);
+  const openEditionDiffModal = useAppStore((s) => s.openEditionDiffModal);
   const inspectTrackPurity = useAppStore((s) => s.inspectTrackPurity);
   const updateLocalAlbumOfficialDr = useAppStore((s) => s.updateLocalAlbumOfficialDr);
   const pushToast = useAppStore((s) => s.pushToast);
@@ -998,6 +1000,23 @@ const MasterPurityModalContent: React.FC = () => {
               抓轨日志
             </button>
           </div>
+
+          {purityReport?.filePath && (
+            <button
+              type="button"
+              onClick={() =>
+                openEditionDiffModal({
+                  fileAPath: purityReport.filePath,
+                  labelA: purityTrackTitle || undefined,
+                })
+              }
+              title="以当前音轨为 A 版，与其他版本进行声学指标对比"
+              className="px-2.5 py-1.5 rounded-lg bg-[#161920] hover:bg-[#2DD4BF]/12 border border-white/[0.08] hover:border-[#2DD4BF]/40 text-[12px] font-medium text-[#ECEEF2] hover:text-[#2DD4BF] inline-flex items-center gap-1.5 whitespace-nowrap transition-colors shrink-0"
+            >
+              <GitCompare className="w-3.5 h-3.5 text-[#2DD4BF] shrink-0" />
+              <span>版本对比</span>
+            </button>
+          )}
 
           <button
             type="button"

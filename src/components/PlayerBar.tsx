@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import {
   AlertCircle,
   AlertTriangle,
+  BookmarkPlus,
   Check,
   Cloud,
   Download,
@@ -31,7 +32,7 @@ import {
   formatSpeed,
   resolveCoverSrc,
 } from '../api/tauri';
-import type { GracefulStopMode, LocalTrack } from '../types/ipc';
+import type { GracefulStopMode, LocalTrack, TrackBookmark } from '../types/ipc';
 import { useAppStore } from '../store/useAppStore';
 import {
   TOP_MODAL_SELECTOR,
@@ -51,6 +52,21 @@ const SLEEP_TIMER_PRIMARY_OPTIONS: readonly { mode: GracefulStopMode; label: str
   { mode: 'afterTrack', label: '播完当前曲停止' },
   { mode: 'afterAlbum', label: '播完本张专辑停止' },
 ];
+
+function formatPreciseDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '00:00.0';
+  const tenthsTotal = Math.round(seconds * 10);
+  const tenths = tenthsTotal % 10;
+  const totalWholeSecs = Math.floor(tenthsTotal / 10);
+  const hrs = Math.floor(totalWholeSecs / 3600);
+  const mins = Math.floor((totalWholeSecs % 3600) / 60);
+  const secs = totalWholeSecs % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  if (hrs > 0) {
+    return `${hrs}:${pad(mins)}:${pad(secs)}.${tenths}`;
+  }
+  return `${pad(mins)}:${pad(secs)}.${tenths}`;
+}
 
 const SLEEP_TIMER_DURATION_OPTIONS: readonly { mode: GracefulStopMode; label: string }[] = [
   { mode: 'timer15', label: '15 分钟' },
@@ -114,6 +130,7 @@ const SleepTimerPopover: React.FC<SleepTimerPopoverProps> = ({
       const hasHigherModal = Boolean(
         s.opticalRipModalOpen ||
           s.cueSplitModalOpen ||
+          s.editionDiffModalOpen ||
           s.purityModalOpen ||
           s.batchPurityModalOpen ||
           s.duplicateEditionsModalOpen ||
@@ -269,16 +286,20 @@ const PlaybackSeekSection = React.memo<PlaybackSeekSectionProps>(
   }) => {
     const playbackProgress = useAppStore((s) => s.playbackProgress);
     const currentWaveform = useAppStore((s) => s.currentWaveform);
+    const currentTrackBookmarks = useAppStore((s) => s.currentTrackBookmarks);
+    const abPassageLoop = useAppStore((s) => s.abPassageLoop);
 
     const [isScrubbing, setIsScrubbing] = useState(false);
     const [scrubPosition, setScrubPosition] = useState(0);
     const [hoverTime, setHoverTime] = useState<number | null>(null);
     const [hoverPercent, setHoverPercent] = useState(0);
+    const [hoveredBookmark, setHoveredBookmark] = useState<TrackBookmark | null>(null);
     const railRef = useRef<HTMLDivElement | null>(null);
 
     useEffect(() => {
       setIsScrubbing(false);
       setHoverTime(null);
+      setHoveredBookmark(null);
     }, [trackKey]);
 
     const waveformBars = useMemo(() => {
@@ -320,6 +341,33 @@ const PlaybackSeekSection = React.memo<PlaybackSeekSectionProps>(
       : clampedLivePos;
     const progressPct =
       duration > 0 ? Math.min(100, Math.max(0, (displayedPos / duration) * 100)) : 0;
+
+    const activeTrackId = !isAudition ? currentTrack?.id ?? null : null;
+    const showAbLoopOverlay = Boolean(
+      hasTrack &&
+        duration > 0 &&
+        activeTrackId &&
+        abPassageLoop.mode !== 'off' &&
+        abPassageLoop.trackId === activeTrackId &&
+        abPassageLoop.pointASecs !== null,
+    );
+    const abPointAPct =
+      showAbLoopOverlay && abPassageLoop.pointASecs !== null
+        ? Math.min(100, Math.max(0, (abPassageLoop.pointASecs / duration) * 100))
+        : 0;
+    const abPointBPct =
+      showAbLoopOverlay &&
+      abPassageLoop.mode === 'looping' &&
+      abPassageLoop.pointBSecs !== null
+        ? Math.min(100, Math.max(abPointAPct, (abPassageLoop.pointBSecs / duration) * 100))
+        : abPointAPct;
+
+    const visibleBookmarks = useMemo(() => {
+      if (!hasTrack || duration <= 0 || !activeTrackId || currentTrackBookmarks.length === 0) {
+        return [];
+      }
+      return currentTrackBookmarks.filter((bm) => bm.trackId === activeTrackId);
+    }, [hasTrack, duration, activeTrackId, currentTrackBookmarks]);
 
     const computeTimeFromClientX = useCallback(
       (clientX: number): { time: number; pct: number } => {
@@ -377,7 +425,10 @@ const PlaybackSeekSection = React.memo<PlaybackSeekSectionProps>(
             setHoverTime(time);
             setHoverPercent(pct);
           }}
-          onMouseLeave={() => setHoverTime(null)}
+          onMouseLeave={() => {
+            setHoverTime(null);
+            setHoveredBookmark(null);
+          }}
           className={`group absolute inset-x-0 -top-[5px] h-[11px] flex items-center ${
             hasTrack && duration > 0 ? 'cursor-pointer' : 'cursor-default'
           }`}
@@ -423,14 +474,74 @@ const PlaybackSeekSection = React.memo<PlaybackSeekSectionProps>(
               </div>
             </div>
           )}
-          {hoverTime !== null && hasTrack && duration > 0 && (
+
+          {/* Subtle Amber A-B Passage Loop Overlay */}
+          {showAbLoopOverlay && (
+            abPassageLoop.mode === 'looping' ? (
+              <div
+                className="pointer-events-none absolute top-0 bottom-0 bg-[#D4A853]/20 border-x border-[#D4A853]/70 z-10"
+                style={{
+                  left: `${abPointAPct}%`,
+                  width: `${Math.max(0.4, abPointBPct - abPointAPct)}%`,
+                }}
+              />
+            ) : (
+              <div
+                className="pointer-events-none absolute top-0 bottom-0 w-[2px] -translate-x-1/2 bg-[#D4A853] z-10"
+                style={{ left: `${abPointAPct}%` }}
+              />
+            )
+          )}
+
+          {/* Crisp Amber Track Bookmark Pin Ticks */}
+          {visibleBookmarks.map((bm) => {
+            const bmPct = Math.min(99.6, Math.max(0.4, (bm.positionSecs / duration) * 100));
+            const tip = `${formatPreciseDuration(bm.positionSecs)} · ${bm.label || '书签'}`;
+            return (
+              <button
+                key={bm.id}
+                type="button"
+                title={tip}
+                aria-label={tip}
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                }}
+                onMouseEnter={() => setHoveredBookmark(bm)}
+                onMouseLeave={() =>
+                  setHoveredBookmark((prev) => (prev?.id === bm.id ? null : prev))
+                }
+                onClick={(e) => {
+                  e.stopPropagation();
+                  e.preventDefault();
+                  void seekPlayer(bm.positionSecs);
+                }}
+                className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-[3px] h-[11px] rounded-full bg-[#D4A853] hover:bg-[#F0C975] hover:shadow-[0_0_8px_rgba(212,168,83,0.85)] transition-all z-20 cursor-pointer after:content-[''] after:absolute after:-inset-x-1.5 after:-inset-y-1"
+                style={{ left: `${bmPct}%` }}
+              />
+            );
+          })}
+
+          {hoveredBookmark && hasTrack && duration > 0 ? (
             <div
-              className="pointer-events-none absolute -top-7 -translate-x-1/2 px-2 py-0.5 rounded bg-[#161920] border border-white/[0.12] text-[11px] font-mono tabular-nums text-[#ECEEF2] shadow-panel"
+              className="pointer-events-none absolute -top-7 -translate-x-1/2 px-2 py-0.5 rounded bg-[#161920] border border-[#D4A853]/40 text-[11px] font-mono tabular-nums text-[#ECEEF2] shadow-panel whitespace-nowrap z-30"
+              style={{
+                left: `${Math.min(
+                  94,
+                  Math.max(6, (hoveredBookmark.positionSecs / duration) * 100),
+                )}%`,
+              }}
+            >
+              {formatPreciseDuration(hoveredBookmark.positionSecs)} ·{' '}
+              {hoveredBookmark.label || '书签'}
+            </div>
+          ) : hoverTime !== null && hasTrack && duration > 0 ? (
+            <div
+              className="pointer-events-none absolute -top-7 -translate-x-1/2 px-2 py-0.5 rounded bg-[#161920] border border-white/[0.12] text-[11px] font-mono tabular-nums text-[#ECEEF2] shadow-panel z-30"
               style={{ left: `${Math.min(96, Math.max(4, hoverPercent))}%` }}
             >
               {formatDuration(hoverTime)}
             </div>
-          )}
+          ) : null}
         </div>
 
         {/* Tabular Playback Timestamps */}
@@ -529,6 +640,9 @@ export const PlayerBar: React.FC = () => {
   const setVolume = useAppStore((s) => s.setVolume);
   const setMuted = useAppStore((s) => s.setMuted);
   const cycleLoopMode = useAppStore((s) => s.cycleLoopMode);
+  const abPassageLoop = useAppStore((s) => s.abPassageLoop);
+  const cycleAbPassageLoop = useAppStore((s) => s.cycleAbPassageLoop);
+  const upsertTrackBookmark = useAppStore((s) => s.upsertTrackBookmark);
   const downloadCurrentCloudTrack = useAppStore((s) => s.downloadCurrentCloudTrack);
   const setBitPerfectMode = useAppStore((s) => s.setBitPerfectMode);
   const locateCurrentTrackAlbum = useAppStore((s) => s.locateCurrentTrackAlbum);
@@ -592,6 +706,42 @@ export const PlayerBar: React.FC = () => {
       (activeLocalTrack.id.startsWith('optical::') ||
         activeLocalTrack.albumId.startsWith('optical::')),
   );
+  const isLocalLibraryTrack = Boolean(
+    activeLocalTrack &&
+      !isOpticalTrack &&
+      !activeLocalTrack.id.startsWith('dap::'),
+  );
+  const canUseAbLoop = Boolean(activeLocalTrack?.id);
+  const activeAbLoopMode =
+    canUseAbLoop &&
+    activeLocalTrack &&
+    abPassageLoop.trackId === activeLocalTrack.id
+      ? abPassageLoop.mode
+      : 'off';
+  const abLoopTooltip = useMemo(() => {
+    if (!canUseAbLoop) return '乐段 A-B 循环（仅支持本地、播放器或光驱音轨）';
+    if (
+      activeAbLoopMode === 'looping' &&
+      abPassageLoop.pointASecs !== null &&
+      abPassageLoop.pointBSecs !== null
+    ) {
+      return `乐段 A-B 循环中：${formatPreciseDuration(abPassageLoop.pointASecs)} -> ${formatPreciseDuration(abPassageLoop.pointBSecs)}（点击关闭）`;
+    }
+    if (activeAbLoopMode === 'pointA' && abPassageLoop.pointASecs !== null) {
+      return `已设 A 点：${formatPreciseDuration(abPassageLoop.pointASecs)}（再次点击设定 B 点）`;
+    }
+    return '乐段 A-B 循环（点击设定 A 点）';
+  }, [canUseAbLoop, activeAbLoopMode, abPassageLoop.pointASecs, abPassageLoop.pointBSecs]);
+
+  const handleQuickAddBookmark = () => {
+    if (!isLocalLibraryTrack) return;
+    const state = useAppStore.getState();
+    const prog = state.playbackProgress;
+    const hasLive =
+      prog.positionSecs > 0 || prog.durationSecs > 0 || prog.isPlaying;
+    const livePos = hasLive ? prog.positionSecs : state.playback.positionSecs || 0;
+    void upsertTrackBookmark(livePos);
+  };
 
   // Build unified album cover lookup map for both local and portable player (dap::*) tracks
   const albumCoverLookup = useMemo(() => {
@@ -1260,12 +1410,12 @@ export const PlayerBar: React.FC = () => {
 
         {/* Center: Transport Controls + Isolated 250ms Seek Bar & Timestamps */}
         <div className="flex flex-col items-center justify-center gap-1 w-[26%] pt-[3px]">
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={() => void cycleLoopMode()}
               title={`循环模式：${loopLabel}`}
-              className={`p-1.5 rounded-lg transition-colors ${
+              className={`p-1.5 rounded-lg transition-colors shrink-0 ${
                 playback.loopMode !== 'list'
                   ? 'text-[#D4A853] bg-[#D4A853]/12'
                   : 'text-[#9BA1AE] hover:text-[#ECEEF2] hover:bg-white/[0.05]'
@@ -1279,7 +1429,7 @@ export const PlayerBar: React.FC = () => {
               onClick={() => void prevTrack()}
               disabled={!canSwitchTrack || isCloudLoading}
               title={hasCloudQueueNav ? '上一首云端单曲' : '上一曲'}
-              className="p-2 rounded-lg text-[#ECEEF2] hover:bg-white/[0.06] disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
+              className="p-2 rounded-lg text-[#ECEEF2] hover:bg-white/[0.06] disabled:opacity-35 disabled:cursor-not-allowed transition-colors shrink-0"
             >
               <SkipBack className="w-4 h-4 fill-current" />
             </button>
@@ -1295,7 +1445,7 @@ export const PlayerBar: React.FC = () => {
                     ? '暂停 (Space)'
                     : '播放 (Space)'
               }
-              className="w-9 h-9 rounded-full bg-[#D4A853] hover:bg-[#DFB968] text-[#111215] flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed transition-colors active:scale-95"
+              className="w-9 h-9 rounded-full bg-[#D4A853] hover:bg-[#DFB968] text-[#111215] flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed transition-colors active:scale-95 shrink-0"
             >
               {isBuffering ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
@@ -1311,10 +1461,40 @@ export const PlayerBar: React.FC = () => {
               onClick={() => void nextTrack()}
               disabled={!canSwitchTrack || isCloudLoading}
               title={hasCloudQueueNav ? '下一首云端单曲' : '下一曲'}
-              className="p-2 rounded-lg text-[#ECEEF2] hover:bg-white/[0.06] disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
+              className="p-2 rounded-lg text-[#ECEEF2] hover:bg-white/[0.06] disabled:opacity-35 disabled:cursor-not-allowed transition-colors shrink-0"
             >
               <SkipForward className="w-4 h-4 fill-current" />
             </button>
+
+            <button
+              type="button"
+              onClick={cycleAbPassageLoop}
+              disabled={!canUseAbLoop || isCloudLoading}
+              title={abLoopTooltip}
+              aria-label="乐段 A-B 循环"
+              aria-pressed={activeAbLoopMode !== 'off'}
+              className={`px-1.5 h-7 rounded-lg border text-[11px] font-mono font-medium tabular-nums inline-flex items-center justify-center transition-colors shrink-0 whitespace-nowrap disabled:opacity-35 disabled:cursor-not-allowed ${
+                activeAbLoopMode === 'looping'
+                  ? 'bg-[#D4A853]/18 text-[#D4A853] border-[#D4A853]/45 hover:bg-[#D4A853]/25'
+                  : activeAbLoopMode === 'pointA'
+                    ? 'bg-[#D4A853]/10 text-[#D4A853] border-[#D4A853]/30 hover:bg-[#D4A853]/18'
+                    : 'bg-transparent text-[#9BA1AE] hover:text-[#ECEEF2] hover:bg-white/[0.05] border-transparent'
+              }`}
+            >
+              {activeAbLoopMode === 'pointA' ? 'A·' : 'A-B'}
+            </button>
+
+            {isLocalLibraryTrack && (
+              <button
+                type="button"
+                onClick={handleQuickAddBookmark}
+                title="在当前位置添加书签"
+                aria-label="在当前位置添加书签"
+                className="p-1.5 rounded-lg text-[#9BA1AE] hover:text-[#D4A853] hover:bg-white/[0.05] transition-colors shrink-0"
+              >
+                <BookmarkPlus className="w-4 h-4" />
+              </button>
+            )}
           </div>
 
           <PlaybackSeekSection

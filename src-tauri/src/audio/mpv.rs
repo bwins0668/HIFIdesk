@@ -25,8 +25,8 @@ use crate::audio::idle_release::{
 use crate::audio::os_guard::{self, PlaybackSleepGuard, ProAudioThreadController};
 use crate::audio::queue_ops::{
     self, clear_played_before_active, deduplicate_queue_preserving_active,
-    promote_indices_play_next, remove_indices_batch, QueueBatchRemoveOutcome, QueueInsertOutcome,
-    QueueRemoveOutcome,
+    group_upcoming_by_clock_domain, promote_indices_play_next, remove_indices_batch,
+    QueueBatchRemoveOutcome, QueueInsertOutcome, QueueRemoveOutcome,
 };
 use crate::audio::ram_buffer::{self, RamTrackCache};
 use crate::audio::sacd_iso::{self, SacdLoopbackServer};
@@ -4143,6 +4143,36 @@ impl AudioService {
         };
 
         if cleared {
+            emit_state(&self.shared, &snapshot);
+            save_session_from_shared(&self.shared);
+            warm_ram_lookahead_for_next(&self.shared, cur_index);
+        }
+        stage_gapless_next_if_eligible(&self.shared, current_gen);
+        Ok(snapshot)
+    }
+
+    pub fn group_queue_by_clock_domain(&self) -> AppResult<PlaybackState> {
+        clear_gapless_lookahead(&self.shared);
+
+        let (changed, snapshot, current_gen, cur_index) = {
+            let mut st = self
+                .shared
+                .state
+                .lock()
+                .map_err(|_| AppError::Internal("Audio state lock poisoned".to_string()))?;
+            let (_switches_before, _switches_after, moved_slots) = {
+                let pb = &mut st.playback;
+                group_upcoming_by_clock_domain(&mut pb.queue, pb.queue_index)
+            };
+            (
+                moved_slots > 0,
+                st.playback.clone(),
+                self.shared.state_gen.load(Ordering::SeqCst),
+                st.playback.queue_index,
+            )
+        };
+
+        if changed {
             emit_state(&self.shared, &snapshot);
             save_session_from_shared(&self.shared);
             warm_ram_lookahead_for_next(&self.shared, cur_index);

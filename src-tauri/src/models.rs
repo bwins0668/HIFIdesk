@@ -1713,6 +1713,19 @@ pub struct JournalAlbumDrEntry {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct JournalTrackBookmarkEntry {
+    #[serde(default)]
+    pub track: JournalTrackEntry,
+    #[serde(default)]
+    pub position_secs: f64,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CollectionJournalBundle {
     #[serde(default)]
     pub format_version: u32,
@@ -1736,6 +1749,10 @@ pub struct CollectionJournalBundle {
     pub lyric_offsets: Vec<JournalLyricOffsetEntry>,
     #[serde(default)]
     pub album_dr_scores: Vec<JournalAlbumDrEntry>,
+    #[serde(default)]
+    pub album_drs: Vec<JournalAlbumEntry>,
+    #[serde(default)]
+    pub track_bookmarks: Vec<JournalTrackBookmarkEntry>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1757,6 +1774,8 @@ pub struct JournalMergeSummary {
     pub updated_lyric_offsets: u32,
     #[serde(default)]
     pub updated_album_dr_scores: u32,
+    #[serde(default)]
+    pub merged_track_bookmarks: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1950,9 +1969,110 @@ pub struct RemoteBookletFileItem {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteBookletCatalog {
+    #[serde(default)]
     pub ok: bool,
+    #[serde(default)]
     pub album_id: String,
+    #[serde(default)]
     pub album_title: String,
+    #[serde(default)]
     pub files: Vec<RemoteBookletFileItem>,
+    #[serde(default)]
+    pub booklets: Vec<RemoteBookletFileItem>,
+    #[serde(default)]
     pub rip_logs: Vec<crate::audio::media_assets::RipLogItem>,
+}
+
+// ============================================================================
+// v13.0 Shared DTOs (Edition Diff Laboratory & Track Reference Bookmarks)
+// ============================================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditionDiffRequest {
+    #[serde(default)]
+    pub track_a_id: Option<String>,
+    #[serde(default)]
+    pub file_a_path: Option<String>,
+    #[serde(default)]
+    pub label_a: Option<String>,
+    #[serde(default)]
+    pub track_b_id: Option<String>,
+    #[serde(default)]
+    pub file_b_path: Option<String>,
+    #[serde(default)]
+    pub label_b: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditionTrackMetrics {
+    pub track_id: Option<String>,
+    pub title: String,
+    pub artist: String,
+    pub album_title: String,
+    pub edition_label: String,
+    pub file_path: String,
+    pub format: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub duration_secs: f64,
+    pub container_bit_depth: u16,
+    pub effective_bit_depth: u16,
+    pub is_bit_padded: bool,
+    pub is_dsd: bool,
+    pub purity_verdict: String,
+    pub purity_label: String,
+    pub dynamic_range_dr: Option<u8>,
+    pub peak_dbfs: Option<f64>,
+    pub rms_dbfs: Option<f64>,
+    pub crest_factor_db: Option<f64>,
+    pub clipped_samples: u64,
+    pub spectrum_bins_dbfs: Vec<f64>,
+    pub aligned_bins_dbfs: Vec<f64>,
+    pub valid_bin_count: usize,
+    pub nyquist_hz: u32,
+    pub cutoff_freq_hz: Option<u32>,
+    pub audible_band_mean_dbfs: f64,
+    pub ultrasonic_band_mean_dbfs: Option<f64>,
+    pub spectrum_verdict: String,
+    pub spectrum_verdict_label: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditionDiffReport {
+    pub track_a: EditionTrackMetrics,
+    pub track_b: EditionTrackMetrics,
+    pub shared_max_freq_hz: u32,
+    pub dr_delta: Option<i16>,
+    pub rms_delta_db: Option<f64>,
+    pub peak_delta_db: Option<f64>,
+    pub ultrasonic_delta_db: Option<f64>,
+    pub clipped_delta: i64,
+    pub loudness_war_warning: bool,
+    pub fake_hires_warning: bool,
+    pub summary_verdict: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackBookmark {
+    pub id: String,
+    pub track_id: String,
+    pub position_secs: f64,
+    pub label: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackBookmarkUpsertRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub track_id: String,
+    pub position_secs: f64,
+    #[serde(default)]
+    pub label: Option<String>,
 }
