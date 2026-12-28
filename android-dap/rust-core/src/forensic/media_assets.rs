@@ -17,6 +17,7 @@ use lofty::picture::PictureType;
 use lofty::probe::Probe;
 use lofty::tag::{ItemKey, Tag, TagType};
 use md5::{Digest, Md5};
+use once_cell::sync::Lazy;
 use walkdir::WalkDir;
 
 pub use crate::models::{BookletImageItem, BookletPdfItem, LyricLine, RipLogEntry, TrackMediaAssets};
@@ -29,7 +30,22 @@ const MAX_DSF_ID3_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_EMBEDDED_BOOKLET_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_EMBEDDED_BOOKLET_IMAGES: usize = 24;
 const MAX_BOOKLET_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_LRCLIB_JSON_BYTES: usize = 2 * 1024 * 1024;
 const APPLEDOUBLE_MAGIC: [u8; 4] = [0x00, 0x05, 0x16, 0x07];
+
+static LRCLIB_HTTP_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .timeout(std::time::Duration::from_secs(4))
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(2)
+        .user_agent(format!(
+            "HiResDesk-AndroidDAP/{}",
+            crate::ecosystem::CURRENT_APP_VERSION
+        ))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+});
 
 const BOOKLET_SUBDIR_NAMES: &[&str] = &[
     "scans", "scan", "booklet", "booklets", "artwork", "covers", "cover", "images", "art",
@@ -1712,15 +1728,7 @@ pub async fn fetch_online_lyrics_lrclib(
     let clean_artist = clean_lyric_search_term(artist);
     let clean_album = album.map(clean_lyric_search_term).filter(|s| !s.is_empty());
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_millis(2_500))
-        .timeout(std::time::Duration::from_secs(4))
-        .user_agent(format!(
-            "HiResDesk-AndroidDAP/{}",
-            crate::ecosystem::CURRENT_APP_VERSION
-        ))
-        .build()
-        .ok()?;
+    let client = &*LRCLIB_HTTP_CLIENT;
 
     let target_title_norm = normalize_lyric_token(&clean_title);
     let target_artist_norm = normalize_lyric_token(&clean_artist);
@@ -1745,19 +1753,27 @@ pub async fn fetch_online_lyrics_lrclib(
                 .await
             {
                 if resp.status().is_success() {
-                    if let Ok(rec) = resp.json::<LrclibRecord>().await {
-                        if let Some((_, text)) = score_lrclib_candidate(
-                            &rec,
-                            &target_title_norm,
-                            &target_artist_norm,
-                            duration_secs,
-                        ) {
-                            if rec
-                                .synced_lyrics
-                                .as_deref()
-                                .is_some_and(|s| !s.trim().is_empty())
-                            {
-                                return Some(text);
+                    if let Ok(raw) = crate::read_http_bytes_bounded(
+                        resp,
+                        MAX_LRCLIB_JSON_BYTES,
+                        "LRCLIB 歌词 JSON",
+                    )
+                    .await
+                    {
+                        if let Ok(rec) = serde_json::from_slice::<LrclibRecord>(&raw) {
+                            if let Some((_, text)) = score_lrclib_candidate(
+                                &rec,
+                                &target_title_norm,
+                                &target_artist_norm,
+                                duration_secs,
+                            ) {
+                                if rec
+                                    .synced_lyrics
+                                    .as_deref()
+                                    .is_some_and(|s| !s.trim().is_empty())
+                                {
+                                    return Some(text);
+                                }
                             }
                         }
                     }
@@ -1777,20 +1793,28 @@ pub async fn fetch_online_lyrics_lrclib(
             .await
         {
             if resp.status().is_success() {
-                if let Ok(records) = resp.json::<Vec<LrclibRecord>>().await {
-                    let best = records
-                        .iter()
-                        .filter_map(|r| {
-                            score_lrclib_candidate(
-                                r,
-                                &target_title_norm,
-                                &target_artist_norm,
-                                duration_secs,
-                            )
-                        })
-                        .max_by_key(|(score, _)| *score);
-                    if let Some((_, text)) = best {
-                        return Some(text);
+                if let Ok(raw) = crate::read_http_bytes_bounded(
+                    resp,
+                    MAX_LRCLIB_JSON_BYTES,
+                    "LRCLIB 歌词检索 JSON",
+                )
+                .await
+                {
+                    if let Ok(records) = serde_json::from_slice::<Vec<LrclibRecord>>(&raw) {
+                        let best = records
+                            .iter()
+                            .filter_map(|r| {
+                                score_lrclib_candidate(
+                                    r,
+                                    &target_title_norm,
+                                    &target_artist_norm,
+                                    duration_secs,
+                                )
+                            })
+                            .max_by_key(|(score, _)| *score);
+                        if let Some((_, text)) = best {
+                            return Some(text);
+                        }
                     }
                 }
             }
@@ -2720,13 +2744,17 @@ fn dir_size_and_latest_mtime(dir: &Path) -> (u64, SystemTime) {
         .unwrap_or(UNIX_EPOCH);
 
     for entry in WalkDir::new(dir).follow_links(false).into_iter().flatten() {
+        let ft = entry.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
         if let Ok(meta) = entry.metadata() {
             if let Ok(mtime) = meta.modified() {
                 if mtime > latest_mtime {
                     latest_mtime = mtime;
                 }
             }
-            if meta.is_file() {
+            if ft.is_file() {
                 total_bytes = total_bytes.saturating_add(meta.len());
             }
         }

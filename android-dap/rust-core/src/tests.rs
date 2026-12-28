@@ -3483,8 +3483,8 @@ fn v4_enriched_albums_owned_digests_filtered_play_and_semver_updater() {
     assert!(q_ids.contains(&"tr-v4-wav-2".to_string()));
     core.audio.stop();
 
-    // 4. `updater` full 3-part SemVer "3.0.0" .. "16.0.0" formatting & CURRENT_APP_VERSION
-    assert_eq!(CURRENT_APP_VERSION, "16.0.0");
+    // 4. `updater` full 3-part SemVer "3.0.0" .. "17.0.0" formatting & CURRENT_APP_VERSION
+    assert_eq!(CURRENT_APP_VERSION, "17.0.0");
     assert_eq!(format_display_version("3.0.0"), "3.0.0");
     assert_eq!(format_display_version("v3.0"), "3.0.0");
     assert_eq!(format_display_version("dap-v3.0.0"), "3.0.0");
@@ -5742,17 +5742,17 @@ fn v7_static_redline_gate_across_android_dap() {
         "rust-core/Cargo.toml must remain locked at exactly 47 lines"
     );
 
-    // 2. `CURRENT_APP_VERSION == "16.0.0"` & `app/build.gradle.kts` `versionCode == 22` + `versionName == "16.0.0"`
-    assert_eq!(crate::ecosystem::CURRENT_APP_VERSION, "16.0.0");
+    // 2. `CURRENT_APP_VERSION == "17.0.0"` & `app/build.gradle.kts` `versionCode == 23` + `versionName == "17.0.0"`
+    assert_eq!(crate::ecosystem::CURRENT_APP_VERSION, "17.0.0");
     let gradle_kts =
         fs::read_to_string(android_dap_root.join("app").join("build.gradle.kts")).unwrap();
     assert!(
-        gradle_kts.contains("versionCode = 22"),
-        "app/build.gradle.kts must set versionCode = 22"
+        gradle_kts.contains("versionCode = 23"),
+        "app/build.gradle.kts must set versionCode = 23"
     );
     assert!(
-        gradle_kts.contains("versionName = \"16.0.0\""),
-        "app/build.gradle.kts must set versionName = \"16.0.0\""
+        gradle_kts.contains("versionName = \"17.0.0\""),
+        "app/build.gradle.kts must set versionName = \"17.0.0\""
     );
 
     // Helper: strip `//` line comments and `/* ... */` block comments before token scanning
@@ -10576,4 +10576,273 @@ fn v16_hidden_bugs_uac_mute_atomic_lrc_and_js_unescape() {
     let parsed_rules: crate::site::SiteRules =
         serde_json::from_str(crate::site::DEFAULT_SITE_RULES_JSON).unwrap();
     assert!(!parsed_rules.base_url.is_empty());
+}
+
+#[test]
+fn v17_scanner_2000_dir_parallel_determinism_and_hot_rescan_benchmark() {
+    use crate::audio::scanner::LibraryService;
+    use crate::db::Database;
+
+    let tmp = tempdir().unwrap();
+    let db = Database::open(&tmp.path().join("v17_scan2k.db")).unwrap();
+    let root = tmp.path().join("MusicRoot");
+    fs::create_dir_all(&root).unwrap();
+
+    // Build 40 artist directories x 50 albums = 2,000 album directories, each with 1 WAV + 2 ignored
+    // sidecars (.lrc & .log = 4,000 ignored files that incur 0 FUSE metadata stat calls).
+    let wav_bytes = {
+        let sample_wav = tmp.path().join("_template.wav");
+        write_synthetic_wav_16bit_44k1(&sample_wav, 441);
+        fs::read(&sample_wav).unwrap()
+    };
+    for artist_idx in 0..40 {
+        let artist_dir = root.join(format!("Artist_{artist_idx:02}"));
+        fs::create_dir_all(&artist_dir).unwrap();
+        for album_idx in 0..50 {
+            let alb_dir = artist_dir.join(format!("Album_{artist_idx:02}_{album_idx:02}"));
+            fs::create_dir_all(&alb_dir).unwrap();
+            fs::write(alb_dir.join("01 Track.wav"), &wav_bytes).unwrap();
+            fs::write(alb_dir.join("01 Track.lrc"), b"[00:00.00]Lyrics\n").unwrap();
+            fs::write(alb_dir.join("rip.log"), b"EAC extraction log\n").unwrap();
+        }
+    }
+
+    let scanner = LibraryService::new(db.clone());
+    let cold_start = std::time::Instant::now();
+    let cold_summary = scanner.scan_roots(&[root.clone()]).unwrap();
+    let cold_ms = cold_start.elapsed().as_millis();
+    assert_eq!(cold_summary.albums_count, 2000);
+    assert_eq!(cold_summary.tracks_count, 2000);
+
+    let cold_albums = db.list_local_albums(None, None, false).unwrap();
+    let mut cold_keys: Vec<(String, String, String)> = cold_albums
+        .iter()
+        .map(|a| (a.id.clone(), a.folder_path.clone(), a.title.clone()))
+        .collect();
+    cold_keys.sort();
+    assert_eq!(cold_keys.len(), 2000);
+
+    // 0-change hot incremental rescan must match 100% deterministically across 3 parallel workers
+    let hot_start = std::time::Instant::now();
+    let hot_summary = scanner.scan_roots(&[root.clone()]).unwrap();
+    let hot_ms = hot_start.elapsed().as_millis();
+    assert_eq!(hot_summary.albums_count, 2000);
+    assert_eq!(hot_summary.tracks_count, 2000);
+
+    let hot_albums = db.list_local_albums(None, None, false).unwrap();
+    let mut hot_keys: Vec<(String, String, String)> = hot_albums
+        .iter()
+        .map(|a| (a.id.clone(), a.folder_path.clone(), a.title.clone()))
+        .collect();
+    hot_keys.sort();
+    assert_eq!(
+        cold_keys, hot_keys,
+        "Parallel 3-worker subtree merge must yield 100% identical album IDs and paths"
+    );
+    eprintln!("[v17_bench] 2,000-dir cold={cold_ms}ms, hot_0change={hot_ms}ms");
+}
+
+#[test]
+fn v17_http_streaming_byte_cap_rejects_oversized_chunked_body_and_reuses_lazy_clients() {
+    use crate::artwork::{ArtworkService, MAX_COVER_SEARCH_JSON_BYTES};
+    use crate::db::Database;
+    use crate::ecosystem::updater::{
+        UpdaterService, CURRENT_APP_VERSION, MAX_APK_DOWNLOAD_BYTES, MAX_GITHUB_RELEASE_JSON_BYTES,
+    };
+    use crate::forensic::media_assets::MAX_LRCLIB_JSON_BYTES;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    assert_eq!(CURRENT_APP_VERSION, "17.0.0");
+    assert_eq!(MAX_GITHUB_RELEASE_JSON_BYTES, 4 * 1024 * 1024);
+    assert_eq!(MAX_COVER_SEARCH_JSON_BYTES, 4 * 1024 * 1024);
+    assert_eq!(MAX_LRCLIB_JSON_BYTES, 2 * 1024 * 1024);
+    assert_eq!(MAX_APK_DOWNLOAD_BYTES, 256 * 1024 * 1024);
+
+    let tmp = tempdir().unwrap();
+    let db = Database::open(&tmp.path().join("v17_http.db")).unwrap();
+    let _art = ArtworkService::new(db).unwrap();
+    let _upd = UpdaterService::new(
+        tmp.path().to_path_buf(),
+        Arc::new(crate::models::NoopEventSink),
+        None,
+    )
+    .unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let chunks = if idx == 0 { 16 } else { 2 }; // 128 KiB vs 16 KiB
+                let payload = vec![b'A'; 8192];
+                for _ in 0..chunks {
+                    let _ = sock.write_all(b"2000\r\n").await;
+                    if sock.write_all(&payload).await.is_err() {
+                        break;
+                    }
+                    let _ = sock.write_all(b"\r\n").await;
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        // 1) Oversized chunked response (128 KiB, NO Content-Length) must be aborted at 32 KiB cap
+        let resp_big = client
+            .get(format!("http://{addr}/big"))
+            .send()
+            .await
+            .unwrap();
+        let err = crate::read_http_bytes_bounded(resp_big, 32 * 1024, "test_big")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("超过上限"),
+            "expected cap error, got: {err}"
+        );
+
+        // 2) Within-cap chunked response (16 KiB <= 32 KiB) must succeed completely
+        let resp_ok = client
+            .get(format!("http://{addr}/ok"))
+            .send()
+            .await
+            .unwrap();
+        let bytes = crate::read_http_bytes_bounded(resp_ok, 32 * 1024, "test_ok")
+            .await
+            .unwrap();
+        assert_eq!(bytes.len(), 16 * 1024);
+
+        let _ = server.await;
+    });
+}
+
+#[test]
+fn v17_dff_remux_error_path_cleans_up_part_files_and_dedup_isolates_shared_folder() {
+    use crate::audio::dff_to_dsf::{convert_dff_to_dsf, DffRemuxControl};
+    use crate::audio::full_dedup::build_cleanup_size_index;
+    use crate::db::Database;
+    use crate::models::{LocalAlbum, LocalTrack};
+
+    let tmp = tempdir().unwrap();
+
+    // 1. Force a post-write commit failure in `convert_dff_to_dsf` (final output path is an
+    // existing non-empty directory so `fs::rename(part_dsf, final_dsf)` fails AFTER writing and
+    // verifying `.dsf.part`), proving `PartFileCleanupGuard` unconditionally deletes `.dsf.part`.
+    let dff_path = tmp.path().join("01 RemuxErr.dff");
+    let out_dir = tmp.path().join("dsf_out");
+    let blocking_dir = out_dir.join("01 RemuxErr.dsf");
+    fs::create_dir_all(&blocking_dir).unwrap();
+    fs::write(blocking_dir.join("sentinel.txt"), b"keep").unwrap();
+    {
+        let mut dff = Vec::new();
+        let mut prop = Vec::new();
+        prop.extend_from_slice(b"SND ");
+        prop.extend_from_slice(b"FS  ");
+        prop.extend_from_slice(&4u64.to_be_bytes());
+        prop.extend_from_slice(&2_822_400u32.to_be_bytes());
+        prop.extend_from_slice(b"CHNL");
+        prop.extend_from_slice(&10u64.to_be_bytes());
+        prop.extend_from_slice(&2u16.to_be_bytes());
+        prop.extend_from_slice(b"SLFTSRGT");
+        prop.extend_from_slice(b"CMPR");
+        prop.extend_from_slice(&6u64.to_be_bytes());
+        prop.extend_from_slice(b"DSD \x01 ");
+
+        let dsd_bytes: u64 = 1024;
+        let frm8_payload_size: u64 =
+            4 + (12 + prop.len() as u64) + (12 + dsd_bytes);
+        dff.extend_from_slice(b"FRM8");
+        dff.extend_from_slice(&frm8_payload_size.to_be_bytes());
+        dff.extend_from_slice(b"DSD ");
+        dff.extend_from_slice(b"PROP");
+        dff.extend_from_slice(&(prop.len() as u64).to_be_bytes());
+        dff.extend_from_slice(&prop);
+        dff.extend_from_slice(b"DSD ");
+        dff.extend_from_slice(&dsd_bytes.to_be_bytes());
+        dff.extend_from_slice(&[0x69u8; 1024]);
+        fs::write(&dff_path, &dff).unwrap();
+    }
+
+    let ctrl = DffRemuxControl::new();
+    let res = convert_dff_to_dsf(&dff_path, Some(&out_dir), &ctrl, |_| {});
+    assert!(
+        res.is_err(),
+        "DFF remux must return Err when final destination is a non-empty directory"
+    );
+    let remaining_parts: Vec<_> = fs::read_dir(&out_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".part"))
+        .collect();
+    assert!(
+        remaining_parts.is_empty(),
+        "PartFileCleanupGuard must delete .dsf.part on error, found: {remaining_parts:?}"
+    );
+
+    // 2. Bug 5.5: build_cleanup_size_index on shared folder skips surviving sibling albums
+    let db = Database::open(&tmp.path().join("v17_dedup.db")).unwrap();
+    let shared_dir = tmp.path().join("SharedBox");
+    fs::create_dir_all(&shared_dir).unwrap();
+    let f1 = shared_dir.join("del_a.wav");
+    let f2 = shared_dir.join("del_b.wav");
+    let f_keep = shared_dir.join("keep_c.wav");
+    write_synthetic_wav_16bit_44k1(&f1, 441);
+    write_synthetic_wav_16bit_44k1(&f2, 441);
+    write_synthetic_wav_16bit_44k1(&f_keep, 882);
+
+    let folder_str = shared_dir.to_string_lossy().into_owned();
+    for (aid, tid, fpath) in [
+        ("alb-del-1", "trk-del-1", &f1),
+        ("alb-del-2", "trk-del-2", &f2),
+        ("alb-keep-3", "trk-keep-3", &f_keep),
+    ] {
+        let alb = LocalAlbum {
+            id: aid.to_string(),
+            title: aid.to_string(),
+            artist: "Artist".to_string(),
+            folder_path: folder_str.clone(),
+            track_count: 1,
+            format_badge: "WAV".to_string(),
+            sample_rate: 44_100,
+            bit_depth: 16,
+            ..Default::default()
+        };
+        let trk = LocalTrack {
+            id: tid.to_string(),
+            album_id: aid.to_string(),
+            title: tid.to_string(),
+            artist: "Artist".to_string(),
+            file_path: fpath.to_string_lossy().into_owned(),
+            format: "WAV".to_string(),
+            sample_rate: 44_100,
+            bit_depth: 16,
+            channels: 2,
+            ..Default::default()
+        };
+        db.upsert_local_album(&alb).unwrap();
+        db.replace_album_tracks(&alb.id, &[trk]).unwrap();
+    }
+
+    let size_idx = build_cleanup_size_index(
+        &db,
+        &["alb-del-1".to_string(), "alb-del-2".to_string()],
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        size_idx.len(),
+        2,
+        "shared folder with surviving sibling must index ONLY the 2 deleted tracks, not keep_c.wav"
+    );
 }

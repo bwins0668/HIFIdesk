@@ -1109,7 +1109,7 @@ fn index_file_size(index: &mut HashMap<String, u64>, path: &Path) {
 }
 
 /// Snapshot `path_key -> bytes` for every physical file a cleanup may remove.
-fn build_cleanup_size_index(
+pub(crate) fn build_cleanup_size_index(
     db: &Database,
     delete_ids: &[String],
     tracks_mode: bool,
@@ -1123,6 +1123,8 @@ fn build_cleanup_size_index(
             }
         }
     } else {
+        let delete_set: HashSet<&str> = delete_ids.iter().map(String::as_str).collect();
+        let mut visited_dirs: HashSet<String> = HashSet::new();
         for aid in delete_ids {
             let Some(album) = db.get_local_album(aid)? else {
                 continue;
@@ -1130,17 +1132,45 @@ fn build_cleanup_size_index(
             for t in db.get_album_tracks(aid)? {
                 index_cleanup_track_files(&mut index, &t);
             }
-            let dir = Path::new(&album.folder_path);
-            if !album.folder_path.trim().is_empty() && dir.is_dir() {
-                for entry in WalkDir::new(dir)
-                    .max_depth(4)
-                    .follow_links(false)
-                    .into_iter()
-                    .flatten()
-                {
-                    if entry.file_type().is_file() {
-                        index_file_size(&mut index, entry.path());
-                    }
+            let dir_raw = album.folder_path.trim();
+            if dir_raw.is_empty() {
+                continue;
+            }
+            let dir_key = fast_lexical_path_key(dir_raw);
+            if dir_key.is_empty() || !visited_dirs.insert(dir_key) {
+                continue;
+            }
+            let dir = Path::new(dir_raw);
+            if !dir.is_dir() || crate::audio::scanner::is_shared_or_singles_dir(dir) {
+                continue;
+            }
+            let has_surviving_sibling = db
+                .list_local_albums_by_folder(&album.folder_path)
+                .map(|siblings| {
+                    siblings
+                        .iter()
+                        .any(|s| !delete_set.contains(s.id.as_str()))
+                })
+                .unwrap_or(false);
+            if has_surviving_sibling {
+                continue;
+            }
+            for entry in WalkDir::new(dir)
+                .max_depth(4)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+            {
+                let ft = entry.file_type();
+                if ft.is_symlink() || !ft.is_file() {
+                    continue;
+                }
+                let key = fast_lexical_path_key(&entry.path().to_string_lossy());
+                if key.is_empty() || index.contains_key(&key) {
+                    continue;
+                }
+                if let Ok(md) = entry.metadata() {
+                    index.insert(key, md.len());
                 }
             }
         }

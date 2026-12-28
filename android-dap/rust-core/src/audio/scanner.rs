@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use chrono::Utc;
@@ -82,6 +82,253 @@ const MAX_VALID_COVER_BYTES: usize = 15 * 1024 * 1024;
 /// automatically split mixed/singles folders, isolate per-track embedded/sidecar covers,
 /// and re-group multi-disc albums while reusing `local_file_probe_cache`.
 const SCANNER_RULE_EPOCH_NANOS_XOR: i64 = 0x6001_0007;
+
+#[derive(Default)]
+struct RawDirEntry {
+    cue_files: Vec<PathBuf>,
+    audio_files: Vec<PathBuf>,
+    sacd_iso_files: Vec<PathBuf>,
+    /// Deferred `(path, size_bytes, mtime_secs)` signatures materialized into
+    /// `discovered_file_sigs` ONLY when a directory misses `scan_dir_cache`.
+    file_sigs: Vec<(PathBuf, u64, i64)>,
+    dir_mtime_secs: i64,
+    dir_mtime_nanos: i64,
+    file_count: i64,
+    total_bytes: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanFileClass {
+    Cue,
+    Iso,
+    SupportedAudio,
+    CoverImage,
+    Ignored,
+}
+
+/// Zero-syscall extension classifier run BEFORE `entry.metadata()` so non-media sidecars
+/// (`.lrc`, `.log`, `.txt`, `.pdf`, `.m3u8`, etc.) incur `0` FUSE `stat()` calls.
+#[inline]
+fn classify_scan_file_path(path: &Path) -> ScanFileClass {
+    if is_cue_file(path) {
+        ScanFileClass::Cue
+    } else if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("iso"))
+    {
+        ScanFileClass::Iso
+    } else if is_supported_audio_file(path) {
+        ScanFileClass::SupportedAudio
+    } else if is_cover_image_ext(path) {
+        ScanFileClass::CoverImage
+    } else {
+        ScanFileClass::Ignored
+    }
+}
+
+fn record_classified_file_into_dir(
+    dir_map: &mut BTreeMap<PathBuf, RawDirEntry>,
+    parent: &Path,
+    file_path: PathBuf,
+    class: ScanFileClass,
+    md_opt: Option<std::fs::Metadata>,
+) -> bool {
+    let f_len = md_opt.as_ref().map(|m| m.len()).unwrap_or(0);
+    let f_mtime = md_opt
+        .as_ref()
+        .and_then(metadata_mtime_pair)
+        .unwrap_or((0, 0));
+
+    match class {
+        ScanFileClass::Cue => {
+            if may_have_appledouble_header(&file_path, Some(f_len))
+                && has_appledouble_magic(&file_path)
+            {
+                return false;
+            }
+            let d = if let Some(existing) = dir_map.get_mut(parent) {
+                existing
+            } else {
+                dir_map.entry(parent.to_path_buf()).or_default()
+            };
+            d.cue_files.push(file_path);
+            d.file_count = d.file_count.saturating_add(1);
+            d.total_bytes = d.total_bytes.saturating_add(f_len as i64);
+            update_max_mtime(
+                &mut d.dir_mtime_secs,
+                &mut d.dir_mtime_nanos,
+                f_mtime.0,
+                f_mtime.1,
+            );
+            true
+        }
+        ScanFileClass::Iso => {
+            if !is_sacd_iso_file(&file_path) {
+                return false;
+            }
+            let d = if let Some(existing) = dir_map.get_mut(parent) {
+                existing
+            } else {
+                dir_map.entry(parent.to_path_buf()).or_default()
+            };
+            d.file_sigs.push((file_path.clone(), f_len, f_mtime.0));
+            d.sacd_iso_files.push(file_path);
+            d.file_count = d.file_count.saturating_add(1);
+            d.total_bytes = d.total_bytes.saturating_add(f_len as i64);
+            update_max_mtime(
+                &mut d.dir_mtime_secs,
+                &mut d.dir_mtime_nanos,
+                f_mtime.0,
+                f_mtime.1,
+            );
+            true
+        }
+        ScanFileClass::SupportedAudio => {
+            if may_have_appledouble_header(&file_path, Some(f_len))
+                && has_appledouble_magic(&file_path)
+            {
+                return false;
+            }
+            let d = if let Some(existing) = dir_map.get_mut(parent) {
+                existing
+            } else {
+                dir_map.entry(parent.to_path_buf()).or_default()
+            };
+            d.file_sigs.push((file_path.clone(), f_len, f_mtime.0));
+            d.audio_files.push(file_path);
+            d.file_count = d.file_count.saturating_add(1);
+            d.total_bytes = d.total_bytes.saturating_add(f_len as i64);
+            update_max_mtime(
+                &mut d.dir_mtime_secs,
+                &mut d.dir_mtime_nanos,
+                f_mtime.0,
+                f_mtime.1,
+            );
+            true
+        }
+        ScanFileClass::CoverImage => {
+            // Fold cover images into dir fingerprint so adding/replacing cover.jpg invalidates scan_dir_cache.
+            let d = if let Some(existing) = dir_map.get_mut(parent) {
+                existing
+            } else {
+                dir_map.entry(parent.to_path_buf()).or_default()
+            };
+            d.file_count = d.file_count.saturating_add(1);
+            d.total_bytes = d.total_bytes.saturating_add(f_len as i64);
+            update_max_mtime(
+                &mut d.dir_mtime_secs,
+                &mut d.dir_mtime_nanos,
+                f_mtime.0,
+                f_mtime.1,
+            );
+            false
+        }
+        ScanFileClass::Ignored => false,
+    }
+}
+
+fn walk_subtree_into_map<F>(
+    subtree_root: &Path,
+    cancel_flag: Option<&AtomicBool>,
+    dir_map: &mut BTreeMap<PathBuf, RawDirEntry>,
+    on_media_file: &mut F,
+) -> (u32, bool)
+where
+    F: FnMut(&Path, usize),
+{
+    let mut discovered: u32 = 0;
+
+    for entry in WalkDir::new(subtree_root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            let ft = e.file_type();
+            if ft.is_symlink() {
+                return false;
+            }
+            let Some(name) = e.file_name().to_str() else {
+                return true;
+            };
+            if ft.is_dir() {
+                !is_junk_directory_name(name)
+            } else {
+                if is_sweepable_orphan_temp_filename(name) {
+                    let _ = sweep_stale_orphan_temp_file(e.path(), 600);
+                    return false;
+                }
+                !is_junk_filename(name) && !is_temp_partial_filename(name)
+            }
+        })
+        .flatten()
+    {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return (discovered, true);
+        }
+        let ft = entry.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            if let Ok(md) = entry.metadata() {
+                if let Some((ms, mn)) = metadata_mtime_pair(&md) {
+                    let d = if let Some(existing) = dir_map.get_mut(path) {
+                        existing
+                    } else {
+                        dir_map.entry(path.to_path_buf()).or_default()
+                    };
+                    update_max_mtime(&mut d.dir_mtime_secs, &mut d.dir_mtime_nanos, ms, mn);
+                }
+            }
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
+        let class = classify_scan_file_path(path);
+        if class == ScanFileClass::Ignored {
+            continue;
+        }
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        let md_opt = entry.metadata().ok();
+        if record_classified_file_into_dir(dir_map, parent, path.to_path_buf(), class, md_opt) {
+            discovered = discovered.saturating_add(1);
+            on_media_file(parent, dir_map.len());
+        }
+    }
+
+    (discovered, false)
+}
+
+fn merge_raw_dir_maps(
+    dst: &mut BTreeMap<PathBuf, RawDirEntry>,
+    src: BTreeMap<PathBuf, RawDirEntry>,
+) {
+    for (dir_path, mut entry) in src {
+        if let Some(existing) = dst.get_mut(&dir_path) {
+            existing.cue_files.append(&mut entry.cue_files);
+            existing.audio_files.append(&mut entry.audio_files);
+            existing.sacd_iso_files.append(&mut entry.sacd_iso_files);
+            existing.file_sigs.append(&mut entry.file_sigs);
+            existing.file_count = existing.file_count.saturating_add(entry.file_count);
+            existing.total_bytes = existing.total_bytes.saturating_add(entry.total_bytes);
+            update_max_mtime(
+                &mut existing.dir_mtime_secs,
+                &mut existing.dir_mtime_nanos,
+                entry.dir_mtime_secs,
+                entry.dir_mtime_nanos,
+            );
+        } else {
+            dst.insert(dir_path, entry);
+        }
+    }
+}
 
 /// macOS AppleDouble resource fork magic (`00 05 16 07`).
 pub const APPLEDOUBLE_MAGIC: [u8; 4] = [0x00, 0x05, 0x16, 0x07];
@@ -2121,191 +2368,298 @@ impl LibraryService {
             });
         }
 
-        #[derive(Default)]
-        struct RawDirEntry {
-            cue_files: Vec<PathBuf>,
-            audio_files: Vec<PathBuf>,
-            sacd_iso_files: Vec<PathBuf>,
-            /// Deferred `(path, size_bytes, mtime_secs)` signatures materialized into
-            /// `discovered_file_sigs` ONLY when a directory misses `scan_dir_cache`.
-            file_sigs: Vec<(PathBuf, u64, i64)>,
-            dir_mtime_secs: i64,
-            dir_mtime_nanos: i64,
-            file_count: i64,
-            total_bytes: i64,
-        }
-
         let mut raw_dirs: BTreeMap<PathBuf, RawDirEntry> = BTreeMap::new();
         let mut discovered_file_sigs: HashMap<String, (u64, i64)> = HashMap::new();
         let mut discovered_files: u32 = 0;
         let mut last_discover_emit = Instant::now() - Duration::from_millis(200);
         let mut cancelled = false;
 
+        let cancel_opt = if emit_events {
+            Some(self.cancel_flag.as_ref())
+        } else {
+            None
+        };
+
         'discover: for root in roots {
             if emit_events && self.cancel_flag.load(Ordering::Relaxed) {
                 cancelled = true;
                 break 'discover;
             }
-            if !root.exists() {
+            let Ok(root_md) = fs::symlink_metadata(root) else {
+                continue;
+            };
+            let root_ft = root_md.file_type();
+            if root_ft.is_symlink() {
                 continue;
             }
-            for entry in WalkDir::new(root)
-                .follow_links(false)
-                .into_iter()
-                .filter_entry(|e| {
-                    if e.depth() == 0 {
-                        return true;
+            if root_ft.is_file() {
+                if let Some(name) = root.file_name().and_then(|n| n.to_str()) {
+                    if is_junk_filename(name) || is_temp_partial_filename(name) {
+                        continue;
                     }
-                    let Some(name) = e.file_name().to_str() else {
-                        return true;
-                    };
-                    if e.file_type().is_dir() {
-                        !is_junk_directory_name(name)
-                    } else {
-                        if is_sweepable_orphan_temp_filename(name) {
-                            let _ = sweep_stale_orphan_temp_file(e.path(), 600);
-                            return false;
+                }
+                let class = classify_scan_file_path(root);
+                if class != ScanFileClass::Ignored {
+                    if let Some(parent) = root.parent() {
+                        if record_classified_file_into_dir(
+                            &mut raw_dirs,
+                            parent,
+                            root.clone(),
+                            class,
+                            Some(root_md),
+                        ) {
+                            discovered_files = discovered_files.saturating_add(1);
                         }
-                        !is_junk_filename(name) && !is_temp_partial_filename(name)
                     }
-                })
-                .flatten()
-            {
+                }
+                continue;
+            }
+            if !root_ft.is_dir() {
+                continue;
+            }
+
+            // Seed root directory mtime before partitioning immediate children.
+            if let Some((ms, mn)) = metadata_mtime_pair(&root_md) {
+                let d = raw_dirs.entry(root.clone()).or_default();
+                update_max_mtime(&mut d.dir_mtime_secs, &mut d.dir_mtime_nanos, ms, mn);
+            }
+
+            let mut top_subdirs: Vec<PathBuf> = Vec::new();
+            let Ok(root_entries) = fs::read_dir(root) else {
+                continue;
+            };
+            for child_res in root_entries {
                 if emit_events && self.cancel_flag.load(Ordering::Relaxed) {
                     cancelled = true;
                     break 'discover;
                 }
-                let path = entry.path();
-                if path.is_dir() {
-                    if let Ok(md) = entry.metadata() {
-                        if let Some((ms, mn)) = metadata_mtime_pair(&md) {
-                            let d = if let Some(existing) = raw_dirs.get_mut(path) {
-                                existing
-                            } else {
-                                raw_dirs.entry(path.to_path_buf()).or_default()
-                            };
-                            update_max_mtime(&mut d.dir_mtime_secs, &mut d.dir_mtime_nanos, ms, mn);
-                        }
-                    }
-                    continue;
-                }
-                if !path.is_file() {
-                    continue;
-                }
-                let Some(parent) = path.parent() else {
+                let Ok(child_ent) = child_res else {
                     continue;
                 };
-                let md_opt = entry.metadata().ok();
-                let f_len = md_opt.as_ref().map(|m| m.len()).unwrap_or(0);
-                let f_mtime = md_opt
-                    .as_ref()
-                    .and_then(metadata_mtime_pair)
-                    .unwrap_or((0, 0));
+                let Ok(ft) = child_ent.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let child_path = child_ent.path();
+                if let Some(name) = child_ent.file_name().to_str() {
+                    if ft.is_dir() {
+                        if is_junk_directory_name(name) {
+                            continue;
+                        }
+                    } else {
+                        if is_sweepable_orphan_temp_filename(name) {
+                            let _ = sweep_stale_orphan_temp_file(&child_path, 600);
+                            continue;
+                        }
+                        if is_junk_filename(name) || is_temp_partial_filename(name) {
+                            continue;
+                        }
+                    }
+                }
 
-                if is_cue_file(path) {
-                    if may_have_appledouble_header(path, Some(f_len)) && has_appledouble_magic(path)
-                    {
+                if ft.is_dir() {
+                    top_subdirs.push(child_path);
+                } else if ft.is_file() {
+                    let class = classify_scan_file_path(&child_path);
+                    if class == ScanFileClass::Ignored {
                         continue;
                     }
-                    let d = if let Some(existing) = raw_dirs.get_mut(parent) {
-                        existing
-                    } else {
-                        raw_dirs.entry(parent.to_path_buf()).or_default()
-                    };
-                    d.cue_files.push(path.to_path_buf());
-                    d.file_count = d.file_count.saturating_add(1);
-                    d.total_bytes = d.total_bytes.saturating_add(f_len as i64);
-                    update_max_mtime(
-                        &mut d.dir_mtime_secs,
-                        &mut d.dir_mtime_nanos,
-                        f_mtime.0,
-                        f_mtime.1,
-                    );
-                    discovered_files = discovered_files.saturating_add(1);
-                } else if path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("iso"))
-                {
-                    if is_sacd_iso_file(path) {
-                        let d = if let Some(existing) = raw_dirs.get_mut(parent) {
-                            existing
-                        } else {
-                            raw_dirs.entry(parent.to_path_buf()).or_default()
-                        };
-                        let owned = path.to_path_buf();
-                        d.file_sigs.push((owned.clone(), f_len, f_mtime.0));
-                        d.sacd_iso_files.push(owned);
-                        d.file_count = d.file_count.saturating_add(1);
-                        d.total_bytes = d.total_bytes.saturating_add(f_len as i64);
-                        update_max_mtime(
-                            &mut d.dir_mtime_secs,
-                            &mut d.dir_mtime_nanos,
-                            f_mtime.0,
-                            f_mtime.1,
-                        );
+                    let md_opt = child_ent.metadata().ok();
+                    if record_classified_file_into_dir(
+                        &mut raw_dirs,
+                        root,
+                        child_path,
+                        class,
+                        md_opt,
+                    ) {
                         discovered_files = discovered_files.saturating_add(1);
+                        if emit_events && last_discover_emit.elapsed() >= Duration::from_millis(120)
+                        {
+                            let cur_label = root
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            self.emit_scan_progress(&LibraryScanProgressEvent {
+                                running: true,
+                                stage: "discovering".to_string(),
+                                dirs_done: 0,
+                                dirs_total: raw_dirs.len() as u32,
+                                files_done: 0,
+                                files_total: discovered_files,
+                                albums_indexed: 0,
+                                tracks_indexed: 0,
+                                progress: 0.0,
+                                eta_seconds: None,
+                                current_dir: cur_label,
+                            });
+                            last_discover_emit = Instant::now();
+                        }
                     }
-                } else if is_supported_audio_file(path) {
-                    if may_have_appledouble_header(path, Some(f_len)) && has_appledouble_magic(path)
-                    {
-                        continue;
-                    }
-                    let d = if let Some(existing) = raw_dirs.get_mut(parent) {
-                        existing
-                    } else {
-                        raw_dirs.entry(parent.to_path_buf()).or_default()
-                    };
-                    let owned = path.to_path_buf();
-                    d.file_sigs.push((owned.clone(), f_len, f_mtime.0));
-                    d.audio_files.push(owned);
-                    d.file_count = d.file_count.saturating_add(1);
-                    d.total_bytes = d.total_bytes.saturating_add(f_len as i64);
-                    update_max_mtime(
-                        &mut d.dir_mtime_secs,
-                        &mut d.dir_mtime_nanos,
-                        f_mtime.0,
-                        f_mtime.1,
-                    );
-                    discovered_files = discovered_files.saturating_add(1);
-                } else if is_cover_image_ext(path) {
-                    // Fold cover images into dir fingerprint so adding/replacing cover.jpg invalidates scan_dir_cache.
-                    let d = if let Some(existing) = raw_dirs.get_mut(parent) {
-                        existing
-                    } else {
-                        raw_dirs.entry(parent.to_path_buf()).or_default()
-                    };
-                    d.file_count = d.file_count.saturating_add(1);
-                    d.total_bytes = d.total_bytes.saturating_add(f_len as i64);
-                    update_max_mtime(
-                        &mut d.dir_mtime_secs,
-                        &mut d.dir_mtime_nanos,
-                        f_mtime.0,
-                        f_mtime.1,
-                    );
                 }
+            }
 
-                if emit_events && last_discover_emit.elapsed() >= Duration::from_millis(120) {
-                    let cur_label = parent
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    self.emit_scan_progress(&LibraryScanProgressEvent {
-                        running: true,
-                        stage: "discovering".to_string(),
-                        dirs_done: 0,
-                        dirs_total: raw_dirs.len() as u32,
-                        files_done: 0,
-                        files_total: discovered_files,
-                        albums_indexed: 0,
-                        tracks_indexed: 0,
-                        progress: 0.0,
-                        eta_seconds: None,
-                        current_dir: cur_label,
-                    });
-                    last_discover_emit = Instant::now();
+            top_subdirs.sort();
+
+            if top_subdirs.len() <= 1 {
+                for sub in &top_subdirs {
+                    let (_, aborted) = walk_subtree_into_map(
+                        sub,
+                        cancel_opt,
+                        &mut raw_dirs,
+                        &mut |parent, dir_count| {
+                            discovered_files = discovered_files.saturating_add(1);
+                            if emit_events
+                                && last_discover_emit.elapsed() >= Duration::from_millis(120)
+                            {
+                                let cur_label = parent
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or_default()
+                                    .to_string();
+                                self.emit_scan_progress(&LibraryScanProgressEvent {
+                                    running: true,
+                                    stage: "discovering".to_string(),
+                                    dirs_done: 0,
+                                    dirs_total: dir_count as u32,
+                                    files_done: 0,
+                                    files_total: discovered_files,
+                                    albums_indexed: 0,
+                                    tracks_indexed: 0,
+                                    progress: 0.0,
+                                    eta_seconds: None,
+                                    current_dir: cur_label,
+                                });
+                                last_discover_emit = Instant::now();
+                            }
+                        },
+                    );
+                    if aborted {
+                        cancelled = true;
+                        break 'discover;
+                    }
                 }
+            } else {
+                // Bounded 3-worker parallel subtree enumeration across top-level folders,
+                // merged deterministically into `BTreeMap<PathBuf, RawDirEntry>`.
+                let worker_count = top_subdirs.len().min(MAX_SCAN_WORKERS).max(1);
+                let next_idx = AtomicUsize::new(0);
+                let shared_discovered = AtomicU32::new(discovered_files);
+                let shared_dirs = AtomicU32::new(raw_dirs.len() as u32);
+                let progress_gate = Mutex::new(last_discover_emit);
+                let subdirs_ref = &top_subdirs;
+                let worker_outputs: Vec<(BTreeMap<PathBuf, RawDirEntry>, bool)> =
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(worker_count);
+                        for _ in 0..worker_count {
+                            let next_idx_ref = &next_idx;
+                            let shared_discovered_ref = &shared_discovered;
+                            let shared_dirs_ref = &shared_dirs;
+                            let progress_gate_ref = &progress_gate;
+                            let scanner_ref = self;
+                            handles.push(scope.spawn(move || {
+                                let mut local_map: BTreeMap<PathBuf, RawDirEntry> = BTreeMap::new();
+                                let mut local_aborted = false;
+                                let mut prev_local_dirs: usize = 0;
+                                loop {
+                                    if cancel_opt.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                                        local_aborted = true;
+                                        break;
+                                    }
+                                    let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                                    if idx >= subdirs_ref.len() {
+                                        break;
+                                    }
+                                    let (_, aborted) = walk_subtree_into_map(
+                                        &subdirs_ref[idx],
+                                        cancel_opt,
+                                        &mut local_map,
+                                        &mut |parent, local_dir_count| {
+                                            if local_dir_count > prev_local_dirs {
+                                                let delta =
+                                                    (local_dir_count - prev_local_dirs) as u32;
+                                                prev_local_dirs = local_dir_count;
+                                                shared_dirs_ref
+                                                    .fetch_add(delta, Ordering::Relaxed);
+                                            }
+                                            let total_f = shared_discovered_ref
+                                                .fetch_add(1, Ordering::Relaxed)
+                                                .saturating_add(1);
+                                            if emit_events && (total_f & 63) == 0 {
+                                                if let Ok(mut last_emit) =
+                                                    progress_gate_ref.try_lock()
+                                                {
+                                                    if last_emit.elapsed()
+                                                        >= Duration::from_millis(150)
+                                                    {
+                                                        *last_emit = Instant::now();
+                                                        let cur_label = parent
+                                                            .file_name()
+                                                            .and_then(|n| n.to_str())
+                                                            .unwrap_or_default()
+                                                            .to_string();
+                                                        scanner_ref.emit_scan_progress(
+                                                            &LibraryScanProgressEvent {
+                                                                running: true,
+                                                                stage: "discovering".to_string(),
+                                                                dirs_done: 0,
+                                                                dirs_total: shared_dirs_ref
+                                                                    .load(Ordering::Relaxed),
+                                                                files_done: 0,
+                                                                files_total: total_f,
+                                                                albums_indexed: 0,
+                                                                tracks_indexed: 0,
+                                                                progress: 0.0,
+                                                                eta_seconds: None,
+                                                                current_dir: cur_label,
+                                                            },
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    );
+                                    if aborted {
+                                        local_aborted = true;
+                                        break;
+                                    }
+                                }
+                                (local_map, local_aborted)
+                            }));
+                        }
+                        let mut out = Vec::with_capacity(worker_count);
+                        for h in handles {
+                            if let Ok(res) = h.join() {
+                                out.push(res);
+                            }
+                        }
+                        out
+                    });
+
+                discovered_files = shared_discovered.load(Ordering::Relaxed);
+                last_discover_emit = *progress_gate.lock().unwrap_or_else(|p| p.into_inner());
+                for (local_map, local_aborted) in worker_outputs {
+                    if local_aborted {
+                        cancelled = true;
+                    }
+                    merge_raw_dir_maps(&mut raw_dirs, local_map);
+                }
+                if cancelled {
+                    break 'discover;
+                }
+            }
+        }
+
+        if !cancelled {
+            // Canonical sort inside every merged directory entry so multi-worker scheduling
+            // never alters track order, folder fingerprints, or generated album IDs.
+            for entry in raw_dirs.values_mut() {
+                entry.cue_files.sort();
+                entry.sacd_iso_files.sort();
+                entry.audio_files.sort();
+                entry.file_sigs.sort_by(|a, b| a.0.cmp(&b.0));
             }
         }
 

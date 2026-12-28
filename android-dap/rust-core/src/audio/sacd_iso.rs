@@ -2281,6 +2281,24 @@ where
         )?;
         let num_superblocks = data_payload_bytes / (DSF_SUPERBLOCK_BYTES as u64);
 
+        struct SacdPartCleanupGuard<'a> {
+            path: &'a Path,
+            committed: bool,
+        }
+        impl Drop for SacdPartCleanupGuard<'_> {
+            fn drop(&mut self) {
+                if !self.committed {
+                    let _ = fs::remove_file(self.path);
+                }
+            }
+        }
+
+        // Declared BEFORE `writer` so reverse drop order closes the file descriptor first and
+        // unlinks `.dsf.part` on any I/O, sync, length mismatch, or cancellation exit.
+        let mut part_guard = SacdPartCleanupGuard {
+            path: &part_path,
+            committed: false,
+        };
         let out_file = File::create(&part_path).map_err(|e| {
             AppError::Io(format!(
                 "无法创建临时 DSF 文件 '{}': {e}",
@@ -2288,11 +2306,7 @@ where
             ))
         })?;
         let mut writer = BufWriter::with_capacity(64 * 1024, out_file);
-        if let Err(err) = writer.write_all(&header) {
-            drop(writer);
-            let _ = fs::remove_file(&part_path);
-            return Err(AppError::from(err));
-        }
+        writer.write_all(&header)?;
 
         let progress_stride = (num_superblocks / 20).max(128);
         for sb_idx in 0..num_superblocks {
@@ -2300,23 +2314,15 @@ where
                 cancelled = true;
                 break;
             }
-            if let Err(err) = render_dsf_superblock(
+            render_dsf_superblock(
                 &mut iso_file,
                 layout,
                 track.start_lsn,
                 track.length_lsn,
                 sb_idx,
                 &mut sb_buf,
-            ) {
-                drop(writer);
-                let _ = fs::remove_file(&part_path);
-                return Err(AppError::from(err));
-            }
-            if let Err(err) = writer.write_all(&*sb_buf) {
-                drop(writer);
-                let _ = fs::remove_file(&part_path);
-                return Err(AppError::from(err));
-            }
+            )?;
+            writer.write_all(&*sb_buf)?;
             if sb_idx > 0 && sb_idx % progress_stride == 0 {
                 let intra = (sb_idx as f64) / (num_superblocks as f64);
                 let overall = ((tracks_done as f64 + intra) / (tracks_total as f64)).clamp(0.0, 1.0);
@@ -2341,36 +2347,42 @@ where
 
         if cancelled {
             drop(writer);
-            let _ = fs::remove_file(&part_path);
             break;
         }
 
         if !id3_trailer.is_empty() {
-            if let Err(err) = writer.write_all(&id3_trailer) {
-                drop(writer);
-                let _ = fs::remove_file(&part_path);
-                return Err(AppError::from(err));
-            }
+            writer.write_all(&id3_trailer)?;
         }
 
-        if let Err(err) = writer.flush() {
-            drop(writer);
-            let _ = fs::remove_file(&part_path);
-            return Err(AppError::from(err));
+        writer.flush()?;
+        let synced_file = writer
+            .into_inner()
+            .map_err(|e| AppError::Io(format!("刷新 DSF 缓冲区失败: {}", e.error())))?;
+        synced_file.sync_all().map_err(|e| {
+            AppError::Io(format!(
+                "落盘同步 DSF 临时文件 '{}' 失败: {e}",
+                part_path.display()
+            ))
+        })?;
+        let actual_len = synced_file.metadata().map(|m| m.len()).unwrap_or(0);
+        drop(synced_file);
+        if actual_len != total_file_size {
+            return Err(AppError::Io(format!(
+                "DSF 临时文件长度校验不匹配（预期 {total_file_size} 字节，实际 {actual_len} 字节）"
+            )));
         }
-        drop(writer);
 
         if final_path.exists() {
             let _ = fs::remove_file(&final_path);
         }
         fs::rename(&part_path, &final_path).map_err(|e| {
-            let _ = fs::remove_file(&part_path);
             AppError::Io(format!(
                 "提交 DSF 文件 '{}' -> '{}' 失败: {e}",
                 part_path.display(),
                 final_path.display()
             ))
         })?;
+        part_guard.committed = true;
 
         files_written.push(final_path.to_string_lossy().into_owned());
         bytes_written = bytes_written.saturating_add(total_file_size);

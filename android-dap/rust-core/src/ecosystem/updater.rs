@@ -16,13 +16,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::StreamExt;
+use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::error::{AppError, AppResult};
 use crate::models::{emit_event, AppUpdateCheckResult, AppUpdateProgressEvent, EventSink};
 
-pub const CURRENT_APP_VERSION: &str = "16.0.0";
+pub const CURRENT_APP_VERSION: &str = "17.0.0";
 pub const GITHUB_OWNER: &str = "bwins0668";
 pub const GITHUB_REPO: &str = "HIFIdesk";
 pub const GITHUB_LATEST_RELEASE_API: &str =
@@ -32,8 +33,34 @@ pub const GITHUB_RELEASES_LIST_API: &str =
 pub const GITHUB_RELEASES_HTML_URL: &str = "https://github.com/bwins0668/HIFIdesk/releases";
 
 const MIN_APK_BYTES: u64 = 1_048_576;
+pub const MAX_APK_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_GITHUB_RELEASE_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SIDECAR_SHA256_BYTES: u64 = 64 * 1024;
 const STALE_PART_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+
+static UPDATER_HTTP_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(300))
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(2)
+        .user_agent(format!("HiResDesk-AndroidDAP-Updater/{CURRENT_APP_VERSION}"))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+});
+
+struct PartFileCleanupGuard<'a> {
+    path: &'a Path,
+    committed: bool,
+}
+
+impl Drop for PartFileCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(self.path);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -698,15 +725,7 @@ impl UpdaterService {
                 updates_dir.display()
             );
         }
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(300))
-            .user_agent(format!(
-                "HiResDesk-AndroidDAP-Updater/{}",
-                format_display_version(&ver)
-            ))
-            .build()
-            .map_err(|e| AppError::Network(format!("初始化更新客户端失败: {e}")))?;
+        let http = UPDATER_HTTP_CLIENT.clone();
 
         Ok(Self {
             http,
@@ -725,6 +744,7 @@ impl UpdaterService {
         let list_resp = self
             .http
             .get(GITHUB_RELEASES_LIST_API)
+            .timeout(Duration::from_secs(25))
             .header("Accept", "application/vnd.github+json")
             .send()
             .await
@@ -732,9 +752,13 @@ impl UpdaterService {
 
         let list_status = list_resp.status();
         if list_status.is_success() {
-            let releases = list_resp
-                .json::<Vec<GitHubRelease>>()
-                .await
+            let raw = crate::read_http_bytes_bounded(
+                list_resp,
+                MAX_GITHUB_RELEASE_JSON_BYTES,
+                "GitHub Release JSON",
+            )
+            .await?;
+            let releases = serde_json::from_slice::<Vec<GitHubRelease>>(&raw)
                 .map_err(|e| AppError::Parse(format!("解析 GitHub 发布列表失败: {e}")))?;
             let page_full = releases.len() >= 20;
             if let Some(best) = select_best_apk_release(releases) {
@@ -756,15 +780,20 @@ impl UpdaterService {
         let latest_resp = self
             .http
             .get(GITHUB_LATEST_RELEASE_API)
+            .timeout(Duration::from_secs(25))
             .header("Accept", "application/vnd.github+json")
             .send()
             .await
             .map_err(|e| AppError::Network(format!("获取 GitHub 最新 Release 失败: {e}")))?;
 
         if latest_resp.status().is_success() {
-            let latest = latest_resp
-                .json::<GitHubRelease>()
-                .await
+            let raw = crate::read_http_bytes_bounded(
+                latest_resp,
+                MAX_GITHUB_RELEASE_JSON_BYTES,
+                "GitHub 最新 Release JSON",
+            )
+            .await?;
+            let latest = serde_json::from_slice::<GitHubRelease>(&raw)
                 .map_err(|e| AppError::Parse(format!("解析 GitHub Release 元数据失败: {e}")))?;
             return Ok(select_best_apk_release(vec![latest]));
         }
@@ -907,17 +936,13 @@ impl UpdaterService {
         if !resp.status().is_success() {
             return None;
         }
-        if resp
-            .content_length()
-            .map(|n| n > MAX_SIDECAR_SHA256_BYTES)
-            .unwrap_or(false)
-        {
-            return None;
-        }
-        let bytes = resp.bytes().await.ok()?;
-        if bytes.len() as u64 > MAX_SIDECAR_SHA256_BYTES {
-            return None;
-        }
+        let bytes = crate::read_http_bytes_bounded(
+            resp,
+            MAX_SIDECAR_SHA256_BYTES as usize,
+            "SHA256 校验文件",
+        )
+        .await
+        .ok()?;
         let text = String::from_utf8_lossy(&bytes);
         parse_sha256_sidecar_text(&text, apk_file_name)
     }
@@ -1006,7 +1031,18 @@ impl UpdaterService {
             .content_length()
             .filter(|&n| n > 0)
             .unwrap_or(expected_size);
+        if total_bytes > MAX_APK_DOWNLOAD_BYTES {
+            return Err(AppError::InvalidInput(format!(
+                "APK 更新包体积异常 ({total_bytes} 字节 > 256 MiB 上限)"
+            )));
+        }
 
+        // Declared BEFORE `writer` so reverse drop order closes the file handle first and
+        // unconditionally cleans up `*.apk.part` on any write/flush/sync/validation error.
+        let mut part_guard = PartFileCleanupGuard {
+            path: &part_path,
+            committed: false,
+        };
         let mut writer = BufWriter::with_capacity(
             64 * 1024,
             File::create(&part_path)
@@ -1023,7 +1059,6 @@ impl UpdaterService {
                 Ok(c) => c,
                 Err(err) => {
                     drop(writer);
-                    let _ = fs::remove_file(&part_path);
                     let app_err = AppError::Network(format!("下载 APK 数据流中断: {err}"));
                     self.emit_progress(&AppUpdateProgressEvent {
                         stage: "failed".to_string(),
@@ -1039,11 +1074,30 @@ impl UpdaterService {
                 }
             };
 
+            let next_total = downloaded_bytes.saturating_add(chunk.len() as u64);
+            if next_total > MAX_APK_DOWNLOAD_BYTES {
+                drop(writer);
+                let app_err = AppError::InvalidInput(format!(
+                    "APK 更新包流式写入超过 256 MiB 上限 ({next_total} 字节)"
+                ));
+                self.emit_progress(&AppUpdateProgressEvent {
+                    stage: "failed".to_string(),
+                    progress: 0.0,
+                    downloaded_bytes,
+                    total_bytes,
+                    speed_bytes_per_sec: 0,
+                    current_version: current_version.clone(),
+                    latest_version: Some(ver_label.clone()),
+                    message: app_err.to_string(),
+                });
+                return Err(app_err);
+            }
+
             writer
                 .write_all(&chunk)
                 .map_err(|e| AppError::Io(format!("写入 APK 缓存失败: {e}")))?;
             hasher.update(&chunk);
-            downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
+            downloaded_bytes = next_total;
 
             if last_emit.elapsed() >= Duration::from_millis(120) {
                 let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
@@ -1070,7 +1124,13 @@ impl UpdaterService {
         writer
             .flush()
             .map_err(|e| AppError::Io(format!("刷新 APK 磁盘缓存失败: {e}")))?;
-        drop(writer);
+        let part_file = writer
+            .into_inner()
+            .map_err(|e| AppError::Io(format!("刷新 APK 磁盘缓存失败: {}", e.error())))?;
+        part_file
+            .sync_all()
+            .map_err(|e| AppError::Io(format!("落盘同步 APK 临时文件失败: {e}")))?;
+        drop(part_file);
 
         let actual_sha256 = hasher.finalize_hex();
         self.emit_progress(&AppUpdateProgressEvent {
@@ -1091,7 +1151,6 @@ impl UpdaterService {
             norm_expected.as_deref(),
             &actual_sha256,
         ) {
-            let _ = fs::remove_file(&part_path);
             self.emit_progress(&AppUpdateProgressEvent {
                 stage: "failed".to_string(),
                 progress: 0.0,
@@ -1110,6 +1169,7 @@ impl UpdaterService {
         }
         fs::rename(&part_path, &staged_path)
             .map_err(|e| AppError::Io(format!("提交已校验 APK 文件失败: {e}")))?;
+        part_guard.committed = true;
 
         let final_size = fs::metadata(&staged_path)
             .map(|m| m.len())
@@ -1273,7 +1333,7 @@ mod tests {
 
     #[test]
     fn test_select_best_apk_release_mixed_platform_ignores_windows_exe() {
-        assert_eq!(CURRENT_APP_VERSION, "16.0.0");
+        assert_eq!(CURRENT_APP_VERSION, "17.0.0");
         assert!(GITHUB_RELEASES_LIST_API.ends_with("per_page=20"));
         assert_eq!(parse_semver_tuple("dap-v3.0.0"), (3, 0, 0));
         assert_eq!(parse_semver_tuple("dap-v4.0.0"), (4, 0, 0));

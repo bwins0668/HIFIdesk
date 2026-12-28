@@ -35,6 +35,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -53,11 +54,93 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import net.cnhifi.hiresdap.state.AppViewModel
+import net.cnhifi.hiresdap.state.PlaybackMeta
 import net.cnhifi.hiresdap.ui.components.AlbumThumbImage
 import net.cnhifi.hiresdap.ui.components.formatAudioSpecShort
 import net.cnhifi.hiresdap.ui.theme.DapColors
 import net.cnhifi.hiresdap.ui.theme.TABULAR_NUMS_FEATURE
+
+@Immutable
+internal data class MiniPlayerDockSlice(
+    val hasTrack: Boolean = false,
+    val isPlaying: Boolean = false,
+    val isBuffering: Boolean = false,
+    val bufferingText: String = "",
+    val primaryTitle: String = "未播放音轨",
+    val secondaryText: String = "点选曲目开始播放",
+    val coverPathOrUrl: String? = null,
+    val coverContentDescription: String = "",
+    val bypassActive: Boolean = false,
+    val useMonospaceSecondary: Boolean = false,
+)
+
+internal fun PlaybackMeta.toMiniPlayerDockSlice(): MiniPlayerDockSlice {
+    val isBuffering = buffering
+    val hasTrack = hasActiveTrack
+    val isMixerFallback = signalPath.quality.equals("osMixerResampled", ignoreCase = true) ||
+        activeOutputChannel.contains("fallback", ignoreCase = true) ||
+        !deviceFallbackReason.isNullOrBlank()
+    val isExclusive = !isMixerFallback && (
+        usbUac2Active ||
+            directHardwareActive ||
+            exclusiveActive ||
+            signalPath.exclusiveActive
+        )
+    val specShort = if (hasTrack) {
+        formatAudioSpecShort(
+            sampleRate = signalPath.sourceSampleRate.takeIf { it > 0 }
+                ?: currentTrack?.sampleRate?.takeIf { it > 0 }
+                ?: sampleRate,
+            bitDepth = signalPath.sourceBitDepth.takeIf { it > 0 }
+                ?: currentTrack?.bitDepth?.takeIf { it > 0 }
+                ?: bitDepth,
+            format = signalPath.sourceCodec.ifBlank {
+                currentTrack?.format ?: codecInfo
+            },
+        )
+    } else {
+        ""
+    }
+    val primaryTitle = when {
+        hasTrack -> activeTitle
+        isBuffering -> "正在连接云端直链..."
+        else -> "未播放音轨"
+    }
+    val artistFallback = if (hasTrack) {
+        activeArtist.trim().ifBlank {
+            activeFolderFallbackLabel.trim().ifBlank {
+                if (isAudition) "在线试听" else "未知艺人"
+            }
+        }
+    } else {
+        ""
+    }
+    val resolvedBufferingText = bufferingText?.takeIf { it.isNotBlank() }
+        ?: "正在缓冲云端音源 · 点右侧停止取消"
+    val secondaryText = when {
+        isBuffering -> resolvedBufferingText
+        !hasTrack -> "点选曲目开始播放"
+        specShort.isNotBlank() && artistFallback.isNotBlank() -> "$specShort · $artistFallback"
+        specShort.isNotBlank() -> specShort
+        else -> artistFallback
+    }
+    val bypassActive = isExclusive || dopActive || usbUac2Active
+    return MiniPlayerDockSlice(
+        hasTrack = hasTrack,
+        isPlaying = isPlaying,
+        isBuffering = isBuffering,
+        bufferingText = resolvedBufferingText,
+        primaryTitle = primaryTitle,
+        secondaryText = secondaryText,
+        coverPathOrUrl = activeCoverPathOrUrl,
+        coverContentDescription = activeTitle,
+        bypassActive = bypassActive,
+        useMonospaceSecondary = specShort.isNotBlank() && !isBuffering,
+    )
+}
 
 /**
  * Elevated `54dp` Mini Player capsule positioned above bottom navigation (`375x667dp` DAP layout).
@@ -82,36 +165,18 @@ fun MiniPlayerDock(
     onExpand: () -> Unit = { viewModel.setNowPlayingExpanded(true) },
     modifier: Modifier = Modifier,
 ) {
-    val meta by viewModel.playbackMeta.collectAsStateWithLifecycle()
+    val sliceFlow = remember(viewModel) {
+        viewModel.playbackMeta
+            .map { it.toMiniPlayerDockSlice() }
+            .distinctUntilChanged()
+    }
+    val slice by sliceFlow.collectAsStateWithLifecycle(
+        initialValue = remember(viewModel) { viewModel.playbackMeta.value.toMiniPlayerDockSlice() },
+    )
     val colors = DapColors.current
 
-    val isBuffering = meta.buffering
-    val hasTrack = meta.hasActiveTrack
-    val isMixerFallback = meta.signalPath.quality.equals("osMixerResampled", ignoreCase = true) ||
-        meta.activeOutputChannel.contains("fallback", ignoreCase = true) ||
-        !meta.deviceFallbackReason.isNullOrBlank()
-    val isExclusive = !isMixerFallback && (
-        meta.usbUac2Active ||
-            meta.directHardwareActive ||
-            meta.exclusiveActive ||
-            meta.signalPath.exclusiveActive
-        )
-    val specShort = if (hasTrack) {
-        formatAudioSpecShort(
-            sampleRate = meta.signalPath.sourceSampleRate.takeIf { it > 0 }
-                ?: meta.currentTrack?.sampleRate?.takeIf { it > 0 }
-                ?: meta.sampleRate,
-            bitDepth = meta.signalPath.sourceBitDepth.takeIf { it > 0 }
-                ?: meta.currentTrack?.bitDepth?.takeIf { it > 0 }
-                ?: meta.bitDepth,
-            format = meta.signalPath.sourceCodec.ifBlank {
-                meta.currentTrack?.format ?: meta.codecInfo
-            },
-        )
-    } else {
-        ""
-    }
-
+    val isBuffering = slice.isBuffering
+    val hasTrack = slice.hasTrack
     val canSwipeTracks = hasTrack && !isBuffering
     val canExpand = hasTrack || isBuffering
     val currentOnExpand by rememberUpdatedState(onExpand)
@@ -198,25 +263,19 @@ fun MiniPlayerDock(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 AlbumThumbImage(
-                    pathOrUrl = meta.activeCoverPathOrUrl,
+                    pathOrUrl = slice.coverPathOrUrl,
                     sizeDp = 40.dp,
                     isFullStage = false,
                     cornerRadius = 6.dp,
-                    contentDescription = meta.activeTitle,
+                    contentDescription = slice.coverContentDescription,
                 )
 
                 Column(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    val primaryTitle = when {
-                        hasTrack -> meta.activeTitle
-                        isBuffering -> "正在连接云端直链..."
-                        else -> "未播放音轨"
-                    }
-
                     Text(
-                        text = primaryTitle,
+                        text = slice.primaryTitle,
                         color = if (hasTrack || isBuffering) colors.textPrimary else colors.textSecondary,
                         fontSize = 13.sp,
                         lineHeight = 16.sp,
@@ -234,43 +293,22 @@ fun MiniPlayerDock(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         if (hasTrack && !isBuffering) {
-                            val bypassActive = isExclusive || meta.dopActive || meta.usbUac2Active
                             Box(
                                 modifier = Modifier
                                     .size(6.dp)
                                     .background(
-                                        color = if (bypassActive) colors.emerald else colors.amber,
+                                        color = if (slice.bypassActive) colors.emerald else colors.amber,
                                         shape = CircleShape,
                                     ),
                             )
                         }
 
-                        val artistFallback = if (hasTrack) {
-                            meta.activeArtist.trim().ifBlank {
-                                meta.activeFolderFallbackLabel.trim().ifBlank {
-                                    if (meta.isAudition) "在线试听" else "未知艺人"
-                                }
-                            }
-                        } else {
-                            ""
-                        }
-
-                        val secondaryText = when {
-                            isBuffering -> meta.bufferingText?.takeIf { it.isNotBlank() }
-                                ?: "正在缓冲云端音源 · 点右侧停止取消"
-                            !hasTrack -> "点选曲目开始播放"
-                            specShort.isNotBlank() && artistFallback.isNotBlank() ->
-                                "$specShort · $artistFallback"
-                            specShort.isNotBlank() -> specShort
-                            else -> artistFallback
-                        }
-
                         Text(
-                            text = secondaryText,
+                            text = slice.secondaryText,
                             color = if (isBuffering) colors.gold else colors.textSecondary,
                             fontSize = 11.sp,
                             lineHeight = 14.sp,
-                            fontFamily = if (specShort.isNotBlank() && !isBuffering) {
+                            fontFamily = if (slice.useMonospaceSecondary) {
                                 FontFamily.Monospace
                             } else {
                                 FontFamily.Default
@@ -331,12 +369,12 @@ fun MiniPlayerDock(
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
-                                    imageVector = if (meta.isPlaying) {
+                                    imageVector = if (slice.isPlaying) {
                                         Icons.Rounded.Pause
                                     } else {
                                         Icons.Rounded.PlayArrow
                                     },
-                                    contentDescription = if (meta.isPlaying) "暂停" else "播放",
+                                    contentDescription = if (slice.isPlaying) "暂停" else "播放",
                                     tint = if (hasTrack) colors.onGold else colors.textMuted,
                                     modifier = Modifier.size(20.dp),
                                 )

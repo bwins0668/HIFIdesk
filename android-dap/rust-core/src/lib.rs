@@ -166,6 +166,43 @@ pub(crate) fn read_arr4(slice: &[u8], off: usize) -> Option<[u8; 4]> {
     Some([b[0], b[1], b[2], b[3]])
 }
 
+/// Stream a `reqwest::Response` body into memory with an unconditional hard byte ceiling
+/// (`max_bytes`), checking both declared `Content-Length` and incremental chunk totals so
+/// chunked or malformed remote payloads can never OOM a 4GB RAM DAP.
+pub(crate) async fn read_http_bytes_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> crate::error::AppResult<Vec<u8>> {
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err(crate::error::AppError::InvalidInput(format!(
+                "{label} 超过体积上限 ({cl} > {max_bytes} 字节)"
+            )));
+        }
+    }
+    let init_cap = resp
+        .content_length()
+        .map(|n| n as usize)
+        .unwrap_or(8 * 1024)
+        .min(max_bytes)
+        .min(64 * 1024);
+    let mut buf = Vec::with_capacity(init_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| crate::error::AppError::Network(format!("读取 {label} 数据流失败: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(crate::error::AppError::InvalidInput(format!(
+                "{label} 响应体超过上限 ({max_bytes} 字节)"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6399,8 +6436,8 @@ mod wave2_hub_tests {
         .unwrap();
 
         let core = AppCore::new_in_memory(files_dir, cache_dir, Arc::new(NoopEventSink)).unwrap();
-        assert_eq!(crate::ecosystem::updater::CURRENT_APP_VERSION, "16.0.0");
-        assert!(crate::SafeRegex::new(|| regex::Regex::new("^16\\.0\\.0$").ok()).is_compiled());
+        assert_eq!(crate::ecosystem::updater::CURRENT_APP_VERSION, "17.0.0");
+        assert!(crate::SafeRegex::new(|| regex::Regex::new("^17\\.0\\.0$").ok()).is_compiled());
 
         let expanded: Vec<LocalTrack> = serde_json::from_value(
             core.dispatch_command(

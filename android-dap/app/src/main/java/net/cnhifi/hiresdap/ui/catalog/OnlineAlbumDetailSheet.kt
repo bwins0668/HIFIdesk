@@ -133,7 +133,7 @@ private val STRING_SET_SAVER: Saver<Set<String>, ArrayList<String>> = Saver(
     restore = { list -> list.toSet() },
 )
 
-private data class LiveLocalOwnership(
+internal data class LiveLocalOwnership(
     val owned: Boolean,
     val upgradeable: Boolean,
     val localAlbumId: String?,
@@ -385,6 +385,11 @@ fun OnlineAlbumDetailSheet(
                     )
                 }
 
+                // Pre-index ownedAlbumDigests once per snapshot for O(1) detail ownership lookup
+                val localLookupIndex = remember(ownedDigests) {
+                    buildLocalOwnedLookupIndex(ownedDigests)
+                }
+
                 // Live ownership synchronized with AppViewModel.ownedAlbumDigests (plus snapshot localMatchAlbum).
                 // Deleting a local album immediately removes owned/upgrade indicators on the open sheet.
                 val liveOwnership = remember(
@@ -394,13 +399,13 @@ fun OnlineAlbumDetailSheet(
                     detail.formatSpec,
                     detail.upgradeAvailable,
                     detailState.localMatchAlbum,
-                    ownedDigests,
+                    localLookupIndex,
                     hadOwnedDigests,
                 ) {
                     resolveLiveLocalOwnership(
                         detail = detail,
                         snapshotLocalMatch = detailState.localMatchAlbum,
-                        ownedDigests = ownedDigests,
+                        localLookupIndex = localLookupIndex,
                         hadOwnedDigests = hadOwnedDigests,
                     )
                 }
@@ -2650,107 +2655,63 @@ private fun normalizeWorkKeyForMatch(rawWorkKey: String): String {
     }
 }
 
-private fun findMatchingOwnedDigest(
+private fun findMatchingOwnedEntry(
     detail: AlbumDetail,
     snapshotLocalMatch: LocalAlbum?,
-    ownedDigests: List<OwnedAlbumDigest>,
-): OwnedAlbumDigest? {
-    if (ownedDigests.isEmpty()) return null
+    localLookupIndex: LocalOwnedLookupIndex,
+): LocalOwnedEntry? {
+    if (localLookupIndex.isEmpty()) return null
 
     if (snapshotLocalMatch != null) {
-        ownedDigests.firstOrNull { it.albumId == snapshotLocalMatch.id }?.let { return it }
+        localLookupIndex.byAlbumId[snapshotLocalMatch.id]?.let { return it }
+    }
+
+    val byKey = localLookupIndex.byKey
+    val snapshotWorkKeyNorm = normalizeWorkKeyForMatch(snapshotLocalMatch?.workKey.orEmpty())
+    if (snapshotWorkKeyNorm.isNotEmpty()) {
+        byKey[snapshotWorkKeyNorm]?.let { return it }
     }
 
     val (detailArtistRaw, detailTitleRaw) = splitArtistAndAlbumTitle(detail.title, detail.artist)
     val detailTitleKey = normalizeCjkAlbumMatchKey(detailTitleRaw)
     val detailRawTitleKey = normalizeCjkAlbumMatchKey(detail.title)
     val detailArtistKey = normalizeCjkAlbumMatchKey(detailArtistRaw)
-    val detailArtistTitleKey = if (detailArtistKey.isNotEmpty() && detailTitleKey.isNotEmpty()) {
-        "$detailArtistKey::$detailTitleKey"
-    } else {
-        ""
-    }
-    val detailArtistConcatKey = if (detailArtistKey.isNotEmpty() && detailTitleKey.isNotEmpty()) {
-        "$detailArtistKey$detailTitleKey"
-    } else {
-        ""
-    }
-    val snapshotWorkKeyNorm = normalizeWorkKeyForMatch(snapshotLocalMatch?.workKey.orEmpty())
 
-    var bestMatch: OwnedAlbumDigest? = null
-    var bestScore = -1
-    var bestDigestSpecScore = Long.MIN_VALUE
+    if (detailArtistKey.isNotEmpty() && detailTitleKey.isNotEmpty()) {
+        byKey["$detailArtistKey::$detailTitleKey"]?.let { return it }
+        byKey["$detailArtistKey$detailTitleKey"]?.let { return it }
+    }
 
-    for (digest in ownedDigests) {
-        val digestWorkKeyNorm = normalizeWorkKeyForMatch(digest.workKey)
-        val (dArtistRaw, dTitleRaw) = splitArtistAndAlbumTitle(digest.title, digest.artist)
-        val dTitleKey = normalizeCjkAlbumMatchKey(dTitleRaw)
-        val dRawTitleKey = normalizeCjkAlbumMatchKey(digest.title)
+    val titleCandidate = when {
+        detailTitleKey.isNotEmpty() && !DETAIL_YEAR_4_DIGIT_RE.matches(detailTitleKey) ->
+            byKey[detailTitleKey]
+        detailRawTitleKey.isNotEmpty() && !DETAIL_YEAR_4_DIGIT_RE.matches(detailRawTitleKey) ->
+            byKey[detailRawTitleKey]
+        else -> null
+    }
+    if (titleCandidate != null) {
+        val d = titleCandidate.bestDigest
+        val (dArtistRaw, _) = splitArtistAndAlbumTitle(d.title, d.artist)
         val dArtistKey = normalizeCjkAlbumMatchKey(dArtistRaw)
-        val dArtistTitleKey = if (dArtistKey.isNotEmpty() && dTitleKey.isNotEmpty()) {
-            "$dArtistKey::$dTitleKey"
-        } else {
-            ""
-        }
-        val dArtistConcatKey = if (dArtistKey.isNotEmpty() && dTitleKey.isNotEmpty()) {
-            "$dArtistKey$dTitleKey"
-        } else {
-            ""
-        }
-
-        val matched = when {
-            snapshotWorkKeyNorm.isNotEmpty() && digestWorkKeyNorm.isNotEmpty() &&
-                snapshotWorkKeyNorm == digestWorkKeyNorm -> true
-            detailArtistTitleKey.isNotEmpty() && digestWorkKeyNorm.isNotEmpty() &&
-                detailArtistTitleKey == digestWorkKeyNorm -> true
-            detailTitleKey.isNotEmpty() && !DETAIL_YEAR_4_DIGIT_RE.matches(detailTitleKey) &&
-                digestWorkKeyNorm.isNotEmpty() && detailTitleKey == digestWorkKeyNorm -> true
-            detailArtistTitleKey.isNotEmpty() && detailArtistTitleKey == dArtistTitleKey -> true
-            detailArtistConcatKey.isNotEmpty() && detailArtistConcatKey == dArtistConcatKey -> true
-            detailTitleKey.isNotEmpty() && !DETAIL_YEAR_4_DIGIT_RE.matches(detailTitleKey) &&
-                (detailTitleKey == dTitleKey || detailTitleKey == dRawTitleKey) &&
-                (
-                    detailArtistKey.isEmpty() ||
-                        dArtistKey.isEmpty() ||
-                        dArtistRaw == "未知艺人" ||
-                        dArtistRaw == "群星" ||
-                        detailArtistRaw == "群星" ||
-                        dArtistKey.contains(detailArtistKey) ||
-                        detailArtistKey.contains(dArtistKey)
-                ) -> true
-            detailRawTitleKey.isNotEmpty() && !DETAIL_YEAR_4_DIGIT_RE.matches(detailRawTitleKey) &&
-                detailRawTitleKey == dRawTitleKey &&
-                (
-                    detailArtistKey.isEmpty() ||
-                        dArtistKey.isEmpty() ||
-                        dArtistKey.contains(detailArtistKey) ||
-                        detailArtistKey.contains(dArtistKey)
-                ) -> true
-            else -> false
-        }
-
-        if (matched) {
-            val score = computeCatalogSpecScore(
-                badge = digest.formatBadge,
-                sampleRate = digest.sampleRate,
-                bitDepth = digest.bitDepth,
-                isHires = false,
-            )
-            if (bestMatch == null || score > bestScore || (score == bestScore && digest.specScore > bestDigestSpecScore)) {
-                bestMatch = digest
-                bestScore = score
-                bestDigestSpecScore = digest.specScore
-            }
+        val artistCompatible = detailArtistKey.isEmpty() ||
+            dArtistKey.isEmpty() ||
+            dArtistRaw == "未知艺人" ||
+            dArtistRaw == "群星" ||
+            detailArtistRaw == "群星" ||
+            dArtistKey.contains(detailArtistKey) ||
+            detailArtistKey.contains(dArtistKey)
+        if (artistCompatible) {
+            return titleCandidate
         }
     }
 
-    return bestMatch
+    return null
 }
 
-private fun resolveLiveLocalOwnership(
+internal fun resolveLiveLocalOwnership(
     detail: AlbumDetail,
     snapshotLocalMatch: LocalAlbum?,
-    ownedDigests: List<OwnedAlbumDigest>,
+    localLookupIndex: LocalOwnedLookupIndex,
     hadOwnedDigests: Boolean,
 ): LiveLocalOwnership {
     val onlineScore = computeCatalogSpecScore(
@@ -2760,8 +2721,8 @@ private fun resolveLiveLocalOwnership(
         isHires = detail.formatSpec.contains("hi-res", ignoreCase = true),
     )
 
-    if (ownedDigests.isNotEmpty()) {
-        val digest = findMatchingOwnedDigest(detail, snapshotLocalMatch, ownedDigests)
+    if (!localLookupIndex.isEmpty()) {
+        val entry = findMatchingOwnedEntry(detail, snapshotLocalMatch, localLookupIndex)
             ?: return LiveLocalOwnership(
                 owned = false,
                 upgradeable = false,
@@ -2769,18 +2730,14 @@ private fun resolveLiveLocalOwnership(
                 localSpecSummary = "",
                 trackCount = 0,
             )
+        val digest = entry.bestDigest
         val aliveSnapshot = snapshotLocalMatch?.takeIf { it.id == digest.albumId }
         val localSpec = if (aliveSnapshot != null) {
             formatLocalSpecSummary(aliveSnapshot)
         } else {
             formatOwnedDigestSpecSummary(digest)
         }
-        val localScore = computeCatalogSpecScore(
-            badge = digest.formatBadge,
-            sampleRate = digest.sampleRate,
-            bitDepth = digest.bitDepth,
-            isHires = false,
-        )
+        val localScore = entry.maxScore
         val upgradeable = if (localScore > 0 && onlineScore > 0) {
             onlineScore > localScore + 40
         } else {
@@ -2807,11 +2764,13 @@ private fun resolveLiveLocalOwnership(
 
     if (snapshotLocalMatch != null) {
         val localSpec = formatLocalSpecSummary(snapshotLocalMatch)
+        val snapshotIsHires = snapshotLocalMatch.resTier.equals("hires", ignoreCase = true) ||
+            snapshotLocalMatch.resTier.equals("dsd", ignoreCase = true)
         val localScore = computeCatalogSpecScore(
             badge = snapshotLocalMatch.formatBadge,
             sampleRate = snapshotLocalMatch.sampleRate,
             bitDepth = snapshotLocalMatch.bitDepth,
-            isHires = false,
+            isHires = snapshotIsHires,
         )
         val upgradeable = if (localScore > 0 && onlineScore > 0) {
             onlineScore > localScore + 40

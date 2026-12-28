@@ -359,6 +359,7 @@ struct PcClientSessionState {
 #[derive(Clone)]
 pub struct PcHomeLibraryClient {
     http: Client,
+    upload_http: Client,
     db: Database,
     sink: Arc<dyn EventSink>,
     state: Arc<Mutex<PcClientSessionState>>,
@@ -372,12 +373,24 @@ impl PcHomeLibraryClient {
             .connect_timeout(Duration::from_secs(3))
             .read_timeout(Duration::from_secs(30))
             .pool_idle_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(4)
             .tcp_nodelay(true)
             .build()
             .map_err(|e| AppError::Network(format!("初始化局域网客户端失败: {e}")))?;
 
+        let upload_http = Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(600))
+            .pool_idle_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(2)
+            .tcp_nodelay(true)
+            .build()
+            .unwrap_or_else(|_| http.clone());
+
         Ok(Self {
             http,
+            upload_http,
             db,
             sink,
             state: Arc::new(Mutex::new(PcClientSessionState::default())),
@@ -1865,12 +1878,7 @@ impl PcHomeLibraryClient {
             }));
         }
 
-        let upload_client = Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(5))
-            .tcp_nodelay(true)
-            .build()
-            .map_err(|e| AppError::Network(format!("创建流式上传客户端失败: {e}")))?;
+        let upload_client = &self.upload_http;
         let upload_url = format!("http://{}:{}/api/upload", pairing.host, pairing.http_port);
 
         let mut uploaded_files = 0usize;

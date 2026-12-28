@@ -14,6 +14,7 @@ use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::probe::Probe;
 use lofty::tag::{Tag, TagExt, TagType};
 use md5::{Digest, Md5};
+use once_cell::sync::Lazy;
 use crate::SafeRegex;
 use regex::Regex;
 use serde_json::Value;
@@ -32,9 +33,22 @@ pub const LIBRARY_COVER_PROGRESS_EVENT: &str = "library:cover-progress";
 
 const MIN_IMAGE_BYTES: usize = 1024;
 const MAX_IMAGE_BYTES: usize = 15 * 1024 * 1024;
+pub const MAX_COVER_SEARCH_JSON_BYTES: usize = 4 * 1024 * 1024;
 const AUTO_FETCH_COOLDOWN_SECS: i64 = 7 * 86_400;
 const AUTO_FETCH_MIN_SCORE: f32 = 0.72;
 const USER_AGENT: &str = "HiResDesk/1.0 (https://github.com/hiresdesk)";
+
+static ARTWORK_HTTP_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .connect_timeout(Duration::from_secs(6))
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(2)
+        .user_agent(USER_AGENT)
+        .redirect(reqwest::redirect::Policy::limited(6))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+});
 
 const COVER_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
 const MAX_DSF_ID3_BYTES: u64 = 32 * 1024 * 1024;
@@ -87,13 +101,7 @@ impl ArtworkService {
         event_sink: Arc<dyn EventSink>,
         cover_cache_dir: Option<PathBuf>,
     ) -> AppResult<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(12))
-            .connect_timeout(Duration::from_secs(6))
-            .user_agent(USER_AGENT)
-            .redirect(reqwest::redirect::Policy::limited(6))
-            .build()
-            .map_err(|e| AppError::Network(format!("初始化封面搜索 HTTP 客户端失败: {e}")))?;
+        let client = ARTWORK_HTTP_CLIENT.clone();
 
         Ok(Self {
             db,
@@ -342,7 +350,20 @@ impl ArtworkService {
             }
         };
 
-        let json: Value = match resp.json().await {
+        let raw = match crate::read_http_bytes_bounded(
+            resp,
+            MAX_COVER_SEARCH_JSON_BYTES,
+            "iTunes 封面检索 JSON",
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(err) => {
+                debug!("iTunes body read rejected: {err}");
+                return Vec::new();
+            }
+        };
+        let json: Value = match serde_json::from_slice(&raw) {
             Ok(v) => v,
             Err(err) => {
                 debug!("iTunes JSON parse failed: {err}");
@@ -422,7 +443,20 @@ impl ArtworkService {
             }
         };
 
-        let json: Value = match resp.json().await {
+        let raw = match crate::read_http_bytes_bounded(
+            resp,
+            MAX_COVER_SEARCH_JSON_BYTES,
+            "Deezer 封面检索 JSON",
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(err) => {
+                debug!("Deezer body read rejected: {err}");
+                return Vec::new();
+            }
+        };
+        let json: Value = match serde_json::from_slice(&raw) {
             Ok(v) => v,
             Err(err) => {
                 debug!("Deezer JSON parse failed: {err}");
@@ -545,7 +579,20 @@ impl ArtworkService {
             }
         };
 
-        let json: Value = match resp.json().await {
+        let raw = match crate::read_http_bytes_bounded(
+            resp,
+            MAX_COVER_SEARCH_JSON_BYTES,
+            "MusicBrainz 封面检索 JSON",
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(err) => {
+                debug!("MusicBrainz body read rejected: {err}");
+                return Vec::new();
+            }
+        };
+        let json: Value = match serde_json::from_slice(&raw) {
             Ok(v) => v,
             Err(err) => {
                 debug!("MusicBrainz JSON parse failed: {err}");
@@ -649,19 +696,8 @@ impl ArtworkService {
             )));
         }
 
-        if let Some(cl) = resp.content_length() {
-            if cl > MAX_IMAGE_BYTES as u64 {
-                return Err(AppError::InvalidInput(format!(
-                    "远程封面超过 15 MB 上限（{cl} 字节）"
-                )));
-            }
-        }
-
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| AppError::Network(format!("读取封面数据失败: {e}")))?
-            .to_vec();
+        let bytes =
+            crate::read_http_bytes_bounded(resp, MAX_IMAGE_BYTES, "在线封面图片").await?;
         let ext = Self::validate_image_bytes(&bytes)?;
         Ok((bytes, ext.to_string()))
     }

@@ -45,6 +45,19 @@ const IO_BUF_BYTES: usize = 64 * 1024;
 const MIN_FREE_SPACE_MARGIN_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_COVER_EMBED_BYTES: u64 = 12 * 1024 * 1024;
 
+struct PartFileCleanupGuard<'a> {
+    path: &'a Path,
+    committed: bool,
+}
+
+impl Drop for PartFileCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(self.path);
+        }
+    }
+}
+
 /// Cooperative cancellation token shared across JNI commands and the streaming remux worker.
 #[derive(Clone, Default)]
 pub struct DffRemuxControl {
@@ -545,6 +558,12 @@ where
     src_file.seek(SeekFrom::Start(src_info.data_offset))?;
     let mut reader = BufReader::with_capacity(IO_BUF_BYTES, src_file);
 
+    // Declared BEFORE `writer` so reverse drop order closes `out_file` first and removes
+    // `part_dsf` automatically on any I/O, ENOSPC, truncation, or verification error.
+    let mut part_guard = PartFileCleanupGuard {
+        path: part_dsf,
+        committed: false,
+    };
     let out_file = File::create(part_dsf)?;
     let mut writer = BufWriter::with_capacity(IO_BUF_BYTES, out_file);
     writer.write_all(&hdr)?;
@@ -644,6 +663,7 @@ where
         let _ = fs::remove_file(final_dsf);
     }
     fs::rename(part_dsf, final_dsf)?;
+    part_guard.committed = true;
     on_track_progress(1.0, format!("已完成并校验一致: {}", item.title));
 
     Ok(Some(DffRemuxTrackResult {

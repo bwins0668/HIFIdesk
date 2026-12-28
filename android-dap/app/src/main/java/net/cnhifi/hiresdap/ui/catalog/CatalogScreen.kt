@@ -70,6 +70,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -165,7 +166,6 @@ private val BRACKET_SPEC_RE = Regex(
     RegexOption.IGNORE_CASE,
 )
 
-private val NON_ALNUM_RE = Regex("[^\\p{L}\\p{N}]+")
 private val PCM_PAIR_RE = Regex(
     "(?<![\\d.])(16|24|32)\\s*(?:bit)?\\s*[/\\-_\\s]\\s*(384|352\\.8|352|192|176\\.4|176|96|88\\.2|88|48|44\\.1|44)(?:\\s*k(?:hz)?)?(?![\\d.])",
     RegexOption.IGNORE_CASE,
@@ -176,7 +176,6 @@ private val BIT_24_SPEC_RE = Regex(
     RegexOption.IGNORE_CASE,
 )
 private val ARTIST_TITLE_SPLIT_RE = Regex("^(.{1,48}?)\\s*[-—–－]\\s*(《.+》|.+)$")
-private val BOOK_TITLE_WRAP_RE = Regex("[《》〈〉「」『』]")
 private val YEAR_4_DIGIT_RE = Regex("^(?:19|20)\\d{2}$")
 
 private val TRAD_TO_SIMP_MAP: Map<Char, Char> = mapOf(
@@ -264,14 +263,24 @@ private val SCROLL_MAP_SAVER: androidx.compose.runtime.saveable.Saver<MutableMap
         },
     )
 
-private data class LocalMatchBadgeInfo(
+internal data class LocalMatchBadgeInfo(
     val owned: Boolean,
     val upgradeable: Boolean,
 )
 
-private data class LocalOwnedSpec(
+@Immutable
+internal data class LocalOwnedEntry(
     val maxScore: Int,
+    val bestDigest: OwnedAlbumDigest,
 )
+
+@Immutable
+internal data class LocalOwnedLookupIndex(
+    val byKey: Map<String, LocalOwnedEntry> = emptyMap(),
+    val byAlbumId: Map<String, LocalOwnedEntry> = emptyMap(),
+) {
+    fun isEmpty(): Boolean = byKey.isEmpty() && byAlbumId.isEmpty()
+}
 
 private data class CoverAudioSpec(
     val format: String,
@@ -502,7 +511,7 @@ fun CatalogScreen(
 
     // Live lightweight ownership lookup built from `ownedAlbumDigests` (0ms update on local delete)
     val localLookup = remember(ownedDigests) {
-        buildLocalOwnedLookup(ownedDigests)
+        buildLocalOwnedLookupIndex(ownedDigests)
     }
 
     val showFilterSection =
@@ -3162,37 +3171,113 @@ private fun foldFullWidthAndTradCjk(raw: String): String {
     return sb.toString()
 }
 
+private fun stripBookTitleQuotesFast(raw: String): String {
+    var hasQuote = false
+    for (ch in raw) {
+        if (ch == '《' || ch == '》' || ch == '〈' || ch == '〉' || ch == '「' || ch == '」' || ch == '『' || ch == '』') {
+            hasQuote = true
+            break
+        }
+    }
+    if (!hasQuote) return raw
+    val sb = StringBuilder(raw.length)
+    for (ch in raw) {
+        if (ch != '《' && ch != '》' && ch != '〈' && ch != '〉' && ch != '「' && ch != '」' && ch != '『' && ch != '』') {
+            sb.append(ch)
+        }
+    }
+    return sb.toString()
+}
+
+private fun retainLettersAndDigitsFast(raw: String): String {
+    val sb = StringBuilder(raw.length)
+    var i = 0
+    while (i < raw.length) {
+        val cp = raw.codePointAt(i)
+        if (Character.isLetterOrDigit(cp)) {
+            sb.appendCodePoint(cp)
+        }
+        i += Character.charCount(cp)
+    }
+    return sb.toString()
+}
+
 internal fun splitArtistAndAlbumTitle(rawTitle: String, rawArtist: String = ""): Pair<String, String> {
     val cleanTitle = foldFullWidthAndTradCjk(rawTitle).trim()
     val cleanArtist = foldFullWidthAndTradCjk(rawArtist).trim()
-    val m = ARTIST_TITLE_SPLIT_RE.matchEntire(cleanTitle)
-    if (m != null) {
-        val left = m.groupValues[1].trim()
-        val right = m.groupValues[2].trim().replace(BOOK_TITLE_WRAP_RE, "").trim()
-        val looksLikeArtistPrefix = cleanArtist.isEmpty() ||
-            normalizeCjkAlbumMatchKey(left) == normalizeCjkAlbumMatchKey(cleanArtist) ||
-            (m.groupValues[2].contains('《') && left.length in 1..20)
-        if (looksLikeArtistPrefix && left.isNotEmpty() && right.isNotEmpty() && !YEAR_4_DIGIT_RE.matches(left)) {
-            return (if (cleanArtist.isNotEmpty()) cleanArtist else left) to right
+    var hasDash = false
+    for (ch in cleanTitle) {
+        if (ch == '-' || ch == '—' || ch == '–' || ch == '－') {
+            hasDash = true
+            break
         }
     }
-    return cleanArtist to cleanTitle.replace(BOOK_TITLE_WRAP_RE, "").trim()
+    if (hasDash) {
+        val m = ARTIST_TITLE_SPLIT_RE.matchEntire(cleanTitle)
+        if (m != null) {
+            val left = m.groupValues[1].trim()
+            val right = stripBookTitleQuotesFast(m.groupValues[2].trim()).trim()
+            val looksLikeArtistPrefix = cleanArtist.isEmpty() ||
+                normalizeCjkAlbumMatchKey(left) == normalizeCjkAlbumMatchKey(cleanArtist) ||
+                (m.groupValues[2].contains('《') && left.length in 1..20)
+            if (looksLikeArtistPrefix && left.isNotEmpty() && right.isNotEmpty() && !YEAR_4_DIGIT_RE.matches(left)) {
+                return (if (cleanArtist.isNotEmpty()) cleanArtist else left) to right
+            }
+        }
+    }
+    return cleanArtist to stripBookTitleQuotesFast(cleanTitle).trim()
 }
 
 internal fun normalizeCjkAlbumMatchKey(raw: String): String {
-    val base = foldFullWidthAndTradCjk(raw)
-        .lowercase(Locale.US)
-        .replace(BOOK_TITLE_WRAP_RE, " ")
-        .trim()
+    if (raw.isEmpty()) return ""
+    val sb = StringBuilder(raw.length)
+    var hasBracket = false
+    for (ch in raw) {
+        val mapped = when {
+            ch == '\u3000' -> ' '
+            ch in '\uFF01'..'\uFF5E' -> (ch.code - 0xFEE0).toChar()
+            ch == '《' || ch == '》' || ch == '〈' || ch == '〉' ||
+                ch == '「' || ch == '」' || ch == '『' || ch == '』' -> ' '
+            else -> TRAD_TO_SIMP_MAP[ch] ?: ch
+        }
+        val lc = if (mapped in 'A'..'Z') (mapped.code + 32).toChar() else mapped.lowercaseChar()
+        if (lc == '(' || lc == '[' || lc == '【') {
+            hasBracket = true
+        }
+        sb.append(lc)
+    }
+    val base = sb.toString().trim()
     if (base.isEmpty()) return ""
-    val stripped = base
-        .replace(BRACKET_SPEC_RE, " ")
-        .replace(NON_ALNUM_RE, "")
-        .trim()
-    return stripped.ifEmpty { base.replace(NON_ALNUM_RE, "").trim() }
+    if (!hasBracket) {
+        return retainLettersAndDigitsFast(base)
+    }
+    val stripped = retainLettersAndDigitsFast(base.replace(BRACKET_SPEC_RE, " "))
+    return stripped.ifEmpty { retainLettersAndDigitsFast(base) }
 }
 
 private fun normalizeAlbumMatchKey(raw: String): String = normalizeCjkAlbumMatchKey(raw)
+
+internal fun computeOwnedDigestCatalogScore(digest: OwnedAlbumDigest): Int {
+    val tierIsHires = digest.resTier.equals("hires", ignoreCase = true) ||
+        digest.resTier.equals("dsd", ignoreCase = true)
+    val computedScore = computeCatalogSpecScore(
+        badge = digest.formatBadge,
+        sampleRate = digest.sampleRate,
+        bitDepth = digest.bitDepth,
+        isHires = tierIsHires,
+    )
+    return if (computedScore > 0) {
+        computedScore
+    } else if (digest.specScore > 0L) {
+        when {
+            digest.specScore >= 1_000_000_000L -> 800
+            digest.specScore >= 800_000L -> 680
+            else -> 400
+        }
+    } else {
+        0
+    }
+}
 
 private fun scorePcmSpec(bitDepth: Int, sampleRateHz: Int): Int {
     if (bitDepth >= 24) {
@@ -3362,50 +3447,49 @@ private fun parseCatalogCoverAudioSpec(rawBadge: String, isHires: Boolean): Cove
     return CoverAudioSpec(format = fallbackFormat, sampleRate = 0, bitDepth = fallbackBitDepth)
 }
 
-private fun buildLocalOwnedLookup(ownedDigests: List<OwnedAlbumDigest>): Map<String, LocalOwnedSpec> {
-    if (ownedDigests.isEmpty()) return emptyMap()
-    val map = HashMap<String, LocalOwnedSpec>(ownedDigests.size * 4)
-    fun register(key: String, score: Int) {
+internal fun buildLocalOwnedLookupIndex(ownedDigests: List<OwnedAlbumDigest>): LocalOwnedLookupIndex {
+    if (ownedDigests.isEmpty()) return LocalOwnedLookupIndex()
+    val map = HashMap<String, LocalOwnedEntry>(ownedDigests.size * 4)
+    val byId = HashMap<String, LocalOwnedEntry>(ownedDigests.size * 2)
+
+    fun register(key: String, entry: LocalOwnedEntry) {
         if (key.isEmpty()) return
         val prev = map[key]
-        if (prev == null || score > prev.maxScore) {
-            map[key] = LocalOwnedSpec(maxScore = score)
+        if (
+            prev == null ||
+            entry.maxScore > prev.maxScore ||
+            (entry.maxScore == prev.maxScore && entry.bestDigest.specScore > prev.bestDigest.specScore)
+        ) {
+            map[key] = entry
         }
     }
+
     for (digest in ownedDigests) {
-        val tierIsHires = digest.resTier.equals("hires", ignoreCase = true) ||
-            digest.resTier.equals("dsd", ignoreCase = true)
-        val computedScore = computeCatalogSpecScore(
-            badge = digest.formatBadge,
-            sampleRate = digest.sampleRate,
-            bitDepth = digest.bitDepth,
-            isHires = tierIsHires,
-        )
-        val score = if (computedScore > 0) {
-            computedScore
-        } else if (digest.specScore > 0L) {
-            when {
-                digest.specScore >= 1_000_000_000L -> 800
-                digest.specScore >= 800_000L -> 680
-                else -> 400
-            }
-        } else {
-            0
+        val score = computeOwnedDigestCatalogScore(digest)
+        val entry = LocalOwnedEntry(maxScore = score, bestDigest = digest)
+        if (digest.albumId.isNotBlank()) {
+            byId[digest.albumId] = entry
         }
 
         // Index normalized cross-edition workKey directly (`artist::title` or `title`)
         val workKey = digest.workKey.trim()
         if (workKey.isNotEmpty()) {
-            register(workKey, score)
+            register(workKey, entry)
             val sepIdx = workKey.indexOf("::")
             if (sepIdx >= 0) {
-                val wkArtist = workKey.substring(0, sepIdx)
-                val wkTitle = workKey.substring(sepIdx + 2)
+                val wkArtist = normalizeCjkAlbumMatchKey(workKey.substring(0, sepIdx))
+                val wkTitle = normalizeCjkAlbumMatchKey(workKey.substring(sepIdx + 2))
                 if (wkArtist.isNotEmpty() && wkTitle.isNotEmpty()) {
-                    register("$wkArtist$wkTitle", score)
+                    register("$wkArtist::$wkTitle", entry)
+                    register("$wkArtist$wkTitle", entry)
                 }
                 if (wkTitle.isNotEmpty() && !YEAR_4_DIGIT_RE.matches(wkTitle)) {
-                    register(wkTitle, score)
+                    register(wkTitle, entry)
+                }
+            } else {
+                val wkNorm = normalizeCjkAlbumMatchKey(workKey)
+                if (wkNorm.isNotEmpty() && !YEAR_4_DIGIT_RE.matches(wkNorm)) {
+                    register(wkNorm, entry)
                 }
             }
         }
@@ -3415,25 +3499,25 @@ private fun buildLocalOwnedLookup(ownedDigests: List<OwnedAlbumDigest>): Map<Str
         val rawTitleKey = normalizeAlbumMatchKey(digest.title)
         val isGenericYearOnly = YEAR_4_DIGIT_RE.matches(titleKey)
         if (!isGenericYearOnly) {
-            register(titleKey, score)
+            register(titleKey, entry)
         }
         if (rawTitleKey != titleKey && !YEAR_4_DIGIT_RE.matches(rawTitleKey)) {
-            register(rawTitleKey, score)
+            register(rawTitleKey, entry)
         }
         if (artistPart.isNotBlank() && artistPart != "未知艺人" && artistPart != "群星") {
             val artistKey = normalizeAlbumMatchKey(artistPart)
             if (artistKey.isNotEmpty() && titleKey.isNotEmpty()) {
-                register("$artistKey::$titleKey", score)
-                register("$artistKey$titleKey", score)
+                register("$artistKey::$titleKey", entry)
+                register("$artistKey$titleKey", entry)
             }
         }
     }
-    return map
+    return LocalOwnedLookupIndex(byKey = map, byAlbumId = byId)
 }
 
-private fun resolveLocalMatchBadge(
+internal fun resolveLocalMatchBadge(
     album: AlbumCard,
-    localLookup: Map<String, LocalOwnedSpec>,
+    localLookup: LocalOwnedLookupIndex,
     liveLookupAuthoritative: Boolean,
 ): LocalMatchBadgeInfo {
     // Evaluate live ownedAlbumDigests lookup FIRST whenever initialized/loaded so deleting a
@@ -3445,13 +3529,14 @@ private fun resolveLocalMatchBadge(
         val (artistPart, titlePart) = splitArtistAndAlbumTitle(album.title, album.artist)
         val titleKey = normalizeAlbumMatchKey(titlePart)
         val artistKey = normalizeAlbumMatchKey(artistPart)
+        val byKey = localLookup.byKey
         val match = when {
             artistKey.isNotEmpty() && titleKey.isNotEmpty() ->
-                localLookup["$artistKey::$titleKey"]
-                    ?: localLookup["$artistKey$titleKey"]
-                    ?: if (!YEAR_4_DIGIT_RE.matches(titleKey)) localLookup[titleKey] else null
+                byKey["$artistKey::$titleKey"]
+                    ?: byKey["$artistKey$titleKey"]
+                    ?: if (!YEAR_4_DIGIT_RE.matches(titleKey)) byKey[titleKey] else null
             titleKey.isNotEmpty() && !YEAR_4_DIGIT_RE.matches(titleKey) ->
-                localLookup[titleKey]
+                byKey[titleKey]
             else -> null
         } ?: return LocalMatchBadgeInfo(owned = false, upgradeable = false)
         val onlineScore = computeCatalogSpecScore(album.formatBadge, 0, 0, album.isHires)

@@ -63,6 +63,20 @@ const BODY_CLAIM_BLOCKS: usize = 4;
 const PRIORITY_CLAIM_BLOCKS: usize = 2;
 /// Maximum retry attempts per chunk/block before marking the session failed.
 const MAX_CHUNK_RETRIES: u32 = 4;
+
+static PROGRESSIVE_STREAM_HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
+    Client::builder()
+        .http1_only()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(12))
+        .read_timeout(Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_max_idle_per_host(PROGRESSIVE_WORKER_COUNT + 2)
+        .redirect(reqwest::redirect::Policy::limited(8))
+        .build()
+        .unwrap_or_else(|_| Client::new())
+});
 /// Reader Condvar wait slice so cancellation and state errors are observed promptly.
 const READER_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -1385,17 +1399,7 @@ impl ProgressiveCloudStager {
             AppError::Io(format!("创建云播缓存目录失败 ({}): {e}", dir.display()))
         })?;
 
-        let http = Client::builder()
-            .http1_only()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(12))
-            .read_timeout(Duration::from_secs(30))
-            .tcp_nodelay(true)
-            .tcp_keepalive(Duration::from_secs(30))
-            .pool_max_idle_per_host(PROGRESSIVE_WORKER_COUNT + 2)
-            .redirect(reqwest::redirect::Policy::limited(8))
-            .build()
-            .map_err(|e| AppError::Network(format!("初始化云播 HTTP 客户端失败: {e}")))?;
+        let http = PROGRESSIVE_STREAM_HTTP_CLIENT.clone();
 
         let lru = Self::rebuild_lru_from_disk(&dir);
         let stager = Self {

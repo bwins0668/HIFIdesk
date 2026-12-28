@@ -114,6 +114,7 @@ object ThumbDiskCache {
     private const val MAX_REMOTE_IMAGE_BYTES = 8 * 1024 * 1024
     private const val MAX_EMBEDDED_COVER_BYTES = 16 * 1024 * 1024
     private const val MAX_NEGATIVE_CACHE_ENTRIES = 1024
+    private const val MAX_GENERATION_ENTRIES = 2048
     private const val DISK_TRIM_WRITE_INTERVAL = 64
     private const val THUMB_DIR_NAME = "thumbs_256"
     private const val FULL_STAGE_DIR_NAME = "thumbs_600"
@@ -154,14 +155,24 @@ object ThumbDiskCache {
     @Volatile
     private var knownCacheDir: File? = null
 
+    @Volatile
+    private var pinnedCoverSource: String? = null
+
     private val quotaTrimScheduled = AtomicBoolean(false)
     private val quotaTrimRunning = AtomicBoolean(false)
     private val diskWriteCounter = AtomicInteger(0)
     private val threadCounter = AtomicInteger(0)
     private val globalGeneration = AtomicLong(0L)
-    private val sourceGenerations = ConcurrentHashMap<String, Long>()
+    private val sourceGenLock = Any()
+    private val sourceGenerations = object : LinkedHashMap<String, Long>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean =
+            size > MAX_GENERATION_ENTRIES
+    }
     private val negativeCacheLock = Any()
-    private val negativeCache = ConcurrentHashMap<String, Long>()
+    private val negativeCache = object : LinkedHashMap<String, Long>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean =
+            size > MAX_NEGATIVE_CACHE_ENTRIES
+    }
 
     private val _invalidationEvents = MutableSharedFlow<String>(
         extraBufferCapacity = 64,
@@ -222,9 +233,29 @@ object ThumbDiskCache {
 
     fun currentGeneration(): Long = globalGeneration.get()
 
+    fun setPinnedCoverSource(pathOrUrl: String?) {
+        pinnedCoverSource = normalizeSource(pathOrUrl)
+    }
+
+    internal fun computeUiHiddenTargetBytes(maxBytes: Int): Int =
+        (maxBytes / 4).coerceAtLeast(2 * 1024 * 1024)
+
+    private fun getSourceGeneration(normalizedSource: String): Long =
+        synchronized(sourceGenLock) { sourceGenerations[normalizedSource] ?: 0L }
+
+    private fun incrementSourceGeneration(normalizedSource: String): Long =
+        synchronized(sourceGenLock) {
+            val next = (sourceGenerations[normalizedSource] ?: 0L) + 1L
+            sourceGenerations[normalizedSource] = next
+            next
+        }
+
+    private fun isNegativeCached(key: String): Boolean =
+        synchronized(negativeCacheLock) { negativeCache.containsKey(key) }
+
     fun getGeneration(pathOrUrl: String?): Long {
         val normalized = normalizeSource(pathOrUrl) ?: return globalGeneration.get()
-        return sourceGenerations[normalized] ?: 0L
+        return getSourceGeneration(normalized)
     }
 
     fun isAudioCoverUri(source: String?): Boolean {
@@ -272,7 +303,7 @@ object ThumbDiskCache {
         isBookletPage: Boolean = false,
     ): Bitmap? {
         val normalized = normalizeSource(pathOrUrl) ?: return null
-        val sourceGen = sourceGenerations[normalized] ?: 0L
+        val sourceGen = getSourceGeneration(normalized)
         val memKey = buildMemoryKey(normalized, isFullStage, isBookletPage, cacheBust, sourceGen)
         val cached = memoryCache.get(memKey) ?: return null
         if (cached.isRecycled) {
@@ -294,7 +325,7 @@ object ThumbDiskCache {
             knownCacheDir = appCtx.cacheDir
         }
         val normalized = normalizeSource(pathOrUrl) ?: return null
-        val requestGen = sourceGenerations[normalized] ?: 0L
+        val requestGen = getSourceGeneration(normalized)
         val memKey = buildMemoryKey(normalized, isFullStage, isBookletPage, cacheBust, requestGen)
 
         memoryCache.get(memKey)?.let { cached ->
@@ -322,12 +353,15 @@ object ThumbDiskCache {
 
     private fun invalidateMemoryAndInFlight(normalized: String) {
         globalGeneration.incrementAndGet()
-        sourceGenerations.compute(normalized) { _, prev -> (prev ?: 0L) + 1L }
+        incrementSourceGeneration(normalized)
 
         val negPrefix = "$normalized|"
-        for (k in negativeCache.keys) {
-            if (k.startsWith(negPrefix)) {
-                negativeCache.remove(k)
+        synchronized(negativeCacheLock) {
+            val it = negativeCache.entries.iterator()
+            while (it.hasNext()) {
+                if (it.next().key.startsWith(negPrefix)) {
+                    it.remove()
+                }
             }
         }
 
@@ -387,8 +421,8 @@ object ThumbDiskCache {
 
     fun invalidateAll(context: Context? = null) {
         globalGeneration.incrementAndGet()
-        sourceGenerations.clear()
-        negativeCache.clear()
+        synchronized(sourceGenLock) { sourceGenerations.clear() }
+        synchronized(negativeCacheLock) { negativeCache.clear() }
         memoryCache.evictAll()
 
         synchronized(inFlightLock) {
@@ -425,17 +459,32 @@ object ThumbDiskCache {
         }
     }
 
+    private fun touchPinnedCoverEntries() {
+        val pinned = pinnedCoverSource ?: return
+        for (k in memoryCache.snapshot().keys) {
+            if (matchesMemoryKeySource(k, pinned)) {
+                memoryCache.get(k)
+            }
+        }
+    }
+
     @Suppress("DEPRECATION")
     fun trimMemory(level: Int) {
         when {
             level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE -> memoryCache.evictAll()
             level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
-                level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ->
+                level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> {
+                touchPinnedCoverEntries()
                 memoryCache.trimToSize((memoryCacheMaxBytes / 5).coerceAtLeast(2 * 1024 * 1024))
-            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ->
+            }
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
+                touchPinnedCoverEntries()
                 memoryCache.trimToSize((memoryCacheMaxBytes / 3).coerceAtLeast(4 * 1024 * 1024))
-            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ->
-                memoryCache.trimToSize((memoryCacheMaxBytes / 2).coerceAtLeast(6 * 1024 * 1024))
+            }
+            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> {
+                touchPinnedCoverEntries()
+                memoryCache.trimToSize(computeUiHiddenTargetBytes(memoryCacheMaxBytes))
+            }
             level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE ->
                 memoryCache.trimToSize((memoryCacheMaxBytes * 2 / 3).coerceAtLeast(6 * 1024 * 1024))
         }
@@ -527,7 +576,7 @@ object ThumbDiskCache {
                 cancelled = req.cancelled,
             )
 
-            val latestGen = sourceGenerations[req.source] ?: 0L
+            val latestGen = getSourceGeneration(req.source)
             val stillValid = !req.cancelled.get() && latestGen == req.generation
 
             if (stillValid && loaded != null && !loaded.isRecycled) {
@@ -582,22 +631,9 @@ object ThumbDiskCache {
 
     private fun recordNegativeCache(key: String) {
         val now = System.currentTimeMillis()
-        if (negativeCache.size >= MAX_NEGATIVE_CACHE_ENTRIES && !negativeCache.containsKey(key)) {
-            synchronized(negativeCacheLock) {
-                if (negativeCache.size >= MAX_NEGATIVE_CACHE_ENTRIES) {
-                    val targetRemove =
-                        (negativeCache.size - (MAX_NEGATIVE_CACHE_ENTRIES * 3 / 4)).coerceAtLeast(1)
-                    val oldestKeys = negativeCache.entries
-                        .sortedBy { it.value }
-                        .take(targetRemove)
-                        .map { it.key }
-                    for (k in oldestKeys) {
-                        negativeCache.remove(k)
-                    }
-                }
-            }
+        synchronized(negativeCacheLock) {
+            negativeCache[key] = now
         }
-        negativeCache[key] = now
     }
 
     private fun matchesMemoryKeySource(key: String, normalizedSource: String): Boolean {
@@ -790,7 +826,7 @@ object ThumbDiskCache {
         }
 
         val negKey = if (isAudioCover) buildNegativeKey(source, versionTag) else null
-        if (negKey != null && negativeCache.containsKey(negKey)) {
+        if (negKey != null && isNegativeCached(negKey)) {
             return null
         }
 
@@ -838,7 +874,7 @@ object ThumbDiskCache {
             }
         } ?: return null
 
-        if (!cancelled.get() && !decoded.isRecycled && (sourceGenerations[source] ?: 0L) == sourceGeneration) {
+        if (!cancelled.get() && !decoded.isRecycled && getSourceGeneration(source) == sourceGeneration) {
             persistThumbAtomic(decoded, diskFile, jpegQuality)
         }
         return decoded.takeIf { !it.isRecycled }

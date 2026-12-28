@@ -315,8 +315,8 @@ class HiResPlaybackService : Service() {
 
     private var pendingTapSkipFallback: Runnable? = null
 
-    private val albumTitleCache = ConcurrentHashMap<String, String>()
-    private val negativeAlbumTitleIds = ConcurrentHashMap.newKeySet<String>()
+    private val albumTitleCache = BoundedLruMap<String, String>(MAX_ALBUM_TITLE_CACHE_ENTRIES)
+    private val negativeAlbumTitleIds = BoundedLruSet<String>(MAX_ALBUM_TITLE_CACHE_ENTRIES)
     private val albumBriefMissingLogged = AtomicBoolean(false)
 
     private var noisyReceiverRegistered = false
@@ -687,9 +687,12 @@ class HiResPlaybackService : Service() {
         // HiResDapApp.onTrimMemory is the single process-wide dispatcher for
         // ThumbDiskCache.trimMemory(level) and NativeBridge.onTrimMemorySafe(level).
         // Keep only service-local cleanup here to prevent duplicate trim cascades.
-        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+        if (level >= TRIM_MEMORY_COMPLETE) {
             albumTitleCache.clear()
             negativeAlbumTitleIds.clear()
+        } else if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            albumTitleCache.trimToSize(MAX_ALBUM_TITLE_CACHE_ENTRIES / 2)
+            negativeAlbumTitleIds.trimToSize(MAX_ALBUM_TITLE_CACHE_ENTRIES / 2)
         }
         if (level >= TRIM_MEMORY_MODERATE && !isCurrentlyPlaying()) {
             lastArtworkKey = null
@@ -758,6 +761,7 @@ class HiResPlaybackService : Service() {
         releaseWakeLock()
         forceReleaseCommandWakeLock()
         releaseTransferLocks()
+        ThumbDiskCache.setPinnedCoverSource(null)
 
         serviceScope.cancel()
         runCatching { usbDacController.stopMonitoring() }
@@ -2556,9 +2560,6 @@ class HiResPlaybackService : Service() {
                 return@runCatching null
             }
             if (root.isNull("data")) {
-                if (negativeAlbumTitleIds.size >= MAX_ALBUM_TITLE_CACHE_ENTRIES) {
-                    negativeAlbumTitleIds.clear()
-                }
                 negativeAlbumTitleIds.add(clean)
                 return@runCatching null
             }
@@ -2566,9 +2567,6 @@ class HiResPlaybackService : Service() {
             val albumObj = data.optJSONObject("album") ?: data
             val title = albumObj.optString("title", "").trim()
             if (title.isNotEmpty() && !isBareCodecToken(title)) {
-                if (albumTitleCache.size >= MAX_ALBUM_TITLE_CACHE_ENTRIES) {
-                    albumTitleCache.clear()
-                }
                 albumTitleCache[clean] = title
                 title
             } else {
@@ -2603,10 +2601,12 @@ class HiResPlaybackService : Service() {
 
     private suspend fun resolveNotificationArtwork(coverKey: String?): Bitmap? {
         if (coverKey.isNullOrBlank()) {
+            ThumbDiskCache.setPinnedCoverSource(null)
             lastArtworkKey = null
             lastArtworkBitmap = null
             return null
         }
+        ThumbDiskCache.setPinnedCoverSource(coverKey)
         if (coverKey == lastArtworkKey && lastArtworkBitmap?.isRecycled == false) {
             return lastArtworkBitmap
         }
@@ -3296,5 +3296,80 @@ class HiResPlaybackService : Service() {
                 }
             }.getOrNull()
         }
+    }
+}
+
+/**
+ * Thread-safe O(1) bounded access-order LRU map eliminating `.clear()` cache cliffs
+ * during sustained multi-thousand-track DAP sessions and `TRIM_MEMORY_RUNNING_LOW`.
+ */
+internal class BoundedLruMap<K, V>(private val maxEntries: Int) {
+    private val lock = Any()
+    private val limit = maxEntries.coerceAtLeast(1)
+    private val backing = object : LinkedHashMap<K, V>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>?): Boolean =
+            size > limit
+    }
+
+    operator fun get(key: K): V? = synchronized(lock) { backing[key] }
+
+    operator fun set(key: K, value: V) {
+        synchronized(lock) { backing[key] = value }
+    }
+
+    val size: Int
+        get() = synchronized(lock) { backing.size }
+
+    fun trimToSize(targetSize: Int) {
+        val target = targetSize.coerceAtLeast(0)
+        synchronized(lock) {
+            if (backing.size <= target) return
+            val it = backing.entries.iterator()
+            while (backing.size > target && it.hasNext()) {
+                it.next()
+                it.remove()
+            }
+        }
+    }
+
+    fun clear() {
+        synchronized(lock) { backing.clear() }
+    }
+}
+
+/**
+ * Thread-safe O(1) bounded access-order LRU set eliminating `.clear()` cache cliffs.
+ */
+internal class BoundedLruSet<E>(private val maxEntries: Int) {
+    private val lock = Any()
+    private val limit = maxEntries.coerceAtLeast(1)
+    private val backing = object : LinkedHashMap<E, Boolean>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<E, Boolean>?): Boolean =
+            size > limit
+    }
+
+    operator fun contains(element: E): Boolean = synchronized(lock) { backing[element] != null }
+
+    fun add(element: E) {
+        synchronized(lock) { backing[element] = true }
+    }
+
+    val size: Int
+        get() = synchronized(lock) { backing.size }
+
+    fun trimToSize(targetSize: Int) {
+        val target = targetSize.coerceAtLeast(0)
+        synchronized(lock) {
+            if (backing.size <= target) return
+            val it = backing.entries.iterator()
+            while (backing.size > target && it.hasNext()) {
+                it.next()
+                it.remove()
+            }
+        }
+    }
+
+    fun clear() {
+        synchronized(lock) { backing.clear() }
     }
 }

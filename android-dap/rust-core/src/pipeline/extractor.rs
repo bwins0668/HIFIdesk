@@ -517,12 +517,17 @@ pub fn discover_archive_groups(dir: &Path) -> AppResult<Vec<ArchiveGroup>> {
 
     let mut files_by_dir: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     for entry in WalkDir::new(dir)
+        .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
             if e.depth() == 0 {
                 return true;
             }
-            if e.file_type().is_dir() {
+            let ft = e.file_type();
+            if ft.is_symlink() {
+                return false;
+            }
+            if ft.is_dir() {
                 if let Some(name) = e.file_name().to_str() {
                     if is_internal_extract_temp_dir_name(name) {
                         return false;
@@ -533,7 +538,7 @@ pub fn discover_archive_groups(dir: &Path) -> AppResult<Vec<ArchiveGroup>> {
         })
         .filter_map(|e| e.ok())
     {
-        if entry.file_type().is_file() {
+        if !entry.file_type().is_symlink() && entry.file_type().is_file() {
             let p = entry.path().to_path_buf();
             if is_ignored_temp_or_doc(&p) {
                 continue;
@@ -2089,8 +2094,10 @@ pub fn recover_mojibaked_gbk_name(name: &str) -> Option<String> {
 pub fn fix_garbled_gbk_filenames(dir: &Path) -> usize {
     let mut paths: Vec<PathBuf> = WalkDir::new(dir)
         .min_depth(1)
+        .follow_links(false)
         .into_iter()
         .filter_map(|e| e.ok())
+        .filter(|e| !e.file_type().is_symlink())
         .map(|e| e.into_path())
         .collect();
 
@@ -2273,9 +2280,10 @@ pub fn is_audio_file(path: &Path) -> bool {
 /// Scan `dir` recursively and collect all recognized audio files.
 pub fn find_audio_files(dir: &Path) -> Vec<PathBuf> {
     WalkDir::new(dir)
+        .follow_links(false)
         .into_iter()
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file() && is_audio_file(e.path()))
+        .filter(|e| !e.file_type().is_symlink() && e.file_type().is_file() && is_audio_file(e.path()))
         .map(|e| e.into_path())
         .collect()
 }
@@ -2636,9 +2644,10 @@ pub fn filter_extracted_tracks_by_names(dir: &Path, selected_track_names: &[Stri
     }
 
     let track_files: Vec<PathBuf> = WalkDir::new(dir)
+        .follow_links(false)
         .into_iter()
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file() && is_filterable_track_file(e.path()))
+        .filter(|e| !e.file_type().is_symlink() && e.file_type().is_file() && is_filterable_track_file(e.path()))
         .map(|e| e.into_path())
         .collect();
 
@@ -2739,9 +2748,10 @@ pub fn filter_extracted_tracks_by_names(dir: &Path, selected_track_names: &[Stri
 
     let mut subdirs: Vec<PathBuf> = WalkDir::new(dir)
         .min_depth(1)
+        .follow_links(false)
         .into_iter()
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_dir())
+        .filter(|e| !e.file_type().is_symlink() && e.file_type().is_dir())
         .map(|e| e.into_path())
         .collect();
     subdirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
