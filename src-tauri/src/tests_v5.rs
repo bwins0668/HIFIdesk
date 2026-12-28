@@ -181,9 +181,9 @@ fn generate_synthetic_cdda_range(start_lba: u32, sector_count: u32) -> Vec<u8> {
 
 #[test]
 fn test_v5_version_and_settings_defaults() {
-    assert_eq!(CURRENT_APP_VERSION, "16.0.0");
-    assert_eq!(parse_semver_tuple(CURRENT_APP_VERSION), (16, 0, 0));
-    assert_eq!(format_display_version(CURRENT_APP_VERSION), "16.0");
+    assert_eq!(CURRENT_APP_VERSION, "17.0.0");
+    assert_eq!(parse_semver_tuple(CURRENT_APP_VERSION), (17, 0, 0));
+    assert_eq!(format_display_version(CURRENT_APP_VERSION), "17.0");
 
     let settings = AppSettings::default();
     assert!(settings.release_exclusive_on_pause);
@@ -919,14 +919,26 @@ fn test_v5_optical_ripper_secure_double_read_and_cancel() {
     assert_eq!(cancel_res.tracks_ripped, 0);
 
     let cancel_out_dir = PathBuf::from(&cancel_res.output_dir);
-    let leftover_files: Vec<_> = fs::read_dir(&cancel_out_dir)
-        .expect("read cancel output dir")
-        .filter_map(Result::ok)
-        .collect();
     assert!(
-        leftover_files.is_empty(),
-        "no .wav.part or partial output files may remain after cancellation"
+        !cancel_out_dir.exists(),
+        "newly created empty cancel output dir must be removed on zero-track cancellation"
     );
+
+    let cancel_out = tmp.path().join("cancel_out");
+    if cancel_out.exists() {
+        let leftover_parts: Vec<_> = fs::read_dir(&cancel_out)
+            .expect("read cancel_out parent dir")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                name.ends_with(".wav.part") || name.ends_with(".part")
+            })
+            .collect();
+        assert!(
+            leftover_parts.is_empty(),
+            "no .wav.part or .part leftover files may remain under cancel_out after cancellation"
+        );
+    }
 }
 
 // ============================================================================

@@ -46,6 +46,19 @@ const MAX_LIST_DEPTH: usize = 12;
 const FILEMETAS_BATCH_SIZE: usize = 100;
 /// Refresh access token proactively when fewer than 5 minutes remain.
 const TOKEN_REFRESH_LEAD_SECS: i64 = 300;
+/// Hard streaming byte cap for Baidu OAuth / xpan API text responses (matches `baidu::transfer`).
+const MAX_BAIDU_OAUTH_HTTP_TEXT_BYTES: usize = 8 * 1024 * 1024;
+const BAIDU_OAUTH_HTTP_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn read_bounded_http_text(resp: reqwest::Response) -> AppResult<String> {
+    crate::artwork::read_bounded_text(
+        resp,
+        MAX_BAIDU_OAUTH_HTTP_TEXT_BYTES,
+        BAIDU_OAUTH_HTTP_CHUNK_TIMEOUT,
+    )
+    .await
+    .map_err(AppError::Network)
+}
 
 #[derive(Debug, Clone)]
 struct PendingOAuthSession {
@@ -492,7 +505,7 @@ impl BaiduOAuthClient {
         );
 
         let resp = self.http.get(&url).send().await?;
-        let text = resp.text().await?;
+        let text = read_bounded_http_text(resp).await?;
         let token_resp = parse_token_response(&text)?;
         self.persist_tokens(&token_resp)?;
 
@@ -524,7 +537,7 @@ impl BaiduOAuthClient {
         );
 
         let resp = self.http.get(&url).send().await?;
-        let text = resp.text().await?;
+        let text = read_bounded_http_text(resp).await?;
         let token_resp = parse_token_response(&text)?;
         self.persist_tokens(&token_resp)?;
         info!("Refreshed Baidu OAuth access_token successfully");
@@ -728,7 +741,8 @@ impl BaiduOAuthClient {
             "{BAIDU_XPAN_UINFO_URL}?method=uinfo&access_token={}",
             urlencoding::encode(access_token)
         );
-        let text = self.http.get(&url).send().await?.text().await?;
+        let resp = self.http.get(&url).send().await?;
+        let text = read_bounded_http_text(resp).await?;
         let info = parse_uinfo_response(&text)?;
         if let Some(uk) = info.uk.filter(|&n| n > 0) {
             if let Ok(mut guard) = self.cached_uk.write() {
@@ -771,7 +785,8 @@ impl BaiduOAuthClient {
             "{BAIDU_XPAN_QUOTA_URL}?access_token={}&checkfree=1&checkexpire=1",
             urlencoding::encode(access_token)
         );
-        let text = self.http.get(&url).send().await?.text().await?;
+        let resp = self.http.get(&url).send().await?;
+        let text = read_bounded_http_text(resp).await?;
         parse_quota_response(&text)
     }
 
@@ -796,7 +811,7 @@ impl BaiduOAuthClient {
             ("rtype", "0"),
         ];
         let resp = self.http.post(&url).form(&form).send().await?;
-        let text = resp.text().await?;
+        let text = read_bounded_http_text(resp).await?;
         let v: serde_json::Value = serde_json::from_str(&text)?;
         let errno = v.get("errno").and_then(|e| e.as_i64()).unwrap_or(-1);
         // errno 0 = created, -8 = file/dir already exists
@@ -812,7 +827,8 @@ impl BaiduOAuthClient {
                 "{BAIDU_XPAN_FILE_URL}?method=create&access_token={}",
                 urlencoding::encode(&refreshed)
             );
-            let retry_text = self.http.post(&retry_url).form(&form).send().await?.text().await?;
+            let retry_resp = self.http.post(&retry_url).form(&form).send().await?;
+            let retry_text = read_bounded_http_text(retry_resp).await?;
             let rv: serde_json::Value = serde_json::from_str(&retry_text)?;
             let r_errno = rv.get("errno").and_then(|e| e.as_i64()).unwrap_or(-1);
             if r_errno == 0 || r_errno == -8 {
@@ -933,7 +949,8 @@ impl BaiduOAuthClient {
             urlencoding::encode(dir),
             urlencoding::encode(access_token),
         );
-        let text = self.http.get(&url).send().await?.text().await?;
+        let resp = self.http.get(&url).send().await?;
+        let text = read_bounded_http_text(resp).await?;
         parse_file_list_response(&text)
     }
 
@@ -975,7 +992,8 @@ impl BaiduOAuthClient {
             urlencoding::encode(fsids_json),
             urlencoding::encode(access_token),
         );
-        let text = self.http.get(&url).send().await?.text().await?;
+        let resp = self.http.get(&url).send().await?;
+        let text = read_bounded_http_text(resp).await?;
         parse_file_metas_response(&text)
     }
 
@@ -1015,7 +1033,8 @@ impl BaiduOAuthClient {
         );
         let filelist = serde_json::to_string(paths)?;
         let form = [("async", "2"), ("filelist", filelist.as_str())];
-        let text = self.http.post(&url).form(&form).send().await?.text().await?;
+        let resp = self.http.post(&url).form(&form).send().await?;
+        let text = read_bounded_http_text(resp).await?;
         parse_file_manager_response(&text)
     }
 
@@ -1048,7 +1067,7 @@ impl BaiduOAuthClient {
                 .send()
                 .await
             {
-                if let Ok(text) = resp.text().await {
+                if let Ok(text) = read_bounded_http_text(resp).await {
                     let urls = parse_locatedownload_urls(&text, BAIDU_SVIP_P2SP_UA, true);
                     if !urls.is_empty() {
                         debug!(
@@ -1102,7 +1121,7 @@ impl BaiduOAuthClient {
                     .send()
                     .await
                 {
-                    if let Ok(text) = resp.text().await {
+                    if let Ok(text) = read_bounded_http_text(resp).await {
                         let urls = parse_locatedownload_urls(&text, BAIDU_SVIP_P2SP_UA, true);
                         if !urls.is_empty() {
                             debug!(
@@ -1131,7 +1150,7 @@ impl BaiduOAuthClient {
                 .send()
                 .await
             {
-                if let Ok(text) = resp.text().await {
+                if let Ok(text) = read_bounded_http_text(resp).await {
                     let urls = parse_locatedownload_urls(&text, "pan.baidu.com", false);
                     if !urls.is_empty() {
                         debug!(

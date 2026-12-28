@@ -204,6 +204,9 @@ const QueueDrawerContent: React.FC = () => {
   const auditionTrack = useAppStore((s) => s.playback.auditionTrack);
   const gracefulStopMode = useAppStore((s) => s.playback.gracefulStopMode);
   const gracefulStopTargetAt = useAppStore((s) => s.playback.gracefulStopTargetAt);
+  const gracefulStopWaitTrackEnd = useAppStore(
+    (s) => s.playback.gracefulStopWaitTrackEnd,
+  );
   const cloudStreamQueue = useAppStore((s) => s.cloudStreamQueue);
   const cloudStreamLoadingFsId = useAppStore((s) => s.cloudStreamLoadingFsId);
   const localAlbums = useAppStore((s) => s.localAlbums);
@@ -397,21 +400,28 @@ const QueueDrawerContent: React.FC = () => {
 
   const activeStopMode = gracefulStopMode || 'off';
   const isTimedStopActive =
-    activeStopMode === 'timer30' || activeStopMode === 'timer60';
+    activeStopMode === 'timer15' ||
+    activeStopMode === 'timer30' ||
+    activeStopMode === 'timer60' ||
+    activeStopMode === 'timer90';
 
-  // Keep countdown badge fresh only while a timed graceful-stop mode is active and drawer is open
+  // Keep countdown badge fresh every second while a timed graceful-stop mode is active and drawer is open
   useEffect(() => {
     if (!isTimedStopActive || !gracefulStopTargetAt) return;
     const id = window.setInterval(() => {
-      setTimerTick((n) => n + 1);
-    }, 15_000);
+      setTimerTick((n) => (n + 1) % 1_000_000);
+    }, 1000);
     return () => window.clearInterval(id);
   }, [isTimedStopActive, gracefulStopTargetAt]);
 
   const gracefulStopLabel = useMemo(() => {
     void timerTick;
-    return formatGracefulStopLabel(gracefulStopMode, gracefulStopTargetAt);
-  }, [gracefulStopMode, gracefulStopTargetAt, timerTick]);
+    return formatGracefulStopLabel(
+      gracefulStopMode,
+      gracefulStopTargetAt,
+      gracefulStopWaitTrackEnd,
+    );
+  }, [gracefulStopMode, gracefulStopTargetAt, gracefulStopWaitTrackEnd, timerTick]);
 
   // Close inline save-playlist form if switching to cloud stream or queue empties
   useEffect(() => {
@@ -439,6 +449,8 @@ const QueueDrawerContent: React.FC = () => {
           s.cueSplitModalOpen ||
           s.purityModalOpen ||
           s.editionDiffModalOpen ||
+          s.repackageModalOpen ||
+          s.tagFilenameModalOpen ||
           s.batchPurityModalOpen ||
           s.duplicateEditionsModalOpen ||
           s.coverRematchModalOpen ||

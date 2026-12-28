@@ -37,6 +37,9 @@ pub const LIBRARY_COVER_PROGRESS_EVENT: &str = "library:cover-progress";
 
 const MIN_IMAGE_BYTES: usize = 1024;
 const MAX_IMAGE_BYTES: usize = 15 * 1024 * 1024;
+pub(crate) const MAX_ARTWORK_JSON_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const ARTWORK_HTTP_CHUNK_TIMEOUT: Duration = Duration::from_secs(10);
+const COVER_DOWNLOAD_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
 const AUTO_FETCH_COOLDOWN_SECS: i64 = 7 * 86_400;
 const AUTO_FETCH_MIN_SCORE: f32 = 0.45;
 const USER_AGENT: &str = "HiResDesk/5.0 (https://github.com/bwins0668/HIFIdesk)";
@@ -59,6 +62,77 @@ pub(crate) async fn wait_musicbrainz_rate_slot() {
         }
     }
     *guard = Some(tokio::time::Instant::now());
+}
+
+/// Stream an HTTP response body into memory with an upfront `Content-Length` check,
+/// per-chunk timeout, and strict cumulative byte cap (protecting against chunked
+/// responses that omit `Content-Length`).
+pub(crate) async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    chunk_timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+        let cl = resp.content_length().unwrap_or(0);
+        return Err(format!(
+            "response Content-Length ({cl} bytes) exceeds limit ({max_bytes} bytes)"
+        ));
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(max_bytes).min(256 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+
+    loop {
+        let chunk_opt = tokio::time::timeout(chunk_timeout, resp.chunk())
+            .await
+            .map_err(|_| {
+                format!(
+                    "response stream chunk timed out after {}ms",
+                    chunk_timeout.as_millis()
+                )
+            })?
+            .map_err(|e| format!("response stream read error: {e}"))?;
+
+        let Some(chunk) = chunk_opt else {
+            break;
+        };
+
+        if buf
+            .len()
+            .checked_add(chunk.len())
+            .is_none_or(|n| n > max_bytes)
+        {
+            return Err(format!("response body exceeded limit ({max_bytes} bytes)"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    Ok(buf)
+}
+
+/// Stream a bounded HTTP response body and decode UTF-8 (with lossy fallback).
+pub(crate) async fn read_bounded_text(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    chunk_timeout: Duration,
+) -> Result<String, String> {
+    let bytes = read_bounded_bytes(resp, max_bytes, chunk_timeout).await?;
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
+/// Stream a bounded HTTP response body and deserialize JSON via `serde_json::from_slice`.
+pub(crate) async fn read_bounded_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    chunk_timeout: Duration,
+) -> Result<T, String> {
+    let bytes = read_bounded_bytes(resp, max_bytes, chunk_timeout).await?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("JSON decode error: {e}"))
 }
 
 pub(crate) fn regex_or_none(
@@ -435,7 +509,13 @@ impl ArtworkService {
             }
         };
 
-        let json: Value = match resp.json().await {
+        let json: Value = match read_bounded_json(
+            resp,
+            MAX_ARTWORK_JSON_BYTES,
+            ARTWORK_HTTP_CHUNK_TIMEOUT,
+        )
+        .await
+        {
             Ok(v) => v,
             Err(err) => {
                 debug!("NetEase JSON parse failed: {err}");
@@ -593,7 +673,13 @@ impl ArtworkService {
             }
         };
 
-        let json: Value = match resp.json().await {
+        let json: Value = match read_bounded_json(
+            resp,
+            MAX_ARTWORK_JSON_BYTES,
+            ARTWORK_HTTP_CHUNK_TIMEOUT,
+        )
+        .await
+        {
             Ok(v) => v,
             Err(err) => {
                 debug!("iTunes JSON parse failed: {err}");
@@ -673,7 +759,13 @@ impl ArtworkService {
             }
         };
 
-        let json: Value = match resp.json().await {
+        let json: Value = match read_bounded_json(
+            resp,
+            MAX_ARTWORK_JSON_BYTES,
+            ARTWORK_HTTP_CHUNK_TIMEOUT,
+        )
+        .await
+        {
             Ok(v) => v,
             Err(err) => {
                 debug!("Deezer JSON parse failed: {err}");
@@ -797,7 +889,13 @@ impl ArtworkService {
             }
         };
 
-        let json: Value = match resp.json().await {
+        let json: Value = match read_bounded_json(
+            resp,
+            MAX_ARTWORK_JSON_BYTES,
+            ARTWORK_HTTP_CHUNK_TIMEOUT,
+        )
+        .await
+        {
             Ok(v) => v,
             Err(err) => {
                 debug!("MusicBrainz JSON parse failed: {err}");
@@ -946,11 +1044,9 @@ impl ArtworkService {
             }
         }
 
-        let bytes = resp
-            .bytes()
+        let bytes = read_bounded_bytes(resp, MAX_IMAGE_BYTES, COVER_DOWNLOAD_CHUNK_TIMEOUT)
             .await
-            .map_err(|e| AppError::Network(format!("读取封面数据失败: {e}")))?
-            .to_vec();
+            .map_err(|e| AppError::Network(format!("读取封面数据失败: {e}")))?;
         let ext = Self::validate_image_bytes(&bytes)?;
         Ok((bytes, ext.to_string()))
     }
@@ -2388,5 +2484,174 @@ mod tests {
             Some(expected_jpg.to_string_lossy().as_ref())
         );
         assert_eq!(res2.embedded_tracks_updated, 0);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_bytes_and_json_enforce_chunked_and_content_length_caps() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        const TEST_CAP: usize = 4096;
+        let ok_bytes_payload = vec![0x5Au8; 2048];
+        let ok_bytes_srv = ok_bytes_payload.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = tokio::spawn(async move {
+            for _ in 0..5 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 2048];
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+
+                if first_line.contains("/chunked-bytes-ok") {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    if sock.write_all(hdr.as_bytes()).await.is_ok() {
+                        for chunk in ok_bytes_srv.chunks(1024) {
+                            let len_line = format!("{:x}\r\n", chunk.len());
+                            if sock.write_all(len_line.as_bytes()).await.is_err()
+                                || sock.write_all(chunk).await.is_err()
+                                || sock.write_all(b"\r\n").await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        let _ = sock.write_all(b"0\r\n\r\n").await;
+                    }
+                } else if first_line.contains("/chunked-bytes-over") {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    if sock.write_all(hdr.as_bytes()).await.is_ok() {
+                        let chunk = vec![0xCDu8; 1024];
+                        let len_line = format!("{:x}\r\n", chunk.len());
+                        for _ in 0..16 {
+                            if sock.write_all(len_line.as_bytes()).await.is_err()
+                                || sock.write_all(&chunk).await.is_err()
+                                || sock.write_all(b"\r\n").await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        let _ = sock.write_all(b"0\r\n\r\n").await;
+                    }
+                } else if first_line.contains("/cl-over") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        TEST_CAP * 4
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                } else if first_line.contains("/chunked-json-ok") {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    let p1 = b"{\"ok\":true,";
+                    let p2 = b"\"title\":\"Kind of Blue\"}";
+                    if sock.write_all(hdr.as_bytes()).await.is_ok() {
+                        for chunk in [p1.as_slice(), p2.as_slice()] {
+                            let len_line = format!("{:x}\r\n", chunk.len());
+                            if sock.write_all(len_line.as_bytes()).await.is_err()
+                                || sock.write_all(chunk).await.is_err()
+                                || sock.write_all(b"\r\n").await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        let _ = sock.write_all(b"0\r\n\r\n").await;
+                    }
+                } else if first_line.contains("/chunked-json-over") {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    if sock.write_all(hdr.as_bytes()).await.is_ok() {
+                        let prefix = b"{\"blob\":\"";
+                        let _ = sock
+                            .write_all(format!("{:x}\r\n", prefix.len()).as_bytes())
+                            .await;
+                        let _ = sock.write_all(prefix).await;
+                        let _ = sock.write_all(b"\r\n").await;
+                        let chunk = vec![b'a'; 1024];
+                        let len_line = format!("{:x}\r\n", chunk.len());
+                        for _ in 0..16 {
+                            if sock.write_all(len_line.as_bytes()).await.is_err()
+                                || sock.write_all(&chunk).await.is_err()
+                                || sock.write_all(b"\r\n").await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        let suffix = b"\"}";
+                        let _ = sock
+                            .write_all(format!("{:x}\r\n", suffix.len()).as_bytes())
+                            .await;
+                        let _ = sock.write_all(suffix).await;
+                        let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+                    }
+                }
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let base = format!("http://{addr}");
+
+        let resp_ok = client
+            .get(format!("{base}/chunked-bytes-ok"))
+            .send()
+            .await
+            .unwrap();
+        let got_bytes = read_bounded_bytes(resp_ok, TEST_CAP, Duration::from_secs(5))
+            .await
+            .expect("chunked bytes within cap must succeed");
+        assert_eq!(got_bytes, ok_bytes_payload);
+
+        let resp_over = client
+            .get(format!("{base}/chunked-bytes-over"))
+            .send()
+            .await
+            .unwrap();
+        let err_over = read_bounded_bytes(resp_over, TEST_CAP, Duration::from_secs(5))
+            .await
+            .expect_err("oversized chunked bytes must fail");
+        assert!(err_over.contains("exceeded limit"), "unexpected err: {err_over}");
+
+        let resp_cl = client.get(format!("{base}/cl-over")).send().await.unwrap();
+        let err_cl = read_bounded_bytes(resp_cl, TEST_CAP, Duration::from_secs(5))
+            .await
+            .expect_err("oversized Content-Length must fail upfront");
+        assert!(err_cl.contains("Content-Length"), "unexpected err: {err_cl}");
+
+        let resp_json_ok = client
+            .get(format!("{base}/chunked-json-ok"))
+            .send()
+            .await
+            .unwrap();
+        let got_json: Value =
+            read_bounded_json(resp_json_ok, TEST_CAP, Duration::from_secs(5))
+                .await
+                .expect("valid chunked json within cap must parse");
+        assert_eq!(got_json.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            got_json.get("title").and_then(Value::as_str),
+            Some("Kind of Blue")
+        );
+
+        let resp_json_over = client
+            .get(format!("{base}/chunked-json-over"))
+            .send()
+            .await
+            .unwrap();
+        let err_json_over =
+            read_bounded_json::<Value>(resp_json_over, TEST_CAP, Duration::from_secs(5))
+                .await
+                .expect_err("oversized chunked json must be rejected");
+        assert!(
+            err_json_over.contains("exceeded limit"),
+            "unexpected err: {err_json_over}"
+        );
+
+        let _ = server.await;
     }
 }

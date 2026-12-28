@@ -19,9 +19,10 @@ use crate::site::parser::decode_html_entities;
 use super::{
     has_cjk_or_korean, has_hangul, has_kana, is_cross_script_artist_pair,
     is_derivative_cover_or_karaoke, is_generic_compilation_or_short_title,
-    is_various_artists_label, normalize_album_query, regex_or_none, rewrite_itunes_artwork_url,
-    score_cover_candidate, short_md5, source_rank, strip_audio_noise, text_similarity,
-    wait_musicbrainz_rate_slot, ArtworkService, NETEASE_BROWSER_UA,
+    is_various_artists_label, normalize_album_query, read_bounded_json, regex_or_none,
+    rewrite_itunes_artwork_url, score_cover_candidate, short_md5, source_rank, strip_audio_noise,
+    text_similarity, wait_musicbrainz_rate_slot, ArtworkService, ARTWORK_HTTP_CHUNK_TIMEOUT,
+    MAX_ARTWORK_JSON_BYTES, NETEASE_BROWSER_UA,
 };
 
 pub const LIBRARY_COVER_REMATCH_PROGRESS_EVENT: &str = "library:cover-rematch-progress";
@@ -988,7 +989,13 @@ impl ArtworkService {
             }
         };
 
-        match resp.json::<Value>().await {
+        match read_bounded_json::<Value>(
+            resp,
+            MAX_ARTWORK_JSON_BYTES,
+            ARTWORK_HTTP_CHUNK_TIMEOUT,
+        )
+        .await
+        {
             Ok(json) => parse_qqmusic_album_response(&json),
             Err(err) => {
                 debug!("QQ Music JSON parse failed: {err}");
@@ -1047,7 +1054,13 @@ impl ArtworkService {
             }
         };
 
-        let Ok(json) = resp.json::<Value>().await else {
+        let Ok(json) = read_bounded_json::<Value>(
+            resp,
+            MAX_ARTWORK_JSON_BYTES,
+            ARTWORK_HTTP_CHUNK_TIMEOUT,
+        )
+        .await
+        else {
             return Vec::new();
         };
         let Some(releases) = json.get("releases").and_then(Value::as_array) else {
@@ -1382,11 +1395,15 @@ impl ArtworkService {
             _ => return Vec::new(),
         };
 
-        resp.json::<Value>()
-            .await
-            .ok()
-            .and_then(|v| v.get("results").and_then(Value::as_array).cloned())
-            .unwrap_or_default()
+        read_bounded_json::<Value>(
+            resp,
+            MAX_ARTWORK_JSON_BYTES,
+            ARTWORK_HTTP_CHUNK_TIMEOUT,
+        )
+        .await
+        .ok()
+        .and_then(|v| v.get("results").and_then(Value::as_array).cloned())
+        .unwrap_or_default()
     }
 
     /// World-class precision cover search for a local library album (or arbitrary artist/album pair):

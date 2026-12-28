@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use encoding_rs::{BIG5, EUC_KR, GB18030, SHIFT_JIS};
 use serde::{Deserialize, Serialize};
@@ -92,6 +92,7 @@ const DST_UNSUPPORTED_ERROR_MSG: &str =
     "该 SACD ISO 采用 DST 压缩编码，暂不支持免解压直放，请使用未压缩 DSD 源盘";
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HTTP_HEADER_READ_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_REGISTERED_STREAMS: usize = 32;
 const DOP_BATCH_SECTORS: usize = 16;
 const TCP_WRITE_POLL_TIMEOUT: Duration = Duration::from_millis(250);
@@ -499,7 +500,7 @@ fn inspect_sacd_iso_with_layout(path: &Path) -> AppResult<(SacdIsoInfo, SectorLa
         let start_lsn = be_u32(trl1, start_off);
         let length_lsn = be_u32(trl1, len_off);
 
-        if start_lsn == 0 && length_lsn == 0 {
+        if length_lsn == 0 {
             continue;
         }
 
@@ -784,13 +785,23 @@ fn parse_ttxt_track_record(slice: &[u8], charset: u8) -> (Option<String>, Option
         && slice[2] == 0
         && slice[3] == 0
         && is_track_text_type(slice[4])
-        && slice[5] == 0
     {
-        // Alternate 4-byte header (`<count> 00 00 00`).
+        // Alternate 4-byte header (`<count> 00 00 00`) regardless of item pad byte (0x00 or 0x20).
         cur = 4;
         structured_items = true;
-    } else if slice.len() >= 3 && is_track_text_type(slice[0]) && slice[1] == 0 && slice[2] != 0 {
-        // Direct typed items without 4-byte header: `[type, 0x00, cstr..., 0x00]`.
+    } else if slice.len() >= 4
+        && (1..=31).contains(&slice[0])
+        && is_track_text_type(slice[1])
+    {
+        // Compact 1-byte item count header (`<count> <item_type> <pad_byte> <cstr...> 0x00`).
+        cur = 1;
+        structured_items = true;
+    } else if slice.len() >= 3
+        && slice[2] != 0
+        && (((0x01..=0x07).contains(&slice[0]) && !is_track_text_type(slice[1]))
+            || ((0x81..=0x87).contains(&slice[0]) && (slice[1] == 0x00 || slice[1] == 0x20)))
+    {
+        // Direct typed items without count header: `[item_type, pad_byte, cstr..., 0x00]`.
         cur = 0;
         structured_items = true;
     }
@@ -810,13 +821,12 @@ fn parse_ttxt_track_record(slice: &[u8], charset: u8) -> (Option<String>, Option
         if !is_track_text_type(item_type) {
             break;
         }
-        cur += 1;
-        if cur < slice.len() && slice[cur] == 0 {
-            cur += 1; // reserved byte after type code
-        }
-        if cur >= slice.len() {
+        // Unconditionally skip the 2-byte Scarlett Book item prefix `[item_type, pad_byte]`
+        // (pad_byte is 0x00 in spec, or 0x20 / non-zero reserved byte on some real discs).
+        if cur + 2 > slice.len() {
             break;
         }
+        cur += 2;
         let str_len = slice[cur..]
             .iter()
             .position(|&b| b == 0)
@@ -1691,18 +1701,22 @@ impl SacdLoopbackServer {
         ))
     }
 
-    /// Remove all registered virtual SACD streams from the loopback server and abort stalled readers.
+    /// Remove all registered virtual SACD streams from the loopback server, abort stalled readers,
+    /// and reap finished connection worker threads.
     pub fn clear(&self) {
-        let mut guard = self
-            .inner
-            .registry
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for entry in guard.entries.values() {
-            entry.cancelled.store(true, Ordering::SeqCst);
+        {
+            let mut guard = self
+                .inner
+                .registry
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for entry in guard.entries.values() {
+                entry.cancelled.store(true, Ordering::SeqCst);
+            }
+            guard.entries.clear();
+            guard.order.clear();
         }
-        guard.entries.clear();
-        guard.order.clear();
+        reap_finished_workers(&self.inner.worker_threads);
     }
 
     fn insert_entry(&self, key: String, stream: Arc<SacdRegisteredStream>) {
@@ -1873,28 +1887,61 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == b"\n\n")
 }
 
-fn read_http_request_headers(stream: &mut TcpStream) -> Option<String> {
+#[derive(Debug, PartialEq, Eq)]
+enum HttpHeaderReadOutcome {
+    Headers(String),
+    TooLarge,
+    IncompleteOrTimeout,
+}
+
+fn read_http_request_headers(stream: &mut TcpStream) -> HttpHeaderReadOutcome {
+    read_http_request_headers_with_deadline(stream, MAX_HTTP_HEADER_READ_DEADLINE)
+}
+
+fn read_http_request_headers_with_deadline(
+    stream: &mut TcpStream,
+    total_deadline: Duration,
+) -> HttpHeaderReadOutcome {
+    let deadline = Instant::now() + total_deadline;
     let mut buf = Vec::with_capacity(512);
     let mut tmp = [0u8; 1024];
 
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return HttpHeaderReadOutcome::IncompleteOrTimeout;
+        }
+        let _ = stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
+
         match stream.read(&mut tmp) {
             Ok(0) => break,
             Ok(n) => {
                 buf.extend_from_slice(&tmp[..n]);
                 if let Some(end) = find_header_end(&buf) {
-                    return Some(String::from_utf8_lossy(&buf[..end]).into_owned());
+                    if end > MAX_HTTP_HEADER_BYTES {
+                        return HttpHeaderReadOutcome::TooLarge;
+                    }
+                    return HttpHeaderReadOutcome::Headers(
+                        String::from_utf8_lossy(&buf[..end]).into_owned(),
+                    );
                 }
-                if buf.len() >= MAX_HTTP_HEADER_BYTES {
-                    return None;
+                if buf.len() > MAX_HTTP_HEADER_BYTES {
+                    return HttpHeaderReadOutcome::TooLarge;
                 }
             }
             Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => return None,
+            Err(_) => return HttpHeaderReadOutcome::IncompleteOrTimeout,
         }
     }
 
-    find_header_end(&buf).map(|end| String::from_utf8_lossy(&buf[..end]).into_owned())
+    match find_header_end(&buf) {
+        Some(end) if end > MAX_HTTP_HEADER_BYTES => HttpHeaderReadOutcome::TooLarge,
+        Some(end) => {
+            HttpHeaderReadOutcome::Headers(String::from_utf8_lossy(&buf[..end]).into_owned())
+        }
+        None if buf.len() > MAX_HTTP_HEADER_BYTES => HttpHeaderReadOutcome::TooLarge,
+        None => HttpHeaderReadOutcome::IncompleteOrTimeout,
+    }
 }
 
 fn write_simple_response(
@@ -1978,13 +2025,36 @@ fn handle_http_connection(
     registry: Arc<RwLock<RegistryState>>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(MAX_HTTP_HEADER_READ_DEADLINE));
     let _ = stream.set_write_timeout(Some(TCP_WRITE_POLL_TIMEOUT));
     let _ = stream.set_nodelay(true);
 
-    let Some(raw_headers) = read_http_request_headers(&mut stream) else {
-        let _ = stream.shutdown(std::net::Shutdown::Both);
-        return;
+    let raw_headers = match read_http_request_headers(&mut stream) {
+        HttpHeaderReadOutcome::Headers(headers) => headers,
+        HttpHeaderReadOutcome::TooLarge => {
+            let _ = write_simple_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                &[],
+            );
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+            let mut drain = [0u8; 1024];
+            let mut drained = 0usize;
+            while drained < 64 * 1024 {
+                match stream.read(&mut drain) {
+                    Ok(0) => break,
+                    Ok(n) => drained += n,
+                    Err(_) => break,
+                }
+            }
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return;
+        }
+        HttpHeaderReadOutcome::IncompleteOrTimeout => {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return;
+        }
     };
 
     let mut lines = raw_headers.lines();
@@ -2808,5 +2878,212 @@ mod tests {
         server.clear();
         let (cleared_hdr, _) = http_request(&dop_url, "GET", None);
         assert!(cleared_hdr.starts_with("HTTP/1.1 404 Not Found"));
+    }
+
+    #[test]
+    fn loopback_server_returns_431_for_oversized_headers_and_enforces_slowloris_deadline() {
+        let server = SacdLoopbackServer::new().expect("start SacdLoopbackServer");
+        let addr = server.listen_addr();
+
+        // 1. Oversized header where `\r\n\r\n` arrives inside the chunk crossing MAX_HTTP_HEADER_BYTES.
+        let mut client = TcpStream::connect(addr).expect("connect for 431 crossing-chunk test");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        let pad = "x".repeat(MAX_HTTP_HEADER_BYTES + 128);
+        let req = format!(
+            "GET /sacd/test.dsf HTTP/1.1\r\nHost: {addr}\r\nX-Big: {pad}\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).expect("write oversized request");
+        client.flush().expect("flush oversized request");
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).expect("read 431 response");
+        let resp_text = String::from_utf8_lossy(&resp);
+        assert_eq!(
+            resp_text,
+            "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+
+        // 2. Oversized header without `\r\n\r\n` terminator also returns 431 immediately.
+        let mut client2 = TcpStream::connect(addr).expect("connect for 431 unterminated test");
+        client2
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        let unterminated = format!(
+            "GET /sacd/test.dsf HTTP/1.1\r\nHost: {addr}\r\nX-Junk: {}",
+            "y".repeat(MAX_HTTP_HEADER_BYTES + 2048)
+        );
+        client2
+            .write_all(unterminated.as_bytes())
+            .expect("write unterminated oversized request");
+        let _ = client2.shutdown(std::net::Shutdown::Write);
+        let mut resp2 = Vec::new();
+        client2.read_to_end(&mut resp2).expect("read 431 response 2");
+        assert!(String::from_utf8_lossy(&resp2)
+            .starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"));
+
+        // 3. Slowloris total deadline aborts a drip client sending 1 byte every 45ms.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind slowloris test listener");
+        let test_addr = listener.local_addr().expect("listener local_addr");
+        let drip_thread = thread::spawn(move || {
+            let mut s = TcpStream::connect(test_addr).expect("connect slowloris client");
+            for _ in 0..20 {
+                if s.write_all(b"A").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(45));
+            }
+        });
+        let (mut server_stream, _) = listener.accept().expect("accept slowloris client");
+        let started = Instant::now();
+        let outcome =
+            read_http_request_headers_with_deadline(&mut server_stream, Duration::from_millis(160));
+        let elapsed = started.elapsed();
+        drop(server_stream);
+        let _ = drip_thread.join();
+        assert_eq!(outcome, HttpHeaderReadOutcome::IncompleteOrTimeout);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "Slowloris client should be cut off at cumulative deadline, took {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn clear_reaps_finished_worker_threads() {
+        let server = SacdLoopbackServer::new().expect("start SacdLoopbackServer");
+        let url = format!("http://{}/sacd/nonexistent.dsf", server.listen_addr());
+        let (hdr, _) = http_request(&url, "GET", None);
+        assert!(hdr.starts_with("HTTP/1.1 404 Not Found"));
+
+        let wait_start = Instant::now();
+        loop {
+            let done = {
+                let guard = server
+                    .inner
+                    .worker_threads
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                !guard.is_empty() && guard.iter().all(|h| h.is_finished())
+            };
+            if done || wait_start.elapsed() >= Duration::from_secs(2) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let before = server
+            .inner
+            .worker_threads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len();
+        assert!(
+            before >= 1,
+            "expected at least one finished worker handle queued before clear()"
+        );
+
+        server.clear();
+
+        let after = server
+            .inner
+            .worker_threads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len();
+        assert_eq!(after, 0, "clear() must reap all finished worker threads");
+    }
+
+    #[test]
+    fn parse_ttxt_track_record_handles_nonzero_pad_and_one_byte_count_and_skips_zero_length_tracks() {
+        // 1. Standard 4-byte header with 0x20 space pad bytes after item_type.
+        let mut std_space_pad = vec![0x00, 0x00, 0x00, 0x02, 0x01, 0x20];
+        std_space_pad.extend_from_slice(b"So What\0");
+        std_space_pad.extend_from_slice(&[0x02, 0x20]);
+        std_space_pad.extend_from_slice(b"Miles Davis\0");
+        assert_eq!(
+            parse_ttxt_track_record(&std_space_pad, 0),
+            (Some("So What".to_string()), Some("Miles Davis".to_string()))
+        );
+
+        // 2. Alternate 4-byte header (`<count> 00 00 00`) with 0x20 pad bytes.
+        let mut alt_space_pad = vec![0x02, 0x00, 0x00, 0x00, 0x01, 0x20];
+        alt_space_pad.extend_from_slice(b"Freddie Freeloader\0");
+        alt_space_pad.extend_from_slice(&[0x02, 0x20]);
+        alt_space_pad.extend_from_slice(b"Miles Davis\0");
+        assert_eq!(
+            parse_ttxt_track_record(&alt_space_pad, 0),
+            (
+                Some("Freddie Freeloader".to_string()),
+                Some("Miles Davis".to_string())
+            )
+        );
+
+        // 3. Compact 1-byte item count header with non-zero pad byte (0x20).
+        let mut compact_count = vec![0x02, 0x01, 0x20];
+        compact_count.extend_from_slice(b"Blue in Green\0");
+        compact_count.extend_from_slice(&[0x02, 0x20]);
+        compact_count.extend_from_slice(b"Bill Evans\0");
+        assert_eq!(
+            parse_ttxt_track_record(&compact_count, 0),
+            (
+                Some("Blue in Green".to_string()),
+                Some("Bill Evans".to_string())
+            )
+        );
+
+        // 4. Direct typed items without count header using 0x20 pad byte.
+        let mut direct_space_pad = vec![0x01, 0x20];
+        direct_space_pad.extend_from_slice(b"Flamenco Sketches\0");
+        direct_space_pad.extend_from_slice(&[0x02, 0x20]);
+        direct_space_pad.extend_from_slice(b"Miles Davis\0");
+        assert_eq!(
+            parse_ttxt_track_record(&direct_space_pad, 0),
+            (
+                Some("Flamenco Sketches".to_string()),
+                Some("Miles Davis".to_string())
+            )
+        );
+
+        // 5. `inspect_sacd_iso` skips zero-length tracks even when `start_lsn > 0`.
+        let dir = TempDirGuard::new("zero_len_track");
+        let iso = dir.path().join("skip_zero_len.iso");
+        let tracks = vec![
+            SyntheticTrackSpec {
+                title: b"Stub Zero Length",
+                performer: b"Ensemble",
+                start_lsn: 600,
+                length_lsn: 0,
+                trl2_duration: None,
+                isrc: None,
+                sectors: Vec::new(),
+            },
+            SyntheticTrackSpec {
+                title: b"Real Track",
+                performer: b"Ensemble",
+                start_lsn: 600,
+                length_lsn: 4,
+                trl2_duration: Some((1, 0, 0)),
+                isrc: None,
+                sectors: vec![[0x69u8; SECTOR_PAYLOAD_BYTES]; 4],
+            },
+        ];
+        write_synthetic_sacd_iso(
+            &iso,
+            SectorLayout::STANDARD_2048,
+            b"Zero Len Test",
+            b"Ensemble",
+            "ZL-01",
+            2025,
+            2,
+            0,
+            false,
+            0,
+            &tracks,
+        );
+        let info = inspect_sacd_iso(&iso).expect("inspect SACD ISO with zero-length track");
+        assert_eq!(info.tracks.len(), 1);
+        assert_eq!(info.tracks[0].title, "Real Track");
+        assert_eq!(info.tracks[0].length_lsn, 4);
     }
 }

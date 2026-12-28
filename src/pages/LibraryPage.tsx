@@ -151,6 +151,43 @@ function splitComposerNames(raw?: string | null): string[] {
   return out;
 }
 
+const TOP_MODAL_DOM_SELECTOR =
+  '[data-top-modal="true"], [role="dialog"][aria-modal="true"]';
+
+function isTopMostModal(selfEl: HTMLElement | null): boolean {
+  if (!selfEl) return true;
+  const modals = Array.from(
+    document.querySelectorAll<HTMLElement>(TOP_MODAL_DOM_SELECTOR),
+  );
+  if (modals.length <= 1) return true;
+  if (
+    typeof document.elementsFromPoint === 'function' &&
+    window.innerWidth > 0 &&
+    window.innerHeight > 0
+  ) {
+    const hitStack = document.elementsFromPoint(
+      Math.floor(window.innerWidth / 2),
+      Math.floor(window.innerHeight / 2),
+    );
+    for (const node of hitStack) {
+      if (node instanceof HTMLElement && node.matches(TOP_MODAL_DOM_SELECTOR)) {
+        return node === selfEl || selfEl.contains(node);
+      }
+    }
+  }
+  let topEl = modals[0];
+  let topZ = Number.parseInt(window.getComputedStyle(topEl).zIndex, 10) || 0;
+  for (let i = 1; i < modals.length; i += 1) {
+    const candidate = modals[i];
+    const z = Number.parseInt(window.getComputedStyle(candidate).zIndex, 10) || 0;
+    if (z >= topZ) {
+      topEl = candidate;
+      topZ = z;
+    }
+  }
+  return topEl === selfEl || selfEl.contains(topEl);
+}
+
 const albumSearchHaystackCache = new WeakMap<LocalAlbum, string>();
 
 export function buildAlbumSearchHaystack(album: LocalAlbum): string {
@@ -646,6 +683,9 @@ export const LibraryPage: React.FC = () => {
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(
     () => persistedLibraryState.selectedPlaylistId,
   );
+  const selectedPlaylistIdRef = useRef<string | null>(selectedPlaylistId);
+  selectedPlaylistIdRef.current = selectedPlaylistId;
+  const playlistTracksSeqRef = useRef<number>(0);
   const [selectedSmartId, setSelectedSmartId] = useState<string | null>(
     () => persistedLibraryState.selectedSmartId,
   );
@@ -685,6 +725,7 @@ export const LibraryPage: React.FC = () => {
   const [playlistPickerTrackIds, setPlaylistPickerTrackIds] = useState<string[] | null>(null);
   const [pickerNewPlaylistName, setPickerNewPlaylistName] = useState('');
   const [pickerSubmitting, setPickerSubmitting] = useState(false);
+  const playlistPickerModalRef = useRef<HTMLDivElement | null>(null);
 
   // Cover Manager modal & Context Menu
   const [coverTarget, setCoverTarget] = useState<CoverManagerTarget | null>(null);
@@ -700,11 +741,13 @@ export const LibraryPage: React.FC = () => {
     updateEmbeddedTags: true,
   });
   const [savingMeta, setSavingMeta] = useState(false);
+  const editMetaModalRef = useRef<HTMLDivElement | null>(null);
 
   // Permanent delete confirmation modal state (single & batch)
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
   const [alsoDeleteFiles, setAlsoDeleteFiles] = useState(true);
   const [deleting, setDeleting] = useState(false);
+  const deleteModalRef = useRef<HTMLDivElement | null>(null);
 
   const albumById = useMemo(() => {
     const map = new Map<string, LocalAlbum>();
@@ -1670,13 +1713,18 @@ export const LibraryPage: React.FC = () => {
       return;
     }
     const onCaptureKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      const modals = document.querySelectorAll<HTMLElement>(
-        '[data-top-modal="true"], [role="dialog"][aria-modal="true"]',
-      );
-      for (let i = 0; i < modals.length; i += 1) {
-        const z = Number.parseInt(window.getComputedStyle(modals[i]).zIndex, 10) || 0;
-        if (z > 50) return;
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      const activeOwnModalEl = playlistPickerTrackIds
+        ? playlistPickerModalRef.current
+        : deleteTarget
+          ? deleteModalRef.current
+          : editingAlbum
+            ? editMetaModalRef.current
+            : null;
+      if (activeOwnModalEl) {
+        if (!isTopMostModal(activeOwnModalEl)) return;
+      } else if (document.querySelector(TOP_MODAL_DOM_SELECTOR)) {
+        return;
       }
       e.preventDefault();
       e.stopPropagation();
@@ -2182,8 +2230,15 @@ export const LibraryPage: React.FC = () => {
   );
 
   const reloadPlaylistTracks = useCallback(async (playlistId: string) => {
+    const seq = ++playlistTracksSeqRef.current;
     try {
       const tracks = await tauriApi.libraryGetPlaylistTracks(playlistId);
+      if (
+        playlistTracksSeqRef.current !== seq ||
+        selectedPlaylistIdRef.current !== playlistId
+      ) {
+        return;
+      }
       setPlaylistTracks(tracks);
     } catch {
       // ignore
@@ -2246,26 +2301,24 @@ export const LibraryPage: React.FC = () => {
   }, [tab, selectedSmartId, selectedAlbumId, smartEvalTick, localAlbums]);
 
   useEffect(() => {
+    const seq = ++playlistTracksSeqRef.current;
     if (!selectedPlaylistId) {
       setPlaylistTracks([]);
+      setPlaylistLoading(false);
       return;
     }
-    let active = true;
     setPlaylistLoading(true);
     tauriApi
       .libraryGetPlaylistTracks(selectedPlaylistId)
       .then((tracks) => {
-        if (active) {
-          setPlaylistTracks(tracks);
-          setPlaylistLoading(false);
-        }
+        if (playlistTracksSeqRef.current !== seq) return;
+        setPlaylistTracks(tracks);
+        setPlaylistLoading(false);
       })
       .catch(() => {
-        if (active) setPlaylistLoading(false);
+        if (playlistTracksSeqRef.current !== seq) return;
+        setPlaylistLoading(false);
       });
-    return () => {
-      active = false;
-    };
   }, [selectedPlaylistId]);
 
   const handleOpenFolder = useCallback(
@@ -2304,8 +2357,11 @@ export const LibraryPage: React.FC = () => {
     }
     if (!albumTracksById[album.id]) {
       setLoadingTracksFor(album.id);
-      await loadAlbumTracks(album.id);
-      setLoadingTracksFor(null);
+      try {
+        await loadAlbumTracks(album.id);
+      } finally {
+        setLoadingTracksFor((cur) => (cur === album.id ? null : cur));
+      }
     }
   };
 
@@ -7805,6 +7861,7 @@ export const LibraryPage: React.FC = () => {
       {/* Quick Batch Add-To-Playlist Modal */}
       {playlistPickerTrackIds && (
         <div
+          ref={playlistPickerModalRef}
           role="dialog"
           aria-modal="true"
           data-top-modal="true"
@@ -7912,6 +7969,7 @@ export const LibraryPage: React.FC = () => {
       {/* Single Local Album Metadata & Folder Rename Modal */}
       {editingAlbum && (
         <div
+          ref={editMetaModalRef}
           role="dialog"
           aria-modal="true"
           data-top-modal="true"
@@ -8075,6 +8133,7 @@ export const LibraryPage: React.FC = () => {
       {/* Unified Single & Batch Permanent Delete Confirmation Modal */}
       {deleteTarget && (
         <div
+          ref={deleteModalRef}
           role="dialog"
           aria-modal="true"
           data-top-modal="true"

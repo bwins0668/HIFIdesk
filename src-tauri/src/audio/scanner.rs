@@ -201,6 +201,12 @@ pub fn has_appledouble_magic(path: &Path) -> bool {
     f.read_exact(&mut magic).is_ok() && magic == APPLEDOUBLE_MAGIC
 }
 
+fn is_appledouble_sidecar_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.trim().starts_with("._"))
+}
+
 /// Fast size/prefix gate determining whether a discovered file could plausibly carry a
 /// macOS AppleDouble (`00 05 16 07`) header and therefore warrants `has_appledouble_magic`.
 ///
@@ -208,11 +214,7 @@ pub fn has_appledouble_magic(path: &Path) -> bool {
 /// entirely during Phase 1 discovery; renamed `> 128 B` AppleDouble `.cue` files are filtered
 /// in-memory after `fs::read` in Phase 2 with zero extra syscalls.
 pub(crate) fn may_have_appledouble_header(path: &Path, file_len: u64, is_cue: bool) -> bool {
-    if path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|name| name.trim().starts_with("._"))
-    {
+    if is_appledouble_sidecar_path(path) {
         return true;
     }
     if file_len < 4 {
@@ -1585,6 +1587,7 @@ impl LibraryService {
         let mut dir_cover_images: HashMap<PathBuf, Vec<CoverSigEntry>> = HashMap::new();
         let mut cover_subdirs_of: HashMap<PathBuf, Vec<(String, PathBuf)>> = HashMap::new();
         let mut nested_cover_subdirs_of: HashMap<PathBuf, Vec<(String, PathBuf)>> = HashMap::new();
+        let mut root_canon_prefixes: Vec<(&Path, String)> = Vec::with_capacity(roots.len());
         let mut discovered_files: u32 = 0;
         let mut last_discover_emit = Instant::now() - Duration::from_millis(200);
         let mut cancelled = false;
@@ -1597,6 +1600,7 @@ impl LibraryService {
             if !root.exists() {
                 continue;
             }
+            root_canon_prefixes.push((root.as_path(), normalize_path_key(root)));
             for entry in WalkDir::new(root)
                 .follow_links(false)
                 .into_iter()
@@ -1654,13 +1658,35 @@ impl LibraryService {
                     }
                     continue;
                 }
-                if !file_type.is_file() && !path.is_file() {
+                if !file_type.is_file() {
                     continue;
                 }
                 let Some(parent) = path.parent() else {
                     continue;
                 };
-                if is_cue_file(path) {
+
+                // Classify relevant file categories purely in memory FIRST so irrelevant sidecars
+                // (.lrc, .log, .txt, .pdf, .m3u8, .accurip, etc.) incur ZERO metadata() syscalls.
+                let is_cue = is_cue_file(path);
+                let is_iso_ext = !is_cue
+                    && path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("iso"));
+                let is_audio = !is_cue && !is_iso_ext && is_supported_audio_file(path);
+                let is_cover_img =
+                    !is_cue && !is_iso_ext && !is_audio && is_cover_image_ext(path);
+                if !(is_cue || is_iso_ext || is_audio || is_cover_img) {
+                    continue;
+                }
+                let is_sacd_iso = is_iso_ext
+                    && !is_appledouble_sidecar_path(path)
+                    && crate::audio::sacd_iso::is_sacd_iso_file(path);
+                if is_iso_ext && !is_sacd_iso {
+                    continue;
+                }
+
+                if is_cue {
                     let meta_sig = entry
                         .metadata()
                         .ok()
@@ -1681,28 +1707,22 @@ impl LibraryService {
                         .0
                         .push(path.to_path_buf());
                     discovered_files = discovered_files.saturating_add(1);
-                } else if path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("iso"))
-                {
-                    if crate::audio::sacd_iso::is_sacd_iso_file(path) {
-                        if let Some(sig) = entry
-                            .metadata()
-                            .ok()
-                            .map(|m| file_meta_sig_from_metadata(&m))
-                            .or_else(|| file_meta_sig(path))
-                        {
-                            file_meta_sigs.insert(path.to_path_buf(), sig);
-                        }
-                        dir_entries
-                            .entry(parent.to_path_buf())
-                            .or_default()
-                            .2
-                            .push(path.to_path_buf());
-                        discovered_files = discovered_files.saturating_add(1);
+                } else if is_sacd_iso {
+                    if let Some(sig) = entry
+                        .metadata()
+                        .ok()
+                        .map(|m| file_meta_sig_from_metadata(&m))
+                        .or_else(|| file_meta_sig(path))
+                    {
+                        file_meta_sigs.insert(path.to_path_buf(), sig);
                     }
-                } else if is_supported_audio_file(path) {
+                    dir_entries
+                        .entry(parent.to_path_buf())
+                        .or_default()
+                        .2
+                        .push(path.to_path_buf());
+                    discovered_files = discovered_files.saturating_add(1);
+                } else if is_audio {
                     let meta_sig = entry
                         .metadata()
                         .ok()
@@ -1723,7 +1743,7 @@ impl LibraryService {
                         .1
                         .push(path.to_path_buf());
                     discovered_files = discovered_files.saturating_add(1);
-                } else if is_cover_image_ext(path) {
+                } else if is_cover_img {
                     if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
                         if !is_junk_filename(fname) {
                             if let Some(sig) = entry
@@ -1804,9 +1824,16 @@ impl LibraryService {
                 })
                 .collect();
 
+        root_canon_prefixes.sort_by(|a, b| {
+            b.0.components()
+                .count()
+                .cmp(&a.0.components().count())
+                .then_with(|| b.0.as_os_str().len().cmp(&a.0.as_os_str().len()))
+        });
+
         let dir_keys: Vec<String> = ordered_dirs
             .iter()
-            .map(|(album_dir, _, _, _)| normalize_path_key(album_dir))
+            .map(|(album_dir, _, _, _)| resolve_walked_path_key(album_dir, &root_canon_prefixes))
             .collect();
 
         // Pre-collect globally CUE-claimed backing image files across all discovered directories
@@ -1838,34 +1865,47 @@ impl LibraryService {
                     valid_cues.push(cue_path.clone());
                     let text = decode_cue_bytes(&raw_bytes);
                     if let Ok(sheet) = parse_cue_str(&text, cue_path, cue_dir) {
-                        let any_exists = sheet.tracks.iter().any(|t| t.audio_file.is_file());
+                        let any_exists = sheet.tracks.iter().any(|t| {
+                            file_meta_sigs.contains_key(&t.audio_file) || t.audio_file.is_file()
+                        });
                         if any_exists {
                             let all_refs = sheet
                                 .referenced_files
                                 .iter()
                                 .chain(sheet.tracks.iter().map(|t| &t.audio_file));
                             for f in all_refs {
-                                if !f.is_file() {
+                                let known_walked = file_meta_sigs.contains_key(f);
+                                if !known_walked && !f.is_file() {
                                     continue;
                                 }
-                                let norm_key = normalize_path_key(f);
+                                let norm_key = if known_walked {
+                                    resolve_walked_path_key(f, &root_canon_prefixes)
+                                } else {
+                                    normalize_path_key(f)
+                                };
                                 global_cue_claimed_keys.insert(norm_key.clone());
-                                if let Some(parent) = f.parent() {
-                                    claimed_parent_dir_keys.insert(normalize_path_key(parent));
+                                let parent_key_opt = f.parent().map(|parent| {
+                                    if known_walked {
+                                        resolve_walked_path_key(parent, &root_canon_prefixes)
+                                    } else {
+                                        normalize_path_key(parent)
+                                    }
+                                });
+                                if let Some(ref parent_key) = parent_key_opt {
+                                    claimed_parent_dir_keys.insert(parent_key.clone());
                                 }
-                                if let Ok(canon_f) = fs::canonicalize(f) {
-                                    if let Some(canon_parent) = canon_f.parent() {
-                                        claimed_parent_dir_keys
-                                            .insert(normalize_path_key(canon_parent));
+                                if !known_walked {
+                                    if let Ok(canon_f) = fs::canonicalize(f) {
+                                        if let Some(canon_parent) = canon_f.parent() {
+                                            claimed_parent_dir_keys
+                                                .insert(normalize_path_key(canon_parent));
+                                        }
                                     }
                                 }
                                 if dir_seen_refs.insert(norm_key.clone()) {
                                     cue_referenced_paths_by_dir[dir_idx].push(f.clone());
-                                    let is_external = f
-                                        .parent()
-                                        .map(normalize_path_key)
-                                        .as_deref()
-                                        != Some(cue_dir_key.as_str());
+                                    let is_external =
+                                        parent_key_opt.as_deref() != Some(cue_dir_key.as_str());
                                     if is_external {
                                         let sig = file_meta_sigs
                                             .get(f)
@@ -1914,6 +1954,39 @@ impl LibraryService {
             (HashMap::new(), HashMap::new())
         };
 
+        let (covers_dir_lex_key, covers_dir_canon_key, covers_dir_files): (
+            String,
+            String,
+            HashSet<String>,
+        ) = if allow_dir_short_circuit && !existing_albums_by_dir.is_empty() {
+            let mut files = HashSet::new();
+            if let Ok(rd) = fs::read_dir(&self.covers_dir) {
+                for entry in rd.flatten() {
+                    if entry.file_type().ok().is_some_and(|ft| ft.is_file()) {
+                        let file_name = entry.file_name();
+                        if let Some(name) = file_name.to_str() {
+                            if cfg!(target_os = "windows") {
+                                files.insert(name.to_ascii_lowercase());
+                            } else {
+                                files.insert(name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if files.is_empty() {
+                (String::new(), String::new(), files)
+            } else {
+                (
+                    lexical_normalize_path_key(&self.covers_dir),
+                    normalize_path_key(&self.covers_dir),
+                    files,
+                )
+            }
+        } else {
+            (String::new(), String::new(), HashSet::new())
+        };
+
         let mut fingerprints: Vec<String> = Vec::with_capacity(ordered_dirs.len());
         let mut unchanged_albums: Vec<Option<LocalAlbum>> = Vec::with_capacity(ordered_dirs.len());
         let mut dirty_indices: Vec<usize> = Vec::new();
@@ -1939,6 +2012,7 @@ impl LibraryService {
                 &global_cue_claimed_keys,
                 &cue_external_backing_by_dir[dir_idx],
                 &cover_sigs,
+                &root_canon_prefixes,
             );
 
             let unchanged = if allow_dir_short_circuit {
@@ -1958,7 +2032,48 @@ impl LibraryService {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
-                            if !Path::new(cp).is_file() {
+                            let cp_path = Path::new(cp);
+                            let cover_exists_fast = cp_path
+                                .parent()
+                                .zip(cp_path.file_name().and_then(|n| n.to_str()))
+                                .is_some_and(|(cp_parent, cp_fname)| {
+                                    if dir_cover_images.get(cp_parent).is_some_and(|entries| {
+                                        entries.iter().any(|(fname_lower, _)| {
+                                            fname_lower.eq_ignore_ascii_case(cp_fname)
+                                        })
+                                    }) {
+                                        return true;
+                                    }
+                                    if !covers_dir_files.is_empty() {
+                                        let in_covers_dir = cp_parent == self.covers_dir.as_path()
+                                            || {
+                                                let lex = lexical_normalize_path_key(cp_parent);
+                                                lex == covers_dir_lex_key
+                                                    || lex == covers_dir_canon_key
+                                            };
+                                        if in_covers_dir {
+                                            let fname_key = if cfg!(target_os = "windows") {
+                                                cp_fname.to_ascii_lowercase()
+                                            } else {
+                                                cp_fname.to_string()
+                                            };
+                                            if covers_dir_files.contains(&fname_key) {
+                                                return true;
+                                            }
+                                        }
+                                    }
+                                    if lexical_normalize_path_key(cp_parent) == *dir_key
+                                        && dir_cover_images.get(album_dir).is_some_and(|entries| {
+                                            entries.iter().any(|(fname_lower, _)| {
+                                                fname_lower.eq_ignore_ascii_case(cp_fname)
+                                            })
+                                        })
+                                    {
+                                        return true;
+                                    }
+                                    false
+                                });
+                            if !cover_exists_fast && !cp_path.is_file() {
                                 return None;
                             }
                         }
@@ -1981,13 +2096,17 @@ impl LibraryService {
         for &dir_idx in &dirty_indices {
             let (_, _, audio_files, _) = &ordered_dirs[dir_idx];
             for audio_path in audio_files {
-                let key = normalize_path_key(audio_path);
+                let key = resolve_walked_path_key(audio_path, &root_canon_prefixes);
                 if dirty_path_set.insert(key.clone()) {
                     dirty_paths.push(key);
                 }
             }
             for cue_backing in &cue_referenced_paths_by_dir[dir_idx] {
-                let key = normalize_path_key(cue_backing);
+                let key = if file_meta_sigs.contains_key(cue_backing) {
+                    resolve_walked_path_key(cue_backing, &root_canon_prefixes)
+                } else {
+                    normalize_path_key(cue_backing)
+                };
                 if dirty_path_set.insert(key.clone()) {
                     dirty_paths.push(key);
                 }
@@ -2094,7 +2213,8 @@ impl LibraryService {
                                 .map(|s| (s.size_bytes, s.modified_at))
                                 .or_else(|| file_size_and_mtime(audio_path));
                             if let Some((size_bytes, modified_at)) = sig_opt {
-                                let norm_key = normalize_path_key(audio_path);
+                                let norm_key =
+                                    resolve_walked_path_key(audio_path, &root_canon_prefixes);
                                 let is_cached = persistent_cache.get(&norm_key).is_some_and(
                                     |(c_size, c_mtime, c_json)| {
                                         *c_size == size_bytes
@@ -2163,19 +2283,23 @@ impl LibraryService {
 
                 match self.index_single_directory_with_cache(
                     album_dir,
+                    &dir_keys[dir_idx],
                     cue_files,
                     audio_files,
                     sacd_iso_files,
                     &file_meta_sigs,
                     &global_cue_claimed_keys,
+                    &root_canon_prefixes,
                     &mut persistent_cache,
                     &mut pending_cache_upserts,
                 ) {
                     Ok(Some(album)) => {
                         let final_fp = if album.cover_path.as_deref().is_some_and(|cp| {
-                            Path::new(cp)
-                                .parent()
-                                .is_some_and(|p| normalize_path_key(p) == dir_keys[dir_idx])
+                            Path::new(cp).parent().is_some_and(|p| {
+                                p == album_dir.as_path()
+                                    || resolve_walked_path_key(p, &root_canon_prefixes)
+                                        == dir_keys[dir_idx]
+                            })
                         }) {
                             let refreshed_covers = collect_cover_signatures_for_album(
                                 album_dir,
@@ -2193,6 +2317,7 @@ impl LibraryService {
                                 &global_cue_claimed_keys,
                                 &cue_external_backing_by_dir[dir_idx],
                                 &refreshed_covers,
+                                &root_canon_prefixes,
                             )
                         } else {
                             fingerprints[dir_idx].clone()
@@ -2325,11 +2450,13 @@ impl LibraryService {
     fn index_single_directory_with_cache(
         &self,
         album_dir: &Path,
+        album_dir_key: &str,
         cue_files: &[PathBuf],
         audio_files: &[PathBuf],
         sacd_iso_files: &[PathBuf],
         file_meta_sigs: &HashMap<PathBuf, FileMetaSig>,
         global_cue_claimed_keys: &HashSet<String>,
+        root_canon_prefixes: &[(&Path, String)],
         persistent_cache: &mut HashMap<String, (u64, i64, String)>,
         pending_cache_upserts: &mut HashMap<String, (u64, i64, String)>,
     ) -> AppResult<Option<LocalAlbum>> {
@@ -2338,7 +2465,7 @@ impl LibraryService {
         let album_id = existing_album
             .as_ref()
             .map(|a| a.id.clone())
-            .unwrap_or_else(|| stable_md5_id(&normalize_path_key(album_dir)));
+            .unwrap_or_else(|| stable_md5_id(album_dir_key));
 
         // Check disk cover & existing valid cover upfront so incremental rescans do not reopen
         // cached tracks solely to check for embedded artwork.
@@ -2368,11 +2495,15 @@ impl LibraryService {
                 }
             }
 
-            let norm_key = normalize_path_key(p);
-            let file_sig = file_meta_sigs
+            let known_sig = file_meta_sigs
                 .get(p)
-                .map(|s| (s.size_bytes, s.modified_at))
-                .or_else(|| file_size_and_mtime(p));
+                .map(|s| (s.size_bytes, s.modified_at));
+            let norm_key = if known_sig.is_some() {
+                resolve_walked_path_key(p, root_canon_prefixes)
+            } else {
+                normalize_path_key(p)
+            };
+            let file_sig = known_sig.or_else(|| file_size_and_mtime(p));
 
             if let Some((size_bytes, modified_at)) = file_sig {
                 if let Some((c_size, c_mtime, c_json)) = persistent_cache.get(&norm_key) {
@@ -2415,7 +2546,7 @@ impl LibraryService {
 
         for cue_path in cue_files {
             let parsed = parse_cue_file_skip_appledouble(cue_path, |audio_path| {
-                if audio_path.is_file() {
+                if file_meta_sigs.contains_key(audio_path) || audio_path.is_file() {
                     let meta = get_meta(audio_path, false);
                     let dur = sanitize_finite_nonneg_secs(meta.duration_secs);
                     if dur > 0.0 {
@@ -2430,12 +2561,19 @@ impl LibraryService {
 
             match parsed {
                 Ok(Some(sheet)) => {
-                    let has_existing = sheet.tracks.iter().any(|t| t.audio_file.is_file());
+                    let has_existing = sheet.tracks.iter().any(|t| {
+                        file_meta_sigs.contains_key(&t.audio_file) || t.audio_file.is_file()
+                    });
                     if has_existing {
                         let mut backing_vec: Vec<String> = Vec::new();
                         for f in &sheet.referenced_files {
-                            if f.is_file() {
-                                let k = normalize_path_key(f);
+                            let known = file_meta_sigs.contains_key(f);
+                            if known || f.is_file() {
+                                let k = if known {
+                                    resolve_walked_path_key(f, root_canon_prefixes)
+                                } else {
+                                    normalize_path_key(f)
+                                };
                                 cue_claimed_keys.insert(k.clone());
                                 if !backing_vec.contains(&k) {
                                     backing_vec.push(k);
@@ -2443,8 +2581,13 @@ impl LibraryService {
                             }
                         }
                         for t in &sheet.tracks {
-                            if t.audio_file.is_file() {
-                                let k = normalize_path_key(&t.audio_file);
+                            let known = file_meta_sigs.contains_key(&t.audio_file);
+                            if known || t.audio_file.is_file() {
+                                let k = if known {
+                                    resolve_walked_path_key(&t.audio_file, root_canon_prefixes)
+                                } else {
+                                    normalize_path_key(&t.audio_file)
+                                };
                                 cue_claimed_keys.insert(k.clone());
                                 if !backing_vec.contains(&k) {
                                     backing_vec.push(k);
@@ -2555,8 +2698,10 @@ impl LibraryService {
                 1
             };
 
+            let cue_norm_key = resolve_walked_path_key(&sheet.cue_path, root_canon_prefixes);
             for ct in &sheet.tracks {
-                if !ct.audio_file.is_file() {
+                let ct_known = file_meta_sigs.contains_key(&ct.audio_file);
+                if !ct_known && !ct.audio_file.is_file() {
                     continue;
                 }
                 let want_cover = need_embedded_cover && embedded_cover_candidate.is_none();
@@ -2583,12 +2728,14 @@ impl LibraryService {
                     inferred_release_year = audio_meta.release_year;
                 }
 
+                let ct_audio_key = if ct_known {
+                    resolve_walked_path_key(&ct.audio_file, root_canon_prefixes)
+                } else {
+                    normalize_path_key(&ct.audio_file)
+                };
                 let track_id = stable_md5_id(&format!(
                     "{}|{}|{}|{}",
-                    normalize_path_key(&ct.audio_file),
-                    normalize_path_key(&sheet.cue_path),
-                    disc_no,
-                    ct.track_no
+                    ct_audio_key, cue_norm_key, disc_no, ct.track_no
                 ));
 
                 let track_title = decode_html_entities(&ct.title).trim().to_string();
@@ -2651,7 +2798,8 @@ impl LibraryService {
         // Step 3: Index non-CUE-claimed standalone audio files (deduplicating monolithic CUE images).
         let mut fallback_track_counter: u32 = tracks.len() as u32;
         for audio_path in audio_files {
-            if cue_claimed_keys.contains(&normalize_path_key(audio_path)) {
+            let audio_norm_key = resolve_walked_path_key(audio_path, root_canon_prefixes);
+            if cue_claimed_keys.contains(&audio_norm_key) {
                 debug!(
                     "Deduplicating monolithic CUE audio target '{}'",
                     audio_path.display()
@@ -2696,7 +2844,7 @@ impl LibraryService {
                 .unwrap_or_else(|| "Unknown Artist".to_string());
             let track_composer = audio_meta.composer.unwrap_or_default();
 
-            let track_id = stable_md5_id(&format!("{}||0", normalize_path_key(audio_path)));
+            let track_id = stable_md5_id(&format!("{}||0", audio_norm_key));
 
             tracks.push(LocalTrack {
                 id: track_id,
@@ -2738,7 +2886,7 @@ impl LibraryService {
                         inferred_artist = Some(iso_artist.clone());
                     }
                     let iso_path_str = iso_path.to_string_lossy().into_owned();
-                    let iso_norm_key = normalize_path_key(iso_path);
+                    let iso_norm_key = resolve_walked_path_key(iso_path, root_canon_prefixes);
                     let disc_no = if sacd_iso_files.len() > 1 {
                         (iso_idx + 1) as u32
                     } else {
@@ -2845,11 +2993,19 @@ impl LibraryService {
                     continue;
                 }
                 let p = Path::new(&track.file_path);
-                let norm_key = normalize_path_key(p);
+                let known_sig = file_meta_sigs
+                    .get(p)
+                    .map(|s| (s.size_bytes, s.modified_at));
+                let norm_key = if known_sig.is_some() {
+                    resolve_walked_path_key(p, root_canon_prefixes)
+                } else {
+                    normalize_path_key(p)
+                };
                 if !checked_paths.insert(norm_key.clone()) {
                     continue;
                 }
-                let already_known_no_cover = file_size_and_mtime(p)
+                let size_mtime = known_sig.or_else(|| file_size_and_mtime(p));
+                let already_known_no_cover = size_mtime
                     .and_then(|(sz, mt)| {
                         persistent_cache.get(&norm_key).and_then(|(csz, cmt, json)| {
                             if *csz == sz && *cmt == mt {
@@ -2871,7 +3027,7 @@ impl LibraryService {
                         break;
                     }
                     Ok(None) => {
-                        if let Some((sz, mt)) = file_size_and_mtime(p) {
+                        if let Some((sz, mt)) = size_mtime {
                             if let Some((csz, cmt, json)) = persistent_cache.get(&norm_key).cloned()
                             {
                                 if csz == sz && cmt == mt {
@@ -4331,13 +4487,33 @@ fn ext_format_label(path: &Path) -> String {
     }
 }
 
-fn is_valid_audio_candidate_file(path: &Path) -> bool {
-    if !path.is_file() || !is_supported_audio_file(path) {
+pub(crate) fn is_valid_audio_dir_entry(
+    path: &Path,
+    file_type_is_file: bool,
+    known_len: Option<u64>,
+) -> bool {
+    if !file_type_is_file || is_appledouble_sidecar_path(path) || !is_supported_audio_file(path) {
         return false;
     }
-    let check_magic = fs::metadata(path)
-        .map(|m| may_have_appledouble_header(path, m.len(), false))
+    let check_magic = known_len
+        .or_else(|| fs::metadata(path).ok().map(|m| m.len()))
+        .map(|len| may_have_appledouble_header(path, len, false))
         .unwrap_or(false);
+    !(check_magic && has_appledouble_magic(path))
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_valid_audio_candidate_file(path: &Path) -> bool {
+    if is_appledouble_sidecar_path(path) || !is_supported_audio_file(path) {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let check_magic = may_have_appledouble_header(path, meta.len(), false);
     !(check_magic && has_appledouble_magic(path))
 }
 
@@ -4355,7 +4531,8 @@ fn count_direct_audio_files(dir: &Path) -> (u32, HashMap<String, u32>) {
             continue;
         }
         let path = entry.path();
-        if is_valid_audio_candidate_file(&path) {
+        let known_len = entry.metadata().ok().map(|m| m.len());
+        if is_valid_audio_dir_entry(&path, true, known_len) {
             count = count.saturating_add(1);
             *formats.entry(ext_format_label(&path)).or_insert(0) += 1;
         }
@@ -4386,11 +4563,13 @@ fn inspect_unindexed_disk_folder(dir: &Path) -> Option<UnindexedFolderStats> {
         })
         .flatten()
     {
-        if !entry.file_type().is_file() {
+        let is_file = entry.file_type().is_file();
+        if !is_file {
             continue;
         }
         let path = entry.path();
-        if !is_valid_audio_candidate_file(path) {
+        let known_len = entry.metadata().ok().map(|m| m.len());
+        if !is_valid_audio_dir_entry(path, is_file, known_len) {
             continue;
         }
         total_track_count = total_track_count.saturating_add(1);
@@ -4622,9 +4801,22 @@ fn probe_direct_audio_tracks_in_dir(dir: &Path) -> Vec<LocalTrack> {
     };
     let mut files: Vec<PathBuf> = rd
         .flatten()
-        .filter(|e| e.file_type().map(|ft| ft.is_file() && !ft.is_symlink()).unwrap_or(false))
-        .map(|e| e.path())
-        .filter(|p| is_valid_audio_candidate_file(p))
+        .filter_map(|e| {
+            let is_file = e
+                .file_type()
+                .map(|ft| ft.is_file() && !ft.is_symlink())
+                .unwrap_or(false);
+            if !is_file {
+                return None;
+            }
+            let path = e.path();
+            let known_len = e.metadata().ok().map(|m| m.len());
+            if is_valid_audio_dir_entry(&path, is_file, known_len) {
+                Some(path)
+            } else {
+                None
+            }
+        })
         .collect();
     if files.is_empty() {
         return Vec::new();
@@ -4656,9 +4848,18 @@ fn probe_recursive_audio_tracks_in_dir(root_dir: &Path) -> Vec<LocalTrack> {
             }
         })
         .flatten()
-        .filter(|e| e.file_type().is_file())
-        .map(|e| e.into_path())
-        .filter(|p| is_valid_audio_candidate_file(p))
+        .filter_map(|e| {
+            let is_file = e.file_type().is_file();
+            if !is_file {
+                return None;
+            }
+            let known_len = e.metadata().ok().map(|m| m.len());
+            if is_valid_audio_dir_entry(e.path(), is_file, known_len) {
+                Some(e.into_path())
+            } else {
+                None
+            }
+        })
         .collect();
     files.sort();
 
@@ -4770,6 +4971,58 @@ fn normalize_path_key(path: &Path) -> String {
     } else {
         normalized
     }
+}
+
+/// Fast canonical-root path key computation for `WalkDir` (`follow_links(false)`) descendants.
+///
+/// Produces byte-for-byte identical keys to `normalize_path_key(path)` while avoiding a per-entry
+/// `fs::canonicalize()` syscall when `path` is a normal-component descendant of `raw_root`
+/// without Windows 8.3 `'~'` short-name segments.
+pub(crate) fn fast_walked_path_key(path: &Path, raw_root: &Path, canon_root_key: &str) -> String {
+    if canon_root_key.is_empty() {
+        return normalize_path_key(path);
+    }
+    let Ok(rel) = path.strip_prefix(raw_root) else {
+        return normalize_path_key(path);
+    };
+
+    let mut out = String::with_capacity(canon_root_key.len() + rel.as_os_str().len() + 1);
+    out.push_str(canon_root_key);
+
+    for comp in rel.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            return normalize_path_key(path);
+        };
+        let Some(seg_str) = seg.to_str() else {
+            return normalize_path_key(path);
+        };
+        if seg_str.is_empty()
+            || seg_str.contains('~')
+            || seg_str.contains('\\')
+            || seg_str.contains('/')
+        {
+            return normalize_path_key(path);
+        }
+        if !out.ends_with('/') {
+            out.push('/');
+        }
+        if cfg!(target_os = "windows") {
+            out.push_str(&seg_str.to_ascii_lowercase());
+        } else {
+            out.push_str(seg_str);
+        }
+    }
+
+    out
+}
+
+fn resolve_walked_path_key(path: &Path, root_canon_prefixes: &[(&Path, String)]) -> String {
+    for (raw_root, canon_root_key) in root_canon_prefixes {
+        if path.starts_with(raw_root) {
+            return fast_walked_path_key(path, raw_root, canon_root_key);
+        }
+    }
+    normalize_path_key(path)
 }
 
 fn is_same_or_ancestor_key(ancestor: &str, descendant: &str) -> bool {
@@ -5009,9 +5262,12 @@ fn dir_contains_supported_audio(dir: &Path) -> bool {
         })
         .flatten()
         .any(|e| {
-            e.file_type().is_file()
-                && is_supported_audio_file(e.path())
-                && !has_appledouble_magic(e.path())
+            let is_file = e.file_type().is_file();
+            if !is_file {
+                return false;
+            }
+            let known_len = e.metadata().ok().map(|m| m.len());
+            is_valid_audio_dir_entry(e.path(), is_file, known_len)
         })
 }
 
@@ -5251,6 +5507,7 @@ fn compute_scan_dir_fingerprint(
     global_cue_claimed_keys: &HashSet<String>,
     external_cue_backing: &[(String, FileMetaSig)],
     cover_sigs: &[CoverSigEntry],
+    root_canon_prefixes: &[(&Path, String)],
 ) -> String {
     let mut hasher = Md5::new();
     hasher.update(format!("epoch={SCAN_DIR_RULE_EPOCH}\n").as_bytes());
@@ -5295,8 +5552,9 @@ fn compute_scan_dir_fingerprint(
                 .copied()
                 .or_else(|| file_meta_sig(p))
                 .unwrap_or_default();
-            let claimed =
-                dir_has_claimed_audio && global_cue_claimed_keys.contains(&normalize_path_key(p));
+            let claimed = dir_has_claimed_audio
+                && global_cue_claimed_keys
+                    .contains(&resolve_walked_path_key(p, root_canon_prefixes));
             (name_lower, sig, claimed)
         })
         .collect();
@@ -5458,10 +5716,13 @@ fn is_cover_image_ext(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn find_priority_cover_in_list(files: &[PathBuf]) -> Option<PathBuf> {
+fn find_priority_cover_in_list(files: &[(PathBuf, u64)]) -> Option<PathBuf> {
     for stem in COVER_STEM_PRIORITY {
         for ext in COVER_EXTENSIONS {
-            if let Some(found) = files.iter().find(|p| {
+            if let Some((found, _)) = files.iter().find(|(p, len)| {
+                if *len == 0 {
+                    return false;
+                }
                 let s_ok = p
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -5472,8 +5733,7 @@ fn find_priority_cover_in_list(files: &[PathBuf]) -> Option<PathBuf> {
                     .and_then(|e| e.to_str())
                     .map(|e| e.eq_ignore_ascii_case(ext))
                     .unwrap_or(false);
-                let non_empty = fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false);
-                s_ok && e_ok && non_empty
+                s_ok && e_ok
             }) {
                 return Some(found.clone());
             }
@@ -5482,25 +5742,21 @@ fn find_priority_cover_in_list(files: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
-fn largest_valid_image(files: &[PathBuf], min_bytes: u64) -> Option<PathBuf> {
-    let mut best: Option<(u64, PathBuf)> = None;
-    for p in files {
-        if !is_cover_image_ext(p) {
+fn largest_valid_image(files: &[(PathBuf, u64)], min_bytes: u64) -> Option<PathBuf> {
+    let mut best: Option<(u64, &PathBuf)> = None;
+    for (p, len) in files {
+        if *len < min_bytes || !is_cover_image_ext(p) {
             continue;
         }
-        let len = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-        if len < min_bytes {
-            continue;
-        }
-        let replace = match &best {
+        let replace = match best {
             None => true,
-            Some((best_len, best_path)) => len > *best_len || (len == *best_len && p < best_path),
+            Some((best_len, best_path)) => *len > best_len || (*len == best_len && p < best_path),
         };
         if replace {
-            best = Some((len, p.clone()));
+            best = Some((*len, p));
         }
     }
-    best.map(|(_, p)| p)
+    best.map(|(_, p)| p.clone())
 }
 
 /// Deep album folder cover discovery:
@@ -5509,24 +5765,60 @@ fn largest_valid_image(files: &[PathBuf], min_bytes: u64) -> Option<PathBuf> {
 ///    checking priority names first and then largest valid image (`>= 5 KB`)
 /// 3. Largest valid `.jpg`/`.jpeg`/`.png`/`.webp` (`>= 5 KB`) in the album root folder
 pub fn find_folder_cover(dir: &Path) -> Option<PathBuf> {
-    let entries: Vec<PathBuf> = fs::read_dir(dir)
-        .ok()?
-        .filter_map(|e| e.ok().map(|ent| ent.path()))
-        .collect();
+    let rd = fs::read_dir(dir).ok()?;
+    let mut root_files: Vec<(PathBuf, u64)> = Vec::new();
+    let mut artwork_subdirs: Vec<(usize, PathBuf)> = Vec::new();
 
-    let mut root_files: Vec<PathBuf> = entries
-        .iter()
-        .filter(|p| {
-            p.is_file()
-                && !p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(is_junk_filename)
-                    .unwrap_or(false)
-        })
-        .cloned()
-        .collect();
-    root_files.sort();
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let file_name_os = entry.file_name();
+        let name_str = file_name_os.to_str();
+        if ft.is_dir() {
+            if let Some(name) = name_str {
+                if let Some(rank) = COVER_SUBDIR_NAMES
+                    .iter()
+                    .position(|cand| cand.eq_ignore_ascii_case(name))
+                {
+                    artwork_subdirs.push((rank, entry.path()));
+                }
+            }
+        } else if ft.is_file() {
+            if !name_str.is_some_and(is_junk_filename)
+                && is_cover_image_ext(Path::new(&file_name_os))
+            {
+                let len = entry.metadata().ok().map(|m| m.len()).unwrap_or(0);
+                if len > 0 {
+                    root_files.push((entry.path(), len));
+                }
+            }
+        } else if ft.is_symlink() {
+            let path = entry.path();
+            if let Ok(meta) = fs::metadata(&path) {
+                if meta.is_dir() {
+                    if let Some(name) = name_str {
+                        if let Some(rank) = COVER_SUBDIR_NAMES
+                            .iter()
+                            .position(|cand| cand.eq_ignore_ascii_case(name))
+                        {
+                            artwork_subdirs.push((rank, path));
+                        }
+                    }
+                } else if meta.is_file()
+                    && !name_str.is_some_and(is_junk_filename)
+                    && is_cover_image_ext(&path)
+                {
+                    let len = meta.len();
+                    if len > 0 {
+                        root_files.push((path, len));
+                    }
+                }
+            }
+        }
+    }
+
+    root_files.sort_by(|a, b| a.0.cmp(&b.0));
 
     // 1) Root folder priority cover names
     if let Some(found) = find_priority_cover_in_list(&root_files) {
@@ -5534,38 +5826,33 @@ pub fn find_folder_cover(dir: &Path) -> Option<PathBuf> {
     }
 
     // 2) Immediate artwork/scans/booklet/covers/images/art subfolders (depth 1-2)
-    let mut artwork_subdirs: Vec<(usize, PathBuf)> = entries
-        .iter()
-        .filter(|p| p.is_dir())
-        .filter_map(|p| {
-            let name = p.file_name()?.to_str()?;
-            let rank = COVER_SUBDIR_NAMES
-                .iter()
-                .position(|cand| cand.eq_ignore_ascii_case(name))?;
-            Some((rank, p.clone()))
-        })
-        .collect();
     artwork_subdirs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     for (_, sub) in artwork_subdirs {
-        let mut sub_files: Vec<PathBuf> = WalkDir::new(&sub)
+        let mut sub_files: Vec<(PathBuf, u64)> = WalkDir::new(&sub)
             .min_depth(1)
             .max_depth(2)
             .follow_links(false)
             .into_iter()
             .flatten()
-            .filter(|e| {
-                e.file_type().is_file()
-                    && !e
-                        .file_name()
-                        .to_str()
-                        .map(is_junk_filename)
-                        .unwrap_or(false)
-                    && is_cover_image_ext(e.path())
+            .filter_map(|e| {
+                if !e.file_type().is_file() {
+                    return None;
+                }
+                if e.file_name().to_str().is_some_and(is_junk_filename) {
+                    return None;
+                }
+                if !is_cover_image_ext(e.path()) {
+                    return None;
+                }
+                let len = e.metadata().ok().map(|m| m.len()).unwrap_or(0);
+                if len == 0 {
+                    return None;
+                }
+                Some((e.into_path(), len))
             })
-            .map(|e| e.into_path())
             .collect();
-        sub_files.sort();
+        sub_files.sort_by(|a, b| a.0.cmp(&b.0));
 
         if let Some(found) = find_priority_cover_in_list(&sub_files) {
             return Some(found);
@@ -7328,5 +7615,229 @@ FILE "CDImage.wav" WAVE
         assert_eq!(pruned.removed_tracks, 3);
         assert_eq!(pruned.removed_albums, 1);
         assert!(db.get_local_album(&direct_alb_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_fast_walked_path_key_matches_normalize_path_key() {
+        let tmp = TempDir::new().unwrap();
+        let raw_root = tmp.path().join("HiRes_Library [Root]");
+        fs::create_dir_all(&raw_root).unwrap();
+        let canon_root_key = normalize_path_key(&raw_root);
+
+        // Root itself
+        assert_eq!(
+            fast_walked_path_key(&raw_root, &raw_root, &canon_root_key),
+            normalize_path_key(&raw_root)
+        );
+
+        let sample_files = [
+            raw_root
+                .join("Artist One - Plain ASCII")
+                .join("01 - Track One.wav"),
+            raw_root
+                .join("坂本龍一 - 戦場のメリークリスマス [DSD]")
+                .join("01 曲目 (Été) テスト.flac"),
+            raw_root
+                .join("Miles Davis - Kind of Blue [24bit 96kHz] (Remaster)")
+                .join("Disc 01")
+                .join("02 - Freddie Freeloader [Master].wav"),
+            raw_root
+                .join("Classical")
+                .join("Mahler")
+                .join("Symphony No. 5 [DG]")
+                .join("artwork")
+                .join("Booklet_01.jpg"),
+            raw_root
+                .join("Artist ~ Bonus")
+                .join("01 ~ ShortNameFallback.wav"),
+        ];
+
+        for file_path in &sample_files {
+            if let Some(parent) = file_path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(file_path, b"test-payload").unwrap();
+        }
+
+        // Verify every walked directory and file matches normalize_path_key byte-for-byte
+        let mut checked_walked = 0usize;
+        for entry in WalkDir::new(&raw_root)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
+            let p = entry.path();
+            assert_eq!(
+                fast_walked_path_key(p, &raw_root, &canon_root_key),
+                normalize_path_key(p),
+                "fast_walked_path_key mismatch for '{}'",
+                p.display()
+            );
+            checked_walked += 1;
+        }
+        assert!(checked_walked >= sample_files.len() + 1);
+
+        // Explicit fallback checks: '~' short-name marker, parent '..' traversal, and outside root
+        let tilde_file = &sample_files[4];
+        assert_eq!(
+            fast_walked_path_key(tilde_file, &raw_root, &canon_root_key),
+            normalize_path_key(tilde_file)
+        );
+
+        let parent_traversal = raw_root
+            .join("Artist One - Plain ASCII")
+            .join("..")
+            .join("Artist One - Plain ASCII")
+            .join("01 - Track One.wav");
+        assert_eq!(
+            fast_walked_path_key(&parent_traversal, &raw_root, &canon_root_key),
+            normalize_path_key(&parent_traversal)
+        );
+
+        let outside_dir = tmp.path().join("Outside_Root");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("external.wav");
+        fs::write(&outside_file, b"outside").unwrap();
+        assert_eq!(
+            fast_walked_path_key(&outside_file, &raw_root, &canon_root_key),
+            normalize_path_key(&outside_file)
+        );
+    }
+
+    #[test]
+    fn test_valid_audio_dir_entry_and_appledouble_filtering() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("AppleDouble_Filter_Test");
+        fs::create_dir_all(&dir).unwrap();
+
+        let valid_wav = dir.join("01 - Real.wav");
+        make_minimal_pcm_wav(&valid_wav, 44_100, 16, 4_410);
+        let valid_len = fs::metadata(&valid_wav).unwrap().len();
+
+        let ad_sidecar = dir.join("._01 - Real.wav");
+        let mut ad_bytes = vec![0u8; 256];
+        ad_bytes[0..4].copy_from_slice(&APPLEDOUBLE_MAGIC);
+        fs::write(&ad_sidecar, &ad_bytes).unwrap();
+
+        let renamed_ad_flac = dir.join("renamed_ghost.flac");
+        fs::write(&renamed_ad_flac, &ad_bytes).unwrap();
+
+        let sidecar_lrc = dir.join("01 - Real.lrc");
+        fs::write(&sidecar_lrc, b"[00:00.00]Lyrics").unwrap();
+
+        assert!(is_valid_audio_dir_entry(&valid_wav, true, Some(valid_len)));
+        assert!(!is_valid_audio_dir_entry(&valid_wav, false, Some(valid_len)));
+        assert!(!is_valid_audio_dir_entry(&ad_sidecar, true, Some(256)));
+        assert!(!is_valid_audio_dir_entry(&renamed_ad_flac, true, Some(256)));
+        assert!(!is_valid_audio_dir_entry(&sidecar_lrc, true, Some(16)));
+
+        assert!(is_valid_audio_candidate_file(&valid_wav));
+        assert!(!is_valid_audio_candidate_file(&ad_sidecar));
+        assert!(!is_valid_audio_candidate_file(&renamed_ad_flac));
+        assert!(!is_valid_audio_candidate_file(&sidecar_lrc));
+        assert!(!is_valid_audio_candidate_file(&dir));
+
+        let (direct_count, _) = count_direct_audio_files(&dir);
+        assert_eq!(direct_count, 1);
+        assert!(dir_contains_supported_audio(&dir));
+
+        // Directory with ONLY AppleDouble fake audio must report false
+        let fake_only_dir = tmp.path().join("Only_AppleDouble");
+        fs::create_dir_all(&fake_only_dir).unwrap();
+        fs::write(fake_only_dir.join("ghost.flac"), &ad_bytes).unwrap();
+        fs::write(fake_only_dir.join("._ghost.wav"), &ad_bytes).unwrap();
+        assert!(!dir_contains_supported_audio(&fake_only_dir));
+    }
+
+    #[test]
+    fn test_v17_bench_50_album_dirs_discovery_and_hot_rescan() {
+        let tmp = TempDir::new().unwrap();
+        let lib_root = tmp.path().join("BenchLibrary50");
+        fs::create_dir_all(&lib_root).unwrap();
+
+        let mut valid_jpg = vec![0xFFu8, 0xD8, 0xFF, 0xE0];
+        valid_jpg.resize(6 * 1024, 0xAB);
+        let jpg_len = valid_jpg.len();
+        valid_jpg[jpg_len - 2] = 0xFF;
+        valid_jpg[jpg_len - 1] = 0xD9;
+
+        let mut album_dirs: Vec<PathBuf> = Vec::with_capacity(50);
+        for i in 1..=50u32 {
+            let dir = lib_root.join(format!("Artist {i:02} - Album {i:02}"));
+            fs::create_dir_all(&dir).unwrap();
+            make_minimal_pcm_wav(
+                &dir.join(format!("01 - Opening {i:02}.wav")),
+                44_100,
+                16,
+                4_410,
+            );
+            make_minimal_pcm_wav(
+                &dir.join(format!("02 - Finale {i:02}.wav")),
+                44_100,
+                16,
+                4_410,
+            );
+            fs::write(dir.join("cover.jpg"), &valid_jpg).unwrap();
+            fs::write(
+                dir.join(format!("01 - Opening {i:02}.lrc")),
+                b"[00:00.00]Benchmark lyric line\n",
+            )
+            .unwrap();
+            fs::write(dir.join("eac_rip.log"), b"Exact Audio Copy V1.6 log\n").unwrap();
+            fs::write(dir.join("info.txt"), b"Hi-Res release notes\n").unwrap();
+            fs::write(dir.join("booklet.pdf"), b"%PDF-1.4\n%%EOF\n").unwrap();
+            album_dirs.push(dir);
+        }
+
+        let db = Database::new_in_memory().unwrap();
+        let mut settings = AppSettings::default();
+        settings.default_download_dir = lib_root.to_string_lossy().into_owned();
+        settings.extra_library_dirs.clear();
+        db.save_settings(&settings).unwrap();
+
+        let lib = LibraryService::with_covers_dir(db.clone(), tmp.path().join("covers"));
+
+        let cold_start = Instant::now();
+        let cold = lib.scan_all().unwrap();
+        let cold_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(cold.albums_count, 50);
+        assert_eq!(cold.tracks_count, 100);
+        assert_eq!(lib.last_scan_skipped_dirs(), 0);
+
+        let albums = db.list_local_albums(None, None, false).unwrap();
+        assert_eq!(albums.len(), 50);
+        let covers_count = albums
+            .iter()
+            .filter(|a| {
+                a.cover_path
+                    .as_deref()
+                    .is_some_and(|p| p.ends_with("cover.jpg"))
+            })
+            .count();
+        assert_eq!(covers_count, 50);
+
+        let hot_start = Instant::now();
+        let hot = lib.scan_all().unwrap();
+        let hot_ms = hot_start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(hot.albums_count, 50);
+        assert_eq!(hot.tracks_count, 100);
+        assert_eq!(lib.last_scan_skipped_dirs(), 50);
+        assert_eq!(lib.last_scan_loaded_probe_rows(), 0);
+
+        let cover_start = Instant::now();
+        let mut found_covers = 0usize;
+        for dir in &album_dirs {
+            if find_folder_cover(dir).is_some() {
+                found_covers += 1;
+            }
+        }
+        let cover_ms = cover_start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(found_covers, 50);
+
+        eprintln!(
+            "[BENCH-V17-SCAN] 50 album dirs (100 wav + 50 cover.jpg + 200 sidecars): cold={cold_ms:.2}ms, hot={hot_ms:.2}ms, find_folder_cover_x50={cover_ms:.2}ms, skipped_dirs={}, loaded_probe_rows={}",
+            lib.last_scan_skipped_dirs(),
+            lib.last_scan_loaded_probe_rows()
+        );
     }
 }

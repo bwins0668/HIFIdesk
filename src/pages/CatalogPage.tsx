@@ -66,6 +66,21 @@ interface LocalOwnedSpecEntry {
   album: LocalAlbum;
   score: number;
   badge: string;
+  artistCompact: string;
+  artistTokens: readonly string[];
+}
+
+interface CachedCatalogCardSpec {
+  title: string;
+  artist: string;
+  formatBadge: string;
+  isHires: boolean;
+  normTitle: string;
+  rawTitleLower: string;
+  normArtistTitle: string;
+  artistCompact: string;
+  artistTokens: readonly string[];
+  onlineScore: number;
 }
 
 interface AlbumOwnershipInfo {
@@ -104,12 +119,38 @@ function normalizeFolderKey(raw?: string | null): string {
   return raw.trim().replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
 }
 
+function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (target instanceof HTMLElement) {
+    const tag = target.tagName;
+    if (
+      tag === 'INPUT' ||
+      tag === 'TEXTAREA' ||
+      tag === 'SELECT' ||
+      target.isContentEditable
+    ) {
+      return true;
+    }
+  }
+  if (
+    typeof document !== 'undefined' &&
+    document.activeElement instanceof HTMLElement
+  ) {
+    const active = document.activeElement;
+    const tag = active.tagName;
+    if (
+      tag === 'INPUT' ||
+      tag === 'TEXTAREA' ||
+      tag === 'SELECT' ||
+      active.isContentEditable
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isCatalogActiveWithoutModals(): boolean {
   const s = useAppStore.getState();
-  const extra = s as unknown as {
-    batchPurityModalOpen?: boolean;
-    duplicateEditionsModalOpen?: boolean;
-  };
   return (
     s.activeWorkspace === 'catalog' &&
     !s.detailOpen &&
@@ -120,9 +161,20 @@ function isCatalogActiveWithoutModals(): boolean {
     !s.nowPlayingOpen &&
     !s.commandPaletteOpen &&
     !s.purityModalOpen &&
+    !s.editionDiffModalOpen &&
+    !s.repackageModalOpen &&
+    !s.tagFilenameModalOpen &&
     !s.cueSplitModalOpen &&
-    !extra.batchPurityModalOpen &&
-    !extra.duplicateEditionsModalOpen
+    !s.opticalRipModalOpen &&
+    !s.batchPurityModalOpen &&
+    !s.duplicateEditionsModalOpen &&
+    !s.coverRematchModalOpen &&
+    !(
+      typeof document !== 'undefined' &&
+      document.querySelector(
+        '[data-top-modal="true"], [role="dialog"][aria-modal="true"]',
+      )
+    )
   );
 }
 
@@ -176,6 +228,93 @@ function normalizeTitleKey(raw: string): string {
     return base.replace(/[^\p{L}\p{N}]+/gu, '').trim();
   }
   return stripped;
+}
+
+const UNKNOWN_ARTIST_LABELS = new Set<string>([
+  '',
+  '未知艺人',
+  '未知',
+  'unknown',
+  'unknown artist',
+  'various',
+  'various artists',
+  'va',
+  'v.a.',
+  '群星',
+  '合辑',
+  '合集',
+]);
+
+const ARTIST_SPLIT_RE =
+  /(?:[/&,、;；+×·•|\-–—()[\]（）【】\s]+|\b(?:feat\.?|ft\.?|featuring|with|and|vs\.?)\b)+/gi;
+
+const ARTIST_SCRIPT_RUN_RE =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+|[^\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu;
+
+function parseArtistIdentity(raw?: string | null): {
+  compact: string;
+  tokens: readonly string[];
+} {
+  const base = (raw || '').normalize('NFKC').toLowerCase().trim();
+  if (!base || UNKNOWN_ARTIST_LABELS.has(base)) {
+    return { compact: '', tokens: [] };
+  }
+  const compact = base.replace(/[^\p{L}\p{N}]+/gu, '');
+  if (!compact || UNKNOWN_ARTIST_LABELS.has(compact)) {
+    return { compact: '', tokens: [] };
+  }
+  const rawParts = base.split(ARTIST_SPLIT_RE);
+  const tokenSet = new Set<string>();
+  for (const part of rawParts) {
+    const cleaned = part.replace(/[^\p{L}\p{N}]+/gu, '');
+    if (!cleaned || UNKNOWN_ARTIST_LABELS.has(cleaned)) continue;
+    const subRuns = cleaned.match(ARTIST_SCRIPT_RUN_RE);
+    if (subRuns && subRuns.length > 1) {
+      for (const run of subRuns) {
+        if (run.length >= 2 || /[^\x00-\x7f]/.test(run)) {
+          tokenSet.add(run);
+        }
+      }
+    } else if (cleaned.length >= 2 || /[^\x00-\x7f]/.test(cleaned)) {
+      tokenSet.add(cleaned);
+    }
+  }
+  const tokens = Array.from(tokenSet);
+  return {
+    compact,
+    tokens: tokens.length > 0 ? tokens : [compact],
+  };
+}
+
+function areArtistsCompatible(
+  aCompact: string,
+  aTokens: readonly string[],
+  bCompact: string,
+  bTokens: readonly string[],
+): boolean {
+  if (!aCompact || !bCompact || aTokens.length === 0 || bTokens.length === 0) {
+    return true;
+  }
+  if (aCompact === bCompact) return true;
+  if (
+    (aCompact.length >= 2 && bCompact.includes(aCompact)) ||
+    (bCompact.length >= 2 && aCompact.includes(bCompact))
+  ) {
+    return true;
+  }
+  for (const ta of aTokens) {
+    for (const tb of bTokens) {
+      if (ta === tb) return true;
+      if (
+        ta.length >= 2 &&
+        tb.length >= 2 &&
+        (ta.includes(tb) || tb.includes(ta))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function scorePcmSpec(bitDepth: number, sampleRateHz: number): number {
@@ -297,7 +436,18 @@ export const CatalogPage: React.FC = () => {
   const siteLoggedIn = useAppStore((s) => s.siteAuth.loggedIn);
   const abCompareActive = useAppStore((s) => s.abCompare.active);
   const localAlbums = useAppStore((s) => s.localAlbums);
-  const tasks = useAppStore((s) => s.tasks);
+  const taskBadgeSig = useAppStore((s) => {
+    if (s.tasks.length === 0) return '';
+    const parts: string[] = [];
+    for (const t of s.tasks) {
+      if (!t.albumId) continue;
+      const pct = Math.min(100, Math.max(0, Math.round(t.progress || 0)));
+      const partialCount =
+        t.selectedFsIds?.length || t.selectedTrackNames?.length || 0;
+      parts.push(`${t.albumId}\u0001${t.stage}\u0001${pct}\u0001${partialCount}`);
+    }
+    return parts.join('\u0002');
+  });
   const catalogBatchProgress = useAppStore((s) => s.catalogBatchProgress);
   const autoSyncDownloadsToDap = useAppStore((s) => Boolean(s.settings.autoSyncDownloadsToDap));
 
@@ -349,6 +499,9 @@ export const CatalogPage: React.FC = () => {
   const prevBatchRunningRef = useRef<boolean>(false);
   const lastToggledIndexRef = useRef<number | null>(null);
   const lastAutoRefreshAtRef = useRef<number>(0);
+  const catalogCardSpecCacheRef = useRef<Map<string, CachedCatalogCardSpec>>(
+    new Map(),
+  );
   const batchModeRef = useRef<boolean>(batchMode);
   batchModeRef.current = batchMode;
 
@@ -363,8 +516,10 @@ export const CatalogPage: React.FC = () => {
   }, []);
 
   const taskByAlbumId = useMemo<Map<string, DownloadTask>>(() => {
+    void taskBadgeSig;
+    const currentTasks = useAppStore.getState().tasks;
     const map = new Map<string, DownloadTask>();
-    for (const task of tasks) {
+    for (const task of currentTasks) {
       if (!task.albumId) continue;
       const existing = map.get(task.albumId);
       if (!existing) {
@@ -377,32 +532,54 @@ export const CatalogPage: React.FC = () => {
       }
     }
     return map;
-  }, [tasks]);
+  }, [taskBadgeSig]);
 
   const localAlbumLookup = useMemo(() => {
-    const byTitleKey = new Map<string, LocalOwnedSpecEntry>();
+    const byTitleKey = new Map<string, LocalOwnedSpecEntry[]>();
+    const byArtistTitleKey = new Map<string, LocalOwnedSpecEntry>();
     const byFolderLower = new Map<string, LocalOwnedSpecEntry>();
     const registerTitle = (key: string, entry: LocalOwnedSpecEntry) => {
       if (!key) return;
-      const prev = byTitleKey.get(key);
+      const bucket = byTitleKey.get(key);
+      if (!bucket) {
+        byTitleKey.set(key, [entry]);
+        return;
+      }
+      const existingIdx = bucket.findIndex(
+        (item) => item.artistCompact === entry.artistCompact,
+      );
+      if (existingIdx >= 0) {
+        if (entry.score > bucket[existingIdx].score) {
+          bucket[existingIdx] = entry;
+        }
+      } else {
+        bucket.push(entry);
+      }
+    };
+    const registerArtistTitle = (key: string, entry: LocalOwnedSpecEntry) => {
+      if (!key) return;
+      const prev = byArtistTitleKey.get(key);
       if (!prev || entry.score > prev.score) {
-        byTitleKey.set(key, entry);
+        byArtistTitleKey.set(key, entry);
       }
     };
     for (const la of localAlbums) {
       const score = computeAudioSpecScore(la.formatBadge, la.sampleRate, la.bitDepth, false);
+      const artistId = parseArtistIdentity(la.artist);
       const entry: LocalOwnedSpecEntry = {
         album: la,
         score,
         badge: formatLocalAlbumBadge(la),
+        artistCompact: artistId.compact,
+        artistTokens: artistId.tokens,
       };
       registerTitle(normalizeTitleKey(la.title), entry);
       const rawTitleLower = la.title.trim().toLowerCase();
       if (rawTitleLower) {
         registerTitle(rawTitleLower, entry);
       }
-      if (la.artist && la.artist.trim() && la.artist.trim() !== '未知艺人') {
-        registerTitle(normalizeTitleKey(`${la.artist} ${la.title}`), entry);
+      if (artistId.compact) {
+        registerArtistTitle(normalizeTitleKey(`${la.artist} ${la.title}`), entry);
       }
       const folderKey = normalizeFolderKey(la.folderPath);
       if (folderKey) {
@@ -412,7 +589,7 @@ export const CatalogPage: React.FC = () => {
         }
       }
     }
-    return { byTitleKey, byFolderLower };
+    return { byTitleKey, byArtistTitleKey, byFolderLower };
   }, [localAlbums]);
 
   const completedTaskDirByAlbumId = useMemo(() => {
@@ -436,43 +613,120 @@ export const CatalogPage: React.FC = () => {
     return map;
   }, [completedTaskDirKey, localAlbumLookup.byFolderLower]);
 
-  const resolveLocalMatch = useCallback(
-    (album: AlbumCardDto): LocalOwnedSpecEntry | null => {
-      const { byTitleKey, byFolderLower } = localAlbumLookup;
-      if (byTitleKey.size === 0 && byFolderLower.size === 0) {
-        return null;
+  const getCatalogCardSpec = useCallback(
+    (album: AlbumCardDto): CachedCatalogCardSpec => {
+      const cache = catalogCardSpecCacheRef.current;
+      const cached = cache.get(album.id);
+      if (
+        cached &&
+        cached.title === album.title &&
+        cached.artist === album.artist &&
+        cached.formatBadge === album.formatBadge &&
+        cached.isHires === album.isHires
+      ) {
+        return cached;
       }
-      const titleKey = normalizeTitleKey(album.title);
-      const rawTitleLower = album.title.trim().toLowerCase();
-      const byCompletedDir = completedTaskDirByAlbumId.get(album.id);
-      const byNormTitle = titleKey ? byTitleKey.get(titleKey) : undefined;
-      const byRawTitle = rawTitleLower ? byTitleKey.get(rawTitleLower) : undefined;
-      const byArtistTitle =
-        album.artist && titleKey
-          ? byTitleKey.get(normalizeTitleKey(`${album.artist} ${album.title}`))
-          : undefined;
 
-      let localMatch: LocalOwnedSpecEntry | null = null;
-      for (const candidate of [byCompletedDir, byNormTitle, byRawTitle, byArtistTitle]) {
-        if (candidate && (!localMatch || candidate.score > localMatch.score)) {
-          localMatch = candidate;
+      const normTitle = normalizeTitleKey(album.title);
+      const rawTitleLower = album.title.trim().toLowerCase();
+      const artistId = parseArtistIdentity(album.artist);
+      const normArtistTitle =
+        artistId.compact && normTitle
+          ? normalizeTitleKey(`${album.artist} ${album.title}`)
+          : '';
+      const onlineScore = computeAudioSpecScore(
+        album.formatBadge,
+        null,
+        null,
+        album.isHires,
+      );
+
+      const spec: CachedCatalogCardSpec = {
+        title: album.title,
+        artist: album.artist,
+        formatBadge: album.formatBadge,
+        isHires: album.isHires,
+        normTitle,
+        rawTitleLower,
+        normArtistTitle,
+        artistCompact: artistId.compact,
+        artistTokens: artistId.tokens,
+        onlineScore,
+      };
+
+      if (cache.size > 5000) {
+        let removeCount = cache.size - 2500;
+        for (const key of cache.keys()) {
+          cache.delete(key);
+          removeCount -= 1;
+          if (removeCount <= 0) break;
         }
       }
-      return localMatch;
+      cache.set(album.id, spec);
+      return spec;
     },
-    [localAlbumLookup, completedTaskDirByAlbumId],
+    [],
   );
 
   const resolveAlbumOwnership = useCallback(
     (album: AlbumCardDto): AlbumOwnershipInfo => {
-      const localMatch = resolveLocalMatch(album);
+      const { byTitleKey, byArtistTitleKey, byFolderLower } = localAlbumLookup;
+      if (
+        byTitleKey.size === 0 &&
+        byArtistTitleKey.size === 0 &&
+        byFolderLower.size === 0
+      ) {
+        return { localMatch: null, isOwned: false, isUpgradable: false };
+      }
+
+      const spec = getCatalogCardSpec(album);
+      let localMatch: LocalOwnedSpecEntry | null =
+        completedTaskDirByAlbumId.get(album.id) ?? null;
+
+      const considerCandidate = (candidate: LocalOwnedSpecEntry | undefined) => {
+        if (!candidate) return;
+        if (
+          !areArtistsCompatible(
+            spec.artistCompact,
+            spec.artistTokens,
+            candidate.artistCompact,
+            candidate.artistTokens,
+          )
+        ) {
+          return;
+        }
+        if (!localMatch || candidate.score > localMatch.score) {
+          localMatch = candidate;
+        }
+      };
+
+      if (spec.normArtistTitle) {
+        considerCandidate(byArtistTitleKey.get(spec.normArtistTitle));
+      }
+      if (spec.normTitle) {
+        const candidates = byTitleKey.get(spec.normTitle);
+        if (candidates) {
+          for (const candidate of candidates) {
+            considerCandidate(candidate);
+          }
+        }
+        considerCandidate(byArtistTitleKey.get(spec.normTitle));
+      }
+      if (spec.rawTitleLower) {
+        const candidates = byTitleKey.get(spec.rawTitleLower);
+        if (candidates) {
+          for (const candidate of candidates) {
+            considerCandidate(candidate);
+          }
+        }
+      }
+
       if (!localMatch) {
         return { localMatch: null, isOwned: false, isUpgradable: false };
       }
 
-      const onlineScore = computeAudioSpecScore(album.formatBadge, null, null, album.isHires);
       const isUpgradable = Boolean(
-        localMatch.score > 0 && onlineScore > localMatch.score + 40,
+        localMatch.score > 0 && spec.onlineScore > localMatch.score + 40,
       );
       return {
         localMatch,
@@ -480,7 +734,7 @@ export const CatalogPage: React.FC = () => {
         isUpgradable,
       };
     },
-    [resolveLocalMatch],
+    [localAlbumLookup, completedTaskDirByAlbumId, getCatalogCardSpec],
   );
 
   useEffect(() => {
@@ -931,6 +1185,7 @@ export const CatalogPage: React.FC = () => {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (isEditableEventTarget(e.target)) return;
       if (e.key === 'ArrowLeft' && isCatalogActiveWithoutModals()) {
         if (historyIdxRef.current > 0) {
           e.preventDefault();
@@ -1232,6 +1487,7 @@ export const CatalogPage: React.FC = () => {
 
   const handleArtistSearch = useCallback(
     (artist: string) => {
+      if (cardActionContextRef.current.batchMode) return;
       void searchCatalog(artist);
     },
     [searchCatalog],
@@ -1266,7 +1522,7 @@ export const CatalogPage: React.FC = () => {
         <AlbumCard
           album={album}
           onSelect={handleOpenAlbumCard}
-          onArtistClick={batchMode ? undefined : handleArtistSearch}
+          onArtistClick={handleArtistSearch}
           activeTask={matchedTask}
           matchedLocalAlbum={localMatch?.album ?? null}
           localSpecBadge={localMatch?.badge ?? null}

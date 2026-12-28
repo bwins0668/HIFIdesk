@@ -431,6 +431,7 @@ where
         });
     }
 
+    let created_new_output_dir = !output_dir.exists();
     fs::create_dir_all(&output_dir).map_err(|e| {
         AppError::Io(format!(
             "无法创建光盘抓轨输出目录 '{}': {e}",
@@ -438,11 +439,15 @@ where
         ))
     })?;
 
-    // Copy cached/disc cover art into `<output_dir>/cover.<ext>` cleanly without readonly bits.
+    let mut orphan_guard = OrphanOutputDirGuard::new(output_dir.clone(), created_new_output_dir);
+
+    // Copy cached/disc cover art into `<output_dir>/cover.<ext>` cleanly without overwriting
+    // pre-existing user files; tracked so pre-track-1 cancel/error removes only what we created.
     if let Some(ref raw_cover) = job.cover_path {
         let trimmed = raw_cover.trim();
         if !trimmed.is_empty() {
-            copy_cover_to_output_dir(Path::new(trimmed), &output_dir);
+            let copied_cover_path = copy_cover_to_output_dir(Path::new(trimmed), &output_dir);
+            orphan_guard.set_copied_cover(copied_cover_path);
         }
     }
 
@@ -497,6 +502,9 @@ where
         };
 
         if cancel.is_cancelled() {
+            if tracks_ripped == 0 {
+                orphan_guard.cleanup_now();
+            }
             let pct = compute_progress_pct(
                 completed_expected_bytes,
                 0,
@@ -608,6 +616,7 @@ where
 
         match outcome {
             TrackRipOutcome::Completed { bytes_written } => {
+                orphan_guard.disarm();
                 tracks_ripped = tracks_ripped.saturating_add(1);
                 total_bytes_written = total_bytes_written.saturating_add(bytes_written);
                 completed_expected_bytes =
@@ -642,6 +651,9 @@ where
                 last_progress_emit = Instant::now();
             }
             TrackRipOutcome::Cancelled => {
+                if tracks_ripped == 0 {
+                    orphan_guard.cleanup_now();
+                }
                 let pct = compute_progress_pct(
                     completed_expected_bytes,
                     0,
@@ -757,6 +769,54 @@ impl Drop for TempPartFileGuard {
         if self.armed {
             let _ = fs::remove_file(&self.path);
         }
+    }
+}
+
+/// RAII cleanup guard ensuring pre-copied cover art and a newly created empty output directory
+/// are removed cleanly if ripping cancels or errors before track 1 finishes.
+/// Uses strictly non-recursive `fs::remove_dir` so pre-existing user folders/files are never harmed.
+struct OrphanOutputDirGuard {
+    output_dir: PathBuf,
+    created_new_output_dir: bool,
+    copied_cover_path: Option<PathBuf>,
+    armed: bool,
+}
+
+impl OrphanOutputDirGuard {
+    fn new(output_dir: PathBuf, created_new_output_dir: bool) -> Self {
+        Self {
+            output_dir,
+            created_new_output_dir,
+            copied_cover_path: None,
+            armed: true,
+        }
+    }
+
+    fn set_copied_cover(&mut self, path: Option<PathBuf>) {
+        self.copied_cover_path = path;
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn cleanup_now(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        if let Some(cover_path) = self.copied_cover_path.take() {
+            let _ = fs::remove_file(cover_path);
+        }
+        if self.created_new_output_dir {
+            let _ = fs::remove_dir(&self.output_dir);
+        }
+    }
+}
+
+impl Drop for OrphanOutputDirGuard {
+    fn drop(&mut self) {
+        self.cleanup_now();
     }
 }
 
@@ -1294,13 +1354,24 @@ where
 
     if is_shared_image {
         copied_shared_sources.insert(norm_src_key);
-        // Copy companion `.cue` sheet alongside a multi-track disc image when present.
-        let companion_cue = src_path.with_extension("cue");
-        if companion_cue.is_file() {
-            if let Some(cue_name) = companion_cue.file_name().and_then(|s| s.to_str()) {
-                let dest_cue = output_dir.join(sanitize_Windows_filename(cue_name));
-                if let Ok(cue_bytes) = fs::read(&companion_cue) {
-                    let _ = fs::write(dest_cue, cue_bytes);
+        // Copy companion `.cue` sheet alongside a multi-track disc image when present,
+        // supporting both EAC/Foobar2000 `CDImage.<ext>.cue` and classic `CDImage.cue` naming.
+        let cue_candidates = [
+            PathBuf::from(format!("{}.cue", src_path.display())),
+            src_path.with_extension("cue"),
+        ];
+        let mut seen_cue_keys: HashSet<String> = HashSet::new();
+        for companion_cue in cue_candidates {
+            let cue_key = normalize_source_key(&companion_cue.to_string_lossy());
+            if !seen_cue_keys.insert(cue_key) {
+                continue;
+            }
+            if companion_cue.is_file() {
+                if let Some(cue_name) = companion_cue.file_name().and_then(|s| s.to_str()) {
+                    let dest_cue = output_dir.join(sanitize_Windows_filename(cue_name));
+                    if let Ok(cue_bytes) = fs::read(&companion_cue) {
+                        let _ = fs::write(dest_cue, cue_bytes);
+                    }
                 }
             }
         }
@@ -1443,27 +1514,34 @@ fn parse_four_digit_year(raw: &str) -> Option<u32> {
     None
 }
 
-fn copy_cover_to_output_dir(src_cover: &Path, output_dir: &Path) {
+fn copy_cover_to_output_dir(src_cover: &Path, output_dir: &Path) -> Option<PathBuf> {
     if !src_cover.is_file() {
-        return;
+        return None;
     }
     let Ok(bytes) = fs::read(src_cover) else {
-        return;
+        return None;
     };
     if bytes.is_empty() {
-        return;
+        return None;
     }
 
     let ext = detect_cover_extension(src_cover, &bytes);
     let dest = output_dir.join(format!("cover.{ext}"));
-    remove_existing_destination(&dest);
-    if let Err(err) = fs::write(&dest, &bytes) {
-        warn!(
-            "Failed to copy optical disc cover '{}' -> '{}': {}",
-            src_cover.display(),
-            dest.display(),
-            err
-        );
+    if dest.exists() {
+        // Never overwrite or take ownership of a pre-existing user cover file.
+        return None;
+    }
+    match fs::write(&dest, &bytes) {
+        Ok(()) => Some(dest),
+        Err(err) => {
+            warn!(
+                "Failed to copy optical disc cover '{}' -> '{}': {}",
+                src_cover.display(),
+                dest.display(),
+                err
+            );
+            None
+        }
     }
 }
 
@@ -1864,13 +1942,9 @@ mod tests {
         assert_eq!(res.tracks_ripped, 0);
 
         let out_dir = PathBuf::from(&res.output_dir);
-        let entries: Vec<_> = fs::read_dir(&out_dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .collect();
         assert!(
-            entries.is_empty(),
-            "incomplete .wav.part file must be deleted on cancel"
+            !out_dir.exists(),
+            "incomplete .wav.part file and newly created empty output dir must be deleted on pre-track-1 cancel"
         );
     }
 
@@ -2047,5 +2121,195 @@ mod tests {
         let data_out_dir = PathBuf::from(&data_res.output_dir);
         assert!(!data_out_dir.join("01 - Big Track.flac").exists());
         assert!(!data_out_dir.join("01 - Big Track.flac.part").exists());
+    }
+
+    #[test]
+    fn test_pre_track1_cancel_cleans_new_dir_and_cover_but_preserves_preexisting_dir() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cover_src = tmp.path().join("src_cover.jpg");
+        let fake_jpeg = [0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+        fs::write(&cover_src, fake_jpeg).expect("write src cover");
+
+        // Case 1: Newly created output_dir + pre-copied cover.jpg -> both removed cleanly on cancel.
+        {
+            let cancel = OpticalRipCancelToken::new();
+            let cancel_in_reader = cancel.clone();
+            let reader = move |_drive: &str, start_lba: u32, count: u32| -> AppResult<Vec<u8>> {
+                cancel_in_reader.cancel();
+                Ok(build_expected_track_pcm(start_lba, count))
+            };
+
+            let job = OpticalRipJob {
+                disc_id: "orphan-clean-disc".to_string(),
+                drive_letter: "G:".to_string(),
+                album_title: "Orphan Album".to_string(),
+                artist: "Orphan Artist".to_string(),
+                year: None,
+                cover_path: Some(cover_src.to_string_lossy().into_owned()),
+                target_root_dir: tmp.path().join("fresh_root"),
+                secure_double_read: false,
+                tracks: vec![OpticalRipJobTrack {
+                    track_no: 1,
+                    disc_no: 1,
+                    title: "Opening".to_string(),
+                    artist: "Orphan Artist".to_string(),
+                    isrc: None,
+                    is_cdda: true,
+                    start_lba: 0,
+                    sector_count: 60,
+                    channels: 2,
+                    source_file_path: None,
+                    format: "CD-DA".to_string(),
+                }],
+            };
+
+            let res = execute_optical_rip_with_reader(job, &cancel, reader, |_| {})
+                .expect("cancelled rip returns Ok");
+            assert!(res.cancelled);
+            assert_eq!(res.tracks_ripped, 0);
+            let out_dir = PathBuf::from(&res.output_dir);
+            assert!(
+                !out_dir.join("cover.jpg").exists(),
+                "pre-copied cover.jpg must be deleted on pre-track-1 cancel"
+            );
+            assert!(
+                !out_dir.exists(),
+                "newly created empty output_dir must be deleted on pre-track-1 cancel"
+            );
+        }
+
+        // Case 2: Pre-existing output_dir with pre-existing cover.jpg & user file -> both preserved!
+        {
+            let preexisting_root = tmp.path().join("existing_root");
+            let preexisting_dir =
+                preexisting_root.join("Existing Artist - Existing Album [CD-DA]");
+            fs::create_dir_all(&preexisting_dir).expect("create pre-existing dir");
+            let existing_note = preexisting_dir.join("notes.txt");
+            let existing_cover = preexisting_dir.join("cover.jpg");
+            fs::write(&existing_note, b"keep me").expect("write user note");
+            fs::write(&existing_cover, b"EXISTING_USER_COVER").expect("write user cover");
+
+            let cancel = OpticalRipCancelToken::new();
+            let cancel_in_reader = cancel.clone();
+            let reader = move |_drive: &str, start_lba: u32, count: u32| -> AppResult<Vec<u8>> {
+                cancel_in_reader.cancel();
+                Ok(build_expected_track_pcm(start_lba, count))
+            };
+
+            let job = OpticalRipJob {
+                disc_id: "preexisting-dir-disc".to_string(),
+                drive_letter: "G:".to_string(),
+                album_title: "Existing Album".to_string(),
+                artist: "Existing Artist".to_string(),
+                year: None,
+                cover_path: Some(cover_src.to_string_lossy().into_owned()),
+                target_root_dir: preexisting_root,
+                secure_double_read: false,
+                tracks: vec![OpticalRipJobTrack {
+                    track_no: 1,
+                    disc_no: 1,
+                    title: "Opening".to_string(),
+                    artist: "Existing Artist".to_string(),
+                    isrc: None,
+                    is_cdda: true,
+                    start_lba: 0,
+                    sector_count: 60,
+                    channels: 2,
+                    source_file_path: None,
+                    format: "CD-DA".to_string(),
+                }],
+            };
+
+            let res = execute_optical_rip_with_reader(job, &cancel, reader, |_| {})
+                .expect("cancelled rip returns Ok");
+            assert!(res.cancelled);
+            assert_eq!(res.tracks_ripped, 0);
+            assert!(
+                preexisting_dir.is_dir(),
+                "pre-existing output_dir must remain intact on cancel"
+            );
+            assert_eq!(fs::read(&existing_note).unwrap(), b"keep me");
+            assert_eq!(
+                fs::read(&existing_cover).unwrap(),
+                b"EXISTING_USER_COVER",
+                "pre-existing user cover.jpg must never be overwritten or deleted"
+            );
+        }
+    }
+
+    #[test]
+    fn test_data_disc_copies_compound_flac_cue_companion_sheet() {
+        let tmp = TempDir::new().expect("tempdir");
+        let src_dir = tmp.path().join("eac_archive");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let img_bytes = vec![0x42u8; 4096];
+        let src_img = src_dir.join("CDImage.flac");
+        let src_cue = src_dir.join("CDImage.flac.cue");
+        let cue_contents = b"FILE \"CDImage.flac\" WAVE\r\n  TRACK 01 AUDIO\r\n    INDEX 01 00:00:00\r\n  TRACK 02 AUDIO\r\n    INDEX 01 03:15:00\r\n";
+        fs::write(&src_img, &img_bytes).unwrap();
+        fs::write(&src_cue, cue_contents).unwrap();
+        assert!(!src_dir.join("CDImage.cue").exists());
+
+        let src_img_str = src_img.to_string_lossy().into_owned();
+        let job = OpticalRipJob {
+            disc_id: "eac-compound-cue-001".to_string(),
+            drive_letter: "G:".to_string(),
+            album_title: "EAC Archive".to_string(),
+            artist: "Master Artist".to_string(),
+            year: None,
+            cover_path: None,
+            target_root_dir: tmp.path().join("dest_eac"),
+            secure_double_read: false,
+            tracks: vec![
+                OpticalRipJobTrack {
+                    track_no: 1,
+                    disc_no: 1,
+                    title: "Part I".to_string(),
+                    artist: "Master Artist".to_string(),
+                    isrc: None,
+                    is_cdda: false,
+                    start_lba: 0,
+                    sector_count: 0,
+                    channels: 2,
+                    source_file_path: Some(src_img_str.clone()),
+                    format: "FLAC".to_string(),
+                },
+                OpticalRipJobTrack {
+                    track_no: 2,
+                    disc_no: 1,
+                    title: "Part II".to_string(),
+                    artist: "Master Artist".to_string(),
+                    isrc: None,
+                    is_cdda: false,
+                    start_lba: 0,
+                    sector_count: 0,
+                    channels: 2,
+                    source_file_path: Some(src_img_str),
+                    format: "FLAC".to_string(),
+                },
+            ],
+        };
+
+        let cancel = OpticalRipCancelToken::new();
+        let res = execute_optical_rip_with_reader(
+            job,
+            &cancel,
+            |_d, _lba, _cnt| Err(AppError::Internal("CD-DA reader must not be called".into())),
+            |_| {},
+        )
+        .expect("data disc shared image copy succeeds");
+
+        assert!(!res.cancelled);
+        assert_eq!(res.tracks_ripped, 2);
+
+        let out_dir = PathBuf::from(&res.output_dir);
+        assert_eq!(fs::read(out_dir.join("CDImage.flac")).unwrap(), img_bytes);
+        let copied_cue = out_dir.join("CDImage.flac.cue");
+        assert!(
+            copied_cue.is_file(),
+            "companion CDImage.flac.cue must be copied when CDImage.cue is absent"
+        );
+        assert_eq!(fs::read(&copied_cue).unwrap(), cue_contents);
     }
 }

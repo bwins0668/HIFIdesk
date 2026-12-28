@@ -297,19 +297,33 @@ export const App: React.FC = () => {
     if (!isTauriRuntime()) return;
     let unlisten: (() => void) | null = null;
     let disposed = false;
+    let hasExternalFiles = false;
+
+    const resetDrag = () => {
+      hasExternalFiles = false;
+      setIsDragOver(false);
+    };
+
+    window.addEventListener('blur', resetDrag);
 
     try {
       void getCurrentWebviewWindow()
         .onDragDropEvent((event) => {
           if (disposed) return;
           const payload = event.payload;
-          if (payload.type === 'enter' || payload.type === 'over') {
-            setIsDragOver(true);
+          if (payload.type === 'enter') {
+            hasExternalFiles =
+              Array.isArray(payload.paths) && payload.paths.length > 0;
+            setIsDragOver(hasExternalFiles);
+          } else if (payload.type === 'over') {
+            if (hasExternalFiles) {
+              setIsDragOver(true);
+            }
           } else if (payload.type === 'leave') {
-            setIsDragOver(false);
+            resetDrag();
           } else if (payload.type === 'drop') {
-            setIsDragOver(false);
             const droppedPaths = Array.isArray(payload.paths) ? payload.paths : [];
+            resetDrag();
             if (droppedPaths.length > 0) {
               void (async () => {
                 const store = useAppStore.getState();
@@ -345,6 +359,7 @@ export const App: React.FC = () => {
 
     return () => {
       disposed = true;
+      window.removeEventListener('blur', resetDrag);
       if (unlisten) {
         try {
           unlisten();
@@ -550,26 +565,31 @@ export const App: React.FC = () => {
         return;
       }
 
+      if (e.defaultPrevented) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (isTypingTarget(e.target)) return;
 
+      const s = useAppStore.getState();
+      const hasBlockingModal =
+        s.opticalRipModalOpen ||
+        s.cueSplitModalOpen ||
+        s.editionDiffModalOpen ||
+        s.purityModalOpen ||
+        s.repackageModalOpen ||
+        s.tagFilenameModalOpen ||
+        s.batchPurityModalOpen ||
+        s.duplicateEditionsModalOpen ||
+        s.coverRematchModalOpen ||
+        s.commandPaletteOpen ||
+        Boolean(s.passwordPromptTask) ||
+        s.loginModalOpen ||
+        s.baiduWizardModalOpen ||
+        s.detailOpen ||
+        Boolean(document.querySelector(TOP_MODAL_SELECTOR));
+
       if (e.key === '/') {
-        const s = useAppStore.getState();
         const anyModalOpen =
-          s.opticalRipModalOpen ||
-          s.cueSplitModalOpen ||
-          s.editionDiffModalOpen ||
-          s.purityModalOpen ||
-          s.repackageModalOpen ||
-          s.tagFilenameModalOpen ||
-          s.batchPurityModalOpen ||
-          s.duplicateEditionsModalOpen ||
-          s.coverRematchModalOpen ||
-          s.commandPaletteOpen ||
-          Boolean(s.passwordPromptTask) ||
-          s.loginModalOpen ||
-          s.baiduWizardModalOpen ||
-          s.detailOpen ||
+          hasBlockingModal ||
           s.queueDrawerOpen ||
           s.nowPlayingOpen ||
           Boolean(
@@ -588,11 +608,13 @@ export const App: React.FC = () => {
             return;
           }
         }
+        return;
       }
+
+      if (hasBlockingModal) return;
 
       if (e.code === 'Space') {
         if (isInteractiveSpaceTarget(e.target)) return;
-        const s = useAppStore.getState();
         if (s.playback.currentTrack || s.playback.auditionTrack) {
           e.preventDefault();
           void s.togglePlay();
@@ -607,7 +629,6 @@ export const App: React.FC = () => {
         ) {
           return;
         }
-        const s = useAppStore.getState();
         if (s.playback.currentTrack || s.playback.auditionTrack) {
           e.preventDefault();
           const progress = s.playbackProgress;
@@ -664,7 +685,7 @@ export const App: React.FC = () => {
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#0C0D10] text-[#ECEEF2] selection:bg-[#D4A853]/25 selection:text-[#ECEEF2]">
       {/* Main Split Workspace */}
-      <div className="relative z-10 flex-1 flex min-h-0 overflow-hidden">
+      <div className="relative flex-1 flex min-h-0 overflow-hidden">
         <Sidebar />
         <main
           id="hiresdesk-main-scroll"

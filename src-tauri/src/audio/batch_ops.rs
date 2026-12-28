@@ -754,30 +754,34 @@ fn snapshot_album_audio_candidates(
     let mut seen_keys = HashSet::new();
     let mut candidates = Vec::new();
 
-    let mut record_file = |p: PathBuf| {
-        if !p.is_file() {
+    let mut record_file = |p: PathBuf, known_len: Option<u64>| {
+        let len = match known_len {
+            Some(l) => l,
+            None => match fs::metadata(&p) {
+                Ok(m) if m.is_file() => m.len(),
+                _ => return,
+            },
+        };
+        if len == 0 {
             return;
         }
         let key = normalize_path_key(&p);
         if key.is_empty() || !seen_keys.insert(key.clone()) {
             return;
         }
-        let len = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-        if len > 0 {
-            candidates.push((p, key, len));
-        }
+        candidates.push((p, key, len));
     };
 
     for track in tracks {
         if !track.file_path.trim().is_empty() {
-            record_file(PathBuf::from(&track.file_path));
+            record_file(PathBuf::from(&track.file_path), None);
         }
         if let Some(cue) = track
             .cue_path
             .as_deref()
             .filter(|s| !s.trim().is_empty() && parse_sacd_track_uri(Some(s)).is_none())
         {
-            record_file(PathBuf::from(cue));
+            record_file(PathBuf::from(cue), None);
         }
     }
 
@@ -789,15 +793,16 @@ fn snapshot_album_audio_candidates(
                 if e.depth() == 0 {
                     return true;
                 }
+                let ft = e.file_type();
                 if let Some(name) = e.file_name().to_str() {
-                    if e.file_type().is_dir() && is_junk_directory_name(name) {
+                    if ft.is_dir() && is_junk_directory_name(name) {
                         return false;
                     }
-                    if e.file_type().is_file() && is_junk_filename(name) {
+                    if ft.is_file() && is_junk_filename(name) {
                         return false;
                     }
                 }
-                if e.file_type().is_dir() {
+                if ft.is_dir() {
                     let sub_key = normalize_path_key(e.path());
                     if let Some(owner_id) = all_folder_keys.get(&sub_key) {
                         if owner_id != album_id {
@@ -810,7 +815,8 @@ fn snapshot_album_audio_candidates(
             .flatten()
         {
             if entry.file_type().is_file() && is_audio_file(entry.path()) {
-                record_file(entry.path().to_path_buf());
+                let known_len = entry.metadata().ok().map(|m| m.len());
+                record_file(entry.into_path(), known_len);
             }
         }
     }
@@ -836,15 +842,16 @@ fn measure_duplicate_member_bytes(
                 if e.depth() == 0 {
                     return true;
                 }
+                let ft = e.file_type();
                 if let Some(name) = e.file_name().to_str() {
-                    if e.file_type().is_dir() && is_junk_directory_name(name) {
+                    if ft.is_dir() && is_junk_directory_name(name) {
                         return false;
                     }
-                    if e.file_type().is_file() && is_junk_filename(name) {
+                    if ft.is_file() && is_junk_filename(name) {
                         return false;
                     }
                 }
-                if e.file_type().is_dir() {
+                if ft.is_dir() {
                     let sub_key = normalize_path_key(e.path());
                     if let Some(owner_id) = all_folder_keys.get(&sub_key) {
                         if owner_id != &album.id {
@@ -870,11 +877,12 @@ fn measure_duplicate_member_bytes(
         if let Ok(tracks) = db.get_album_tracks(&album.id) {
             for track in tracks {
                 let p = Path::new(&track.file_path);
-                if p.is_file() {
-                    let key = normalize_path_key(p);
-                    if !key.is_empty() && seen_keys.insert(key) {
-                        let len = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-                        total = total.saturating_add(len);
+                if let Ok(meta) = fs::metadata(p) {
+                    if meta.is_file() {
+                        let key = normalize_path_key(p);
+                        if !key.is_empty() && seen_keys.insert(key) {
+                            total = total.saturating_add(meta.len());
+                        }
                     }
                 }
             }

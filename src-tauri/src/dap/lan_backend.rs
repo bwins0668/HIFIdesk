@@ -4,7 +4,7 @@ use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -60,6 +60,15 @@ const LAN_HANDOFF_TIMEOUT_SECS: u64 = 6;
 const LAN_LYRICS_TIMEOUT_SECS: u64 = 6;
 const LAN_BOOKLET_TIMEOUT_SECS: u64 = 8;
 const LAN_PAUSE_TIMEOUT_MS: u64 = 1500;
+const LAN_POOL_MAX_IDLE_PER_HOST: usize = 4;
+const LAN_POOL_IDLE_TIMEOUT_SECS: u64 = 30;
+const LAN_TCP_KEEPALIVE_SECS: u64 = 15;
+const LAN_MAX_SMALL_JSON_BYTES: usize = 2 * 1024 * 1024;
+const LAN_MAX_LYRICS_JSON_BYTES: usize = 4 * 1024 * 1024;
+const LAN_MAX_COVER_BYTES: usize = 15 * 1024 * 1024;
+const LAN_MAX_MEDIUM_JSON_BYTES: usize = 16 * 1024 * 1024;
+const LAN_MAX_JOURNAL_JSON_BYTES: usize = 32 * 1024 * 1024;
+const LAN_MAX_LIBRARY_JSON_BYTES: usize = 64 * 1024 * 1024;
 
 /// Persisted paired wireless DAP endpoint stored in the encrypted local KV secret store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,21 +110,26 @@ pub(crate) fn block_on_lan<F: Future>(fut: F) -> F::Output {
     }
 }
 
-/// Build an async `reqwest::Client` strictly bypassing Windows system proxies (`.no_proxy()`)
-/// so local proxy tools never hijack private LAN IP traffic.
-pub(crate) fn build_lan_http_client(request_timeout: Option<Duration>) -> AppResult<Client> {
-    let connect_timeout = request_timeout
-        .map(|t| t.min(Duration::from_millis(LAN_CONNECT_TIMEOUT_MS)))
-        .unwrap_or_else(|| Duration::from_millis(LAN_CONNECT_TIMEOUT_MS));
-    let mut builder = Client::builder()
-        .no_proxy()
-        .connect_timeout(connect_timeout);
-    if let Some(timeout) = request_timeout {
-        builder = builder.timeout(timeout);
-    }
-    builder
-        .build()
-        .map_err(|e| AppError::Network(format!("初始化局域网客户端失败: {e}")))
+static LAN_HTTP_CLIENT: OnceLock<Option<Client>> = OnceLock::new();
+
+/// Return the process-wide shared async `reqwest::Client` strictly bypassing Windows system
+/// proxies (`.no_proxy()`), reusing pooled keep-alive connections across LAN endpoints, and
+/// omitting a global total request timeout so streaming lossless/DSD uploads are never killed.
+/// Callers attach exact per-request `.timeout(...)` deadlines on each `RequestBuilder`.
+pub(crate) fn lan_client() -> AppResult<&'static Client> {
+    LAN_HTTP_CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_millis(LAN_CONNECT_TIMEOUT_MS))
+                .tcp_keepalive(Duration::from_secs(LAN_TCP_KEEPALIVE_SECS))
+                .pool_max_idle_per_host(LAN_POOL_MAX_IDLE_PER_HOST)
+                .pool_idle_timeout(Duration::from_secs(LAN_POOL_IDLE_TIMEOUT_SECS))
+                .build()
+                .ok()
+        })
+        .as_ref()
+        .ok_or_else(|| AppError::Network("初始化局域网客户端失败".to_string()))
 }
 
 /// Normalize a raw device ID or IP into canonical `lan::<id>` format.
@@ -664,22 +678,22 @@ async fn probe_saved_endpoints_for_discovery_async(
     saved: &[SavedLanEndpoint],
     timeout: Duration,
 ) -> Vec<LanDiscoveredDap> {
-    let Ok(client) = build_lan_http_client(Some(timeout)) else {
+    let Ok(client) = lan_client() else {
         return Vec::new();
     };
 
     let futs = saved.iter().map(|ep| {
-        let client = client.clone();
         let ep = ep.clone();
         async move {
             match fetch_lan_status_with_client(
-                &client,
+                client,
                 &ep.last_ip,
                 ep.port,
                 &ep.pin,
                 Some(&ep.device_name),
                 Some(&ep.device_id),
                 None,
+                timeout,
             )
             .await
             {
@@ -725,22 +739,22 @@ pub fn probe_saved_lan_endpoints(
     }
     let pref_owned = preferred_id.map(str::to_string);
     block_on_lan(async move {
-        let Ok(client) = build_lan_http_client(Some(timeout)) else {
+        let Ok(client) = lan_client() else {
             return SavedLanProbeReport::default();
         };
         let futs = saved.iter().map(|ep| {
-            let client = client.clone();
             let ep = ep.clone();
             let pref = pref_owned.clone();
             async move {
                 let res = fetch_lan_status_with_client(
-                    &client,
+                    client,
                     &ep.last_ip,
                     ep.port,
                     &ep.pin,
                     Some(&ep.device_name),
                     Some(&ep.device_id),
                     pref.as_deref(),
+                    timeout,
                 )
                 .await;
                 (ep.device_id, res)
@@ -824,20 +838,22 @@ pub fn fetch_lan_status(
     let fb_id = fallback_device_id.map(str::to_string);
     let pref = preferred_id.map(str::to_string);
     block_on_lan(async move {
-        let client = build_lan_http_client(Some(Duration::from_millis(LAN_STATUS_TIMEOUT_MS)))?;
+        let client = lan_client()?;
         fetch_lan_status_with_client(
-            &client,
+            client,
             &ip_owned,
             port,
             &pin_owned,
             fb_name.as_deref(),
             fb_id.as_deref(),
             pref.as_deref(),
+            Duration::from_millis(LAN_STATUS_TIMEOUT_MS),
         )
         .await
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_lan_status_with_client(
     client: &Client,
     ip: &str,
@@ -846,6 +862,7 @@ async fn fetch_lan_status_with_client(
     fallback_name: Option<&str>,
     fallback_device_id: Option<&str>,
     preferred_id: Option<&str>,
+    request_timeout: Duration,
 ) -> AppResult<LanStatusInfo> {
     let url = format!("{}/api/status", format_base_url(ip, port));
     let headers = build_pin_headers(pin)?;
@@ -853,6 +870,7 @@ async fn fetch_lan_status_with_client(
     let resp = client
         .get(&url)
         .headers(headers)
+        .timeout(request_timeout)
         .send()
         .await
         .map_err(|e| AppError::Network(format!("无法连接无线播放器 {ip}:{port}: {e}")))?;
@@ -865,9 +883,11 @@ async fn fetch_lan_status_with_client(
         )));
     }
 
-    let payload: LanStatusPayload = resp
-        .json()
-        .await
+    let raw_bytes =
+        crate::artwork::read_bounded_bytes(resp, LAN_MAX_SMALL_JSON_BYTES, request_timeout)
+            .await
+            .map_err(|e| AppError::Network(format!("读取无线播放器状态响应失败: {e}")))?;
+    let payload: LanStatusPayload = serde_json::from_slice(&raw_bytes)
         .map_err(|e| AppError::Parse(format!("解析无线播放器状态失败: {e}")))?;
 
     let raw_id = if !payload.device_id.trim().is_empty() {
@@ -1168,7 +1188,8 @@ pub async fn scan_lan_library_detailed_async(
     endpoint: &SavedLanEndpoint,
     cached_meta: &HashMap<String, CachedDapTrackMeta>,
 ) -> AppResult<LanLibraryScanOutput> {
-    let client = build_lan_http_client(Some(Duration::from_secs(LAN_LIBRARY_TIMEOUT_SECS)))?;
+    let client = lan_client()?;
+    let request_timeout = Duration::from_secs(LAN_LIBRARY_TIMEOUT_SECS);
     let url = format!(
         "{}/api/library",
         format_base_url(&endpoint.last_ip, endpoint.port)
@@ -1178,6 +1199,7 @@ pub async fn scan_lan_library_detailed_async(
     let resp = client
         .get(&url)
         .headers(headers)
+        .timeout(request_timeout)
         .send()
         .await
         .map_err(|e| AppError::Network(format!("读取无线播放器曲库失败: {e}")))?;
@@ -1197,10 +1219,10 @@ pub async fn scan_lan_library_detailed_async(
         )));
     }
 
-    let raw_bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| AppError::Network(format!("读取无线播放器曲库内容失败: {e}")))?;
+    let raw_bytes =
+        crate::artwork::read_bounded_bytes(resp, LAN_MAX_LIBRARY_JSON_BYTES, request_timeout)
+            .await
+            .map_err(|e| AppError::Network(format!("读取无线播放器曲库内容失败: {e}")))?;
     if raw_bytes.is_empty() {
         return Ok(LanLibraryScanOutput::default());
     }
@@ -1766,7 +1788,8 @@ pub async fn fetch_lan_album_tracks_async(
         endpoint.pin.trim()
     };
 
-    let client = build_lan_http_client(Some(Duration::from_secs(LAN_ALBUM_TIMEOUT_SECS)))?;
+    let client = lan_client()?;
+    let request_timeout = Duration::from_secs(LAN_ALBUM_TIMEOUT_SECS);
     let url = format!(
         "{}/api/album?id={}",
         format_base_url(&endpoint.last_ip, endpoint.port),
@@ -1777,6 +1800,7 @@ pub async fn fetch_lan_album_tracks_async(
     let resp = client
         .get(&url)
         .headers(headers)
+        .timeout(request_timeout)
         .send()
         .await
         .map_err(|e| AppError::Network(format!("读取无线播放器专辑曲目失败: {e}")))?;
@@ -1792,10 +1816,10 @@ pub async fn fetch_lan_album_tracks_async(
         )));
     }
 
-    let raw_bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| AppError::Network(format!("读取无线播放器专辑曲目响应失败: {e}")))?;
+    let raw_bytes =
+        crate::artwork::read_bounded_bytes(resp, LAN_MAX_MEDIUM_JSON_BYTES, request_timeout)
+            .await
+            .map_err(|e| AppError::Network(format!("读取无线播放器专辑曲目响应失败: {e}")))?;
     if raw_bytes.is_empty() {
         return Ok(Vec::new());
     }
@@ -2007,7 +2031,8 @@ pub async fn download_lan_album_cover_async(
         endpoint.pin.trim()
     };
 
-    let client = build_lan_http_client(Some(Duration::from_secs(LAN_COVER_TIMEOUT_SECS)))?;
+    let client = lan_client()?;
+    let request_timeout = Duration::from_secs(LAN_COVER_TIMEOUT_SECS);
     let url = format!(
         "{}/api/cover?albumId={}&pin={}",
         format_base_url(&endpoint.last_ip, endpoint.port),
@@ -2019,6 +2044,7 @@ pub async fn download_lan_album_cover_async(
     let resp = client
         .get(&url)
         .headers(headers)
+        .timeout(request_timeout)
         .send()
         .await
         .map_err(|e| AppError::Network(format!("拉取无线播放器专辑封面失败: {e}")))?;
@@ -2034,8 +2060,7 @@ pub async fn download_lan_album_cover_async(
         )));
     }
 
-    let bytes = resp
-        .bytes()
+    let bytes = crate::artwork::read_bounded_bytes(resp, LAN_MAX_COVER_BYTES, request_timeout)
         .await
         .map_err(|e| AppError::Network(format!("读取无线播放器封面字节失败: {e}")))?;
 
@@ -2144,7 +2169,8 @@ pub async fn sync_lan_playlist_async(
         endpoint.pin.trim()
     };
 
-    let client = build_lan_http_client(Some(Duration::from_secs(LAN_SYNC_META_TIMEOUT_SECS)))?;
+    let client = lan_client()?;
+    let request_timeout = Duration::from_secs(LAN_SYNC_META_TIMEOUT_SECS);
     let url = format!(
         "{}/api/playlists/sync",
         format_base_url(&endpoint.last_ip, endpoint.port)
@@ -2160,6 +2186,7 @@ pub async fn sync_lan_playlist_async(
     let resp = client
         .post(&url)
         .headers(headers)
+        .timeout(request_timeout)
         .json(&req_body)
         .send()
         .await
@@ -2179,10 +2206,13 @@ pub async fn sync_lan_playlist_async(
         )));
     }
 
-    let parsed = resp
-        .json::<LanPlaylistSyncResponseWire>()
-        .await
-        .unwrap_or_default();
+    let parsed = crate::artwork::read_bounded_json::<LanPlaylistSyncResponseWire>(
+        resp,
+        LAN_MAX_MEDIUM_JSON_BYTES,
+        request_timeout,
+    )
+    .await
+    .unwrap_or_default();
     let first = parsed.synced_playlists.into_iter().next().unwrap_or_default();
     Ok(LanPlaylistSyncOutcome::SyncedNative {
         matched_tracks: first.matched_tracks,
@@ -2270,7 +2300,8 @@ pub async fn sync_lan_favorites_async(
         endpoint.pin.trim()
     };
 
-    let client = build_lan_http_client(Some(Duration::from_secs(LAN_SYNC_META_TIMEOUT_SECS)))?;
+    let client = lan_client()?;
+    let request_timeout = Duration::from_secs(LAN_SYNC_META_TIMEOUT_SECS);
     let url = format!(
         "{}/api/favorites/sync",
         format_base_url(&endpoint.last_ip, endpoint.port)
@@ -2280,6 +2311,7 @@ pub async fn sync_lan_favorites_async(
     let resp = client
         .post(&url)
         .headers(headers)
+        .timeout(request_timeout)
         .json(local_favorites_payload)
         .send()
         .await
@@ -2303,9 +2335,11 @@ pub async fn sync_lan_favorites_async(
         )));
     }
 
-    let mut parsed: LanFavoritesSyncResponse = resp
-        .json()
-        .await
+    let raw_bytes =
+        crate::artwork::read_bounded_bytes(resp, LAN_MAX_MEDIUM_JSON_BYTES, request_timeout)
+            .await
+            .map_err(|e| AppError::Network(format!("读取无线收藏同步响应失败: {e}")))?;
+    let mut parsed: LanFavoritesSyncResponse = serde_json::from_slice(&raw_bytes)
         .map_err(|e| AppError::Parse(format!("解析无线收藏同步响应失败: {e}")))?;
     parsed.supported = true;
     Ok(parsed)
@@ -2352,8 +2386,18 @@ fn append_pin_query_if_missing(url: &str, effective_pin: &str) -> String {
     }
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host == "[::1]"
+        || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Resolve a remote `cover_url` (relative `/api/cover?albumId=...` or absolute `http://...`)
 /// into a direct WebView-loadable authenticated `http://<host>:<port>...&pin=<urlencoded>` URL.
+/// External `https://` URLs are returned verbatim without leaking the LAN pairing PIN, and
+/// loopback player URLs (`http://127.0.0.1` / `http://localhost` / `http://[::1]`) are rewritten
+/// to `endpoint.last_ip` so remote LAN covers remain reachable from desktop WebView2.
 pub(crate) fn normalize_lan_cover_url(
     raw_cover_url: Option<&str>,
     endpoint: &LanEndpoint,
@@ -2365,6 +2409,7 @@ pub(crate) fn normalize_lan_cover_url(
         || lower.starts_with("blob:")
         || lower.starts_with("asset:")
         || lower.starts_with("tauri:")
+        || lower.starts_with("https://")
     {
         return Some(trimmed.to_string());
     }
@@ -2375,8 +2420,28 @@ pub(crate) fn normalize_lan_cover_url(
         endpoint.pin.trim()
     };
 
-    let resolved = if lower.starts_with("http://") || lower.starts_with("https://") {
-        trimmed.to_string()
+    let resolved = if lower.starts_with("http://") {
+        let mut rewritten = None;
+        if let Ok(mut parsed) = url::Url::parse(trimmed) {
+            if parsed.host_str().is_some_and(is_loopback_host) {
+                let target_host = endpoint.last_ip.trim();
+                if !target_host.is_empty() {
+                    let host_for_url =
+                        if target_host.contains(':') && !target_host.starts_with('[') {
+                            format!("[{target_host}]")
+                        } else {
+                            target_host.to_string()
+                        };
+                    if parsed.set_host(Some(&host_for_url)).is_ok() {
+                        if parsed.port().is_none() && endpoint.port > 0 {
+                            let _ = parsed.set_port(Some(endpoint.port));
+                        }
+                        rewritten = Some(String::from(parsed));
+                    }
+                }
+            }
+        }
+        rewritten.unwrap_or_else(|| trimmed.to_string())
     } else {
         let base = format_base_url(&endpoint.last_ip, endpoint.port);
         if trimmed.starts_with('/') {
@@ -2582,7 +2647,8 @@ pub async fn fetch_lan_now_playing_async(
         endpoint.pin.trim()
     };
 
-    let client = build_lan_http_client(Some(Duration::from_secs(LAN_HANDOFF_TIMEOUT_SECS)))?;
+    let client = lan_client()?;
+    let request_timeout = Duration::from_secs(LAN_HANDOFF_TIMEOUT_SECS);
     let url = format!(
         "{}/api/now-playing?pin={}",
         format_base_url(&endpoint.last_ip, endpoint.port),
@@ -2593,6 +2659,7 @@ pub async fn fetch_lan_now_playing_async(
     let resp = client
         .get(&url)
         .headers(headers)
+        .timeout(request_timeout)
         .send()
         .await
         .map_err(|e| AppError::Network(format!("读取无线播放器当前播放状态失败: {e}")))?;
@@ -2610,10 +2677,10 @@ pub async fn fetch_lan_now_playing_async(
         )));
     }
 
-    let raw_bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| AppError::Network(format!("读取无线播放器当前播放响应失败: {e}")))?;
+    let raw_bytes =
+        crate::artwork::read_bounded_bytes(resp, LAN_MAX_MEDIUM_JSON_BYTES, request_timeout)
+            .await
+            .map_err(|e| AppError::Network(format!("读取无线播放器当前播放响应失败: {e}")))?;
     parse_lan_now_playing_snapshot(&raw_bytes, endpoint, effective_pin)
 }
 
@@ -2645,7 +2712,8 @@ pub async fn send_lan_transport_command_async(
         endpoint.pin.trim()
     };
 
-    let client = build_lan_http_client(Some(Duration::from_secs(LAN_HANDOFF_TIMEOUT_SECS)))?;
+    let client = lan_client()?;
+    let request_timeout = Duration::from_secs(LAN_HANDOFF_TIMEOUT_SECS);
     let base = format_base_url(&endpoint.last_ip, endpoint.port);
     let encoded_pin = urlencoding::encode(effective_pin);
     let url = format!("{base}/api/transport?pin={encoded_pin}");
@@ -2654,6 +2722,7 @@ pub async fn send_lan_transport_command_async(
     let resp = client
         .post(&url)
         .headers(headers.clone())
+        .timeout(request_timeout)
         .json(cmd)
         .send()
         .await
@@ -2670,6 +2739,7 @@ pub async fn send_lan_transport_command_async(
             let pause_resp = client
                 .post(&pause_url)
                 .headers(headers.clone())
+                .timeout(request_timeout)
                 .send()
                 .await
                 .map_err(|e| AppError::Network(format!("发送无线暂停指令失败: {e}")))?;
@@ -2683,6 +2753,7 @@ pub async fn send_lan_transport_command_async(
                 let legacy_resp = client
                     .post(&legacy_pause_url)
                     .headers(headers)
+                    .timeout(request_timeout)
                     .send()
                     .await
                     .map_err(|e| AppError::Network(format!("发送无线暂停指令失败: {e}")))?;
@@ -2705,19 +2776,19 @@ pub async fn send_lan_transport_command_async(
         ));
     }
     if !status.is_success() {
-        let err_detail = resp
-            .bytes()
-            .await
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| {
-                v.get("message")
-                    .or_else(|| v.get("error"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            });
+        let err_detail =
+            crate::artwork::read_bounded_bytes(resp, LAN_MAX_SMALL_JSON_BYTES, request_timeout)
+                .await
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .and_then(|v| {
+                    v.get("message")
+                        .or_else(|| v.get("error"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
         return match err_detail {
             Some(detail) => Err(AppError::Network(format!(
                 "无线遥控指令执行失败 ({status}): {detail}"
@@ -2728,10 +2799,10 @@ pub async fn send_lan_transport_command_async(
         };
     }
 
-    let raw_bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| AppError::Network(format!("读取无线遥控响应失败: {e}")))?;
+    let raw_bytes =
+        crate::artwork::read_bounded_bytes(resp, LAN_MAX_MEDIUM_JSON_BYTES, request_timeout)
+            .await
+            .map_err(|e| AppError::Network(format!("读取无线遥控响应失败: {e}")))?;
     if raw_bytes.is_empty() {
         return fetch_lan_now_playing_async(endpoint, effective_pin).await;
     }
@@ -2803,7 +2874,8 @@ pub async fn sync_lan_journal_async(
         endpoint.pin.trim()
     };
 
-    let client = build_lan_http_client(Some(Duration::from_secs(LAN_JOURNAL_SYNC_TIMEOUT_SECS)))?;
+    let client = lan_client()?;
+    let request_timeout = Duration::from_secs(LAN_JOURNAL_SYNC_TIMEOUT_SECS);
     let url = format!(
         "{}/api/journal/sync?pin={}",
         format_base_url(&endpoint.last_ip, endpoint.port),
@@ -2814,6 +2886,7 @@ pub async fn sync_lan_journal_async(
     let resp = client
         .post(&url)
         .headers(headers)
+        .timeout(request_timeout)
         .json(local_bundle)
         .send()
         .await
@@ -2828,19 +2901,19 @@ pub async fn sync_lan_journal_async(
         return Ok((None, None, false));
     }
     if !status.is_success() {
-        let err_detail = resp
-            .bytes()
-            .await
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| {
-                v.get("message")
-                    .or_else(|| v.get("error"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            });
+        let err_detail =
+            crate::artwork::read_bounded_bytes(resp, LAN_MAX_SMALL_JSON_BYTES, request_timeout)
+                .await
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .and_then(|v| {
+                    v.get("message")
+                        .or_else(|| v.get("error"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
         return match err_detail {
             Some(detail) => Err(AppError::Network(format!(
                 "无线典藏日志同步失败 ({status}): {detail}"
@@ -2851,10 +2924,10 @@ pub async fn sync_lan_journal_async(
         };
     }
 
-    let raw_bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| AppError::Network(format!("读取无线典藏日志同步响应失败: {e}")))?;
+    let raw_bytes =
+        crate::artwork::read_bounded_bytes(resp, LAN_MAX_JOURNAL_JSON_BYTES, request_timeout)
+            .await
+            .map_err(|e| AppError::Network(format!("读取无线典藏日志同步响应失败: {e}")))?;
     if raw_bytes.is_empty() {
         return Ok((None, None, true));
     }
@@ -3077,7 +3150,8 @@ pub async fn fetch_lan_track_lyrics_async(
         endpoint.pin.trim()
     };
 
-    let client = build_lan_http_client(Some(Duration::from_secs(LAN_LYRICS_TIMEOUT_SECS)))?;
+    let client = lan_client()?;
+    let request_timeout = Duration::from_secs(LAN_LYRICS_TIMEOUT_SECS);
     let url = format!(
         "{}/api/lyrics?trackId={}&pin={}",
         format_base_url(&endpoint.last_ip, endpoint.port),
@@ -3089,6 +3163,7 @@ pub async fn fetch_lan_track_lyrics_async(
     let resp = client
         .get(&url)
         .headers(headers)
+        .timeout(request_timeout)
         .send()
         .await
         .map_err(|e| AppError::Network(format!("读取无线播放器歌词失败: {e}")))?;
@@ -3112,10 +3187,10 @@ pub async fn fetch_lan_track_lyrics_async(
         )));
     }
 
-    let raw_bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| AppError::Network(format!("读取无线播放器歌词响应失败: {e}")))?;
+    let raw_bytes =
+        crate::artwork::read_bounded_bytes(resp, LAN_MAX_LYRICS_JSON_BYTES, request_timeout)
+            .await
+            .map_err(|e| AppError::Network(format!("读取无线播放器歌词响应失败: {e}")))?;
     parse_remote_lyrics_response(&raw_bytes, clean_track_id)
 }
 
@@ -3337,7 +3412,8 @@ pub async fn fetch_lan_album_booklet_async(
         endpoint.pin.trim()
     };
 
-    let client = build_lan_http_client(Some(Duration::from_secs(LAN_BOOKLET_TIMEOUT_SECS)))?;
+    let client = lan_client()?;
+    let request_timeout = Duration::from_secs(LAN_BOOKLET_TIMEOUT_SECS);
     let url = format!(
         "{}/api/booklet?albumId={}&pin={}",
         format_base_url(&endpoint.last_ip, endpoint.port),
@@ -3349,6 +3425,7 @@ pub async fn fetch_lan_album_booklet_async(
     let resp = client
         .get(&url)
         .headers(headers)
+        .timeout(request_timeout)
         .send()
         .await
         .map_err(|e| AppError::Network(format!("读取无线播放器数字画册失败: {e}")))?;
@@ -3371,10 +3448,10 @@ pub async fn fetch_lan_album_booklet_async(
         )));
     }
 
-    let raw_bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| AppError::Network(format!("读取无线播放器数字画册响应失败: {e}")))?;
+    let raw_bytes =
+        crate::artwork::read_bounded_bytes(resp, LAN_MAX_MEDIUM_JSON_BYTES, request_timeout)
+            .await
+            .map_err(|e| AppError::Network(format!("读取无线播放器数字画册响应失败: {e}")))?;
     parse_remote_booklet_catalog(&raw_bytes, endpoint, effective_pin, clean_album_id)
 }
 
@@ -3402,7 +3479,8 @@ pub async fn push_lan_handoff_async(
         endpoint.pin.trim()
     };
 
-    let client = build_lan_http_client(Some(Duration::from_secs(LAN_HANDOFF_TIMEOUT_SECS)))?;
+    let client = lan_client()?;
+    let request_timeout = Duration::from_secs(LAN_HANDOFF_TIMEOUT_SECS);
     let url = format!(
         "{}/api/handoff?pin={}",
         format_base_url(&endpoint.last_ip, endpoint.port),
@@ -3413,6 +3491,7 @@ pub async fn push_lan_handoff_async(
     let resp = client
         .post(&url)
         .headers(headers)
+        .timeout(request_timeout)
         .json(payload)
         .send()
         .await
@@ -3426,19 +3505,19 @@ pub async fn push_lan_handoff_async(
         ));
     }
     if !status.is_success() {
-        let err_detail = resp
-            .bytes()
-            .await
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| {
-                v.get("message")
-                    .or_else(|| v.get("error"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            });
+        let err_detail =
+            crate::artwork::read_bounded_bytes(resp, LAN_MAX_SMALL_JSON_BYTES, request_timeout)
+                .await
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .and_then(|v| {
+                    v.get("message")
+                        .or_else(|| v.get("error"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
         return match err_detail {
             Some(detail) => Err(AppError::Network(format!(
                 "无线播放器接力失败 ({status}): {detail}"
@@ -3449,10 +3528,10 @@ pub async fn push_lan_handoff_async(
         };
     }
 
-    let raw_bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| AppError::Network(format!("读取无线播放器接力响应失败: {e}")))?;
+    let raw_bytes =
+        crate::artwork::read_bounded_bytes(resp, LAN_MAX_MEDIUM_JSON_BYTES, request_timeout)
+            .await
+            .map_err(|e| AppError::Network(format!("读取无线播放器接力响应失败: {e}")))?;
     if raw_bytes.is_empty() {
         return Ok(serde_json::json!({ "ok": true }));
     }
@@ -3479,10 +3558,10 @@ async fn pause_lan_player_best_effort_async(endpoint: &LanEndpoint, pin: &str) {
         endpoint.pin.trim()
     };
 
-    let Ok(client) = build_lan_http_client(Some(Duration::from_millis(LAN_PAUSE_TIMEOUT_MS)))
-    else {
+    let Ok(client) = lan_client() else {
         return;
     };
+    let request_timeout = Duration::from_millis(LAN_PAUSE_TIMEOUT_MS);
     let Ok(headers) = build_pin_headers(effective_pin) else {
         return;
     };
@@ -3494,6 +3573,7 @@ async fn pause_lan_player_best_effort_async(endpoint: &LanEndpoint, pin: &str) {
     match client
         .post(&primary_url)
         .headers(headers.clone())
+        .timeout(request_timeout)
         .send()
         .await
     {
@@ -3503,7 +3583,12 @@ async fn pause_lan_player_best_effort_async(endpoint: &LanEndpoint, pin: &str) {
                 || resp.status() == StatusCode::NOT_IMPLEMENTED =>
         {
             let fallback_url = format!("{base}/api/playback/pause?pin={encoded_pin}");
-            let _ = client.post(&fallback_url).headers(headers).send().await;
+            let _ = client
+                .post(&fallback_url)
+                .headers(headers)
+                .timeout(request_timeout)
+                .send()
+                .await;
         }
         Ok(_) => {}
         Err(err) => {
@@ -3600,7 +3685,7 @@ pub async fn diff_lan_files_async(
     if files.is_empty() {
         return Ok((Vec::new(), 0));
     }
-    let client = build_lan_http_client(Some(Duration::from_secs(LAN_DIFF_TIMEOUT_SECS)))?;
+    let client = lan_client()?;
     let prepared: Vec<(usize, PreparedLanUpload)> = files
         .iter()
         .enumerate()
@@ -3623,8 +3708,13 @@ pub async fn diff_lan_files_async(
         })
         .collect();
 
-    let (needed_indices, skipped) =
-        post_lan_diff_indices(&client, endpoint, &prepared).await?;
+    let (needed_indices, skipped) = post_lan_diff_indices(
+        client,
+        endpoint,
+        &prepared,
+        Duration::from_secs(LAN_DIFF_TIMEOUT_SECS),
+    )
+    .await?;
     let needed_items: Vec<SyncFileItem> = needed_indices
         .into_iter()
         .filter_map(|i| files.get(i).cloned())
@@ -3636,6 +3726,7 @@ async fn post_lan_diff_indices(
     client: &Client,
     endpoint: &SavedLanEndpoint,
     prepared: &[(usize, PreparedLanUpload)],
+    request_timeout: Duration,
 ) -> AppResult<(Vec<usize>, u32)> {
     let url = format!(
         "{}/api/diff",
@@ -3656,6 +3747,7 @@ async fn post_lan_diff_indices(
     let resp = client
         .post(&url)
         .headers(headers)
+        .timeout(request_timeout)
         .json(&req_body)
         .send()
         .await
@@ -3672,9 +3764,11 @@ async fn post_lan_diff_indices(
         )));
     }
 
-    let wire: LanDiffWireResponse = resp
-        .json()
-        .await
+    let raw_bytes =
+        crate::artwork::read_bounded_bytes(resp, LAN_MAX_JOURNAL_JSON_BYTES, request_timeout)
+            .await
+            .map_err(|e| AppError::Network(format!("读取无线播放器差异清单失败: {e}")))?;
+    let wire: LanDiffWireResponse = serde_json::from_slice(&raw_bytes)
         .map_err(|e| AppError::Parse(format!("解析无线播放器差异清单失败: {e}")))?;
 
     let raw_missing: Vec<String> = match wire {
@@ -3785,9 +3879,14 @@ where
         let all: Vec<PreparedLanUpload> = all_prepared.into_iter().map(|(_, p)| p).collect();
         (all, 0u32)
     } else {
-        let diff_client = build_lan_http_client(Some(Duration::from_secs(LAN_DIFF_TIMEOUT_SECS)))?;
-        let (needed_indices, skipped) =
-            post_lan_diff_indices(&diff_client, endpoint, &all_prepared).await?;
+        let diff_client = lan_client()?;
+        let (needed_indices, skipped) = post_lan_diff_indices(
+            diff_client,
+            endpoint,
+            &all_prepared,
+            Duration::from_secs(LAN_DIFF_TIMEOUT_SECS),
+        )
+        .await?;
         let needed_set: HashSet<usize> = needed_indices.into_iter().collect();
         let to_upload: Vec<PreparedLanUpload> = all_prepared
             .into_iter()
@@ -3820,8 +3919,9 @@ where
         }
     }
 
-    // No total request timeout for large lossless/DSD uploads; connect_timeout(1800ms) + no_proxy() remain enforced.
-    let upload_client = build_lan_http_client(None)?;
+    // Shared LAN pool has no global total request timeout for large lossless/DSD uploads;
+    // connect_timeout(1800ms) + no_proxy() remain enforced on the shared client.
+    let upload_client = lan_client()?;
     let base_url = format_base_url(&endpoint.last_ip, endpoint.port);
     let pin_owned = endpoint.pin.clone();
 
@@ -3837,7 +3937,6 @@ where
 
     let mut upload_stream = stream::iter(items_to_upload)
         .map(move |item| {
-            let client = upload_client.clone();
             let base_url = base_url.clone();
             let pin = pin_owned.clone();
             let cancel = Arc::clone(&cancel_for_stream);
@@ -3847,7 +3946,7 @@ where
             let tx = prog_tx.clone();
             async move {
                 upload_single_file_chunked(
-                    &client,
+                    upload_client,
                     &base_url,
                     &pin,
                     item,
@@ -7596,5 +7695,99 @@ mod tests {
             .expect("DapLibrarySnapshot JSON must round-trip without null f64 poison");
         assert_eq!(parsed.albums.len(), 3);
         assert_eq!(parsed.tracks.len(), 7);
+    }
+
+    #[test]
+    fn lan_client_reuses_process_wide_singleton_pool() {
+        let first = lan_client().expect("initialize shared LAN HTTP client");
+        let started = Instant::now();
+        for _ in 0..100 {
+            let next = lan_client().expect("reuse shared LAN HTTP client");
+            assert!(
+                std::ptr::eq(first, next),
+                "lan_client() must return the exact same &'static reqwest::Client pointer"
+            );
+        }
+        let elapsed_us = started.elapsed().as_micros();
+        println!(
+            "[BENCH-V17-HTTP] lan_client() 100 calls reused 1 singleton reqwest::Client pointer in {elapsed_us}us (0 Client::builder() rebuilds vs 100 before)"
+        );
+    }
+
+    #[test]
+    fn normalize_lan_cover_url_protects_https_pin_and_rewrites_loopback_host() {
+        let ep = LanEndpoint {
+            device_id: "lan::dap-living-room".to_string(),
+            device_name: "Living Room DAP".to_string(),
+            last_ip: "192.168.50.42".to_string(),
+            port: 28920,
+            pin: "7391".to_string(),
+            paired_at: Utc::now().timestamp(),
+        };
+
+        // External https:// URLs must NEVER receive ?pin= / &pin=
+        assert_eq!(
+            normalize_lan_cover_url(
+                Some("https://cdn.example.com/covers/album.jpg"),
+                &ep,
+                "7391"
+            )
+            .as_deref(),
+            Some("https://cdn.example.com/covers/album.jpg")
+        );
+        assert_eq!(
+            normalize_lan_cover_url(
+                Some("https://y.gtimg.cn/music/photo_new/T002R800x800M000abc.jpg?max_age=2592000"),
+                &ep,
+                "7391"
+            )
+            .as_deref(),
+            Some("https://y.gtimg.cn/music/photo_new/T002R800x800M000abc.jpg?max_age=2592000")
+        );
+
+        // Loopback player URLs (127.0.0.1 / localhost / [::1]) must rewrite to endpoint.last_ip
+        assert_eq!(
+            normalize_lan_cover_url(
+                Some("http://127.0.0.1:28920/api/cover?albumId=alb-1"),
+                &ep,
+                "7391"
+            )
+            .as_deref(),
+            Some("http://192.168.50.42:28920/api/cover?albumId=alb-1&pin=7391")
+        );
+        assert_eq!(
+            normalize_lan_cover_url(
+                Some("http://localhost:28920/api/cover?albumId=alb-2"),
+                &ep,
+                "7391"
+            )
+            .as_deref(),
+            Some("http://192.168.50.42:28920/api/cover?albumId=alb-2&pin=7391")
+        );
+        assert_eq!(
+            normalize_lan_cover_url(Some("http://localhost/api/cover?albumId=alb-3"), &ep, "7391")
+                .as_deref(),
+            Some("http://192.168.50.42:28920/api/cover?albumId=alb-3&pin=7391")
+        );
+        assert_eq!(
+            normalize_lan_cover_url(
+                Some("http://[::1]:28920/api/cover?albumId=alb-4"),
+                &ep,
+                "7391"
+            )
+            .as_deref(),
+            Some("http://192.168.50.42:28920/api/cover?albumId=alb-4&pin=7391")
+        );
+
+        // Direct LAN http:// URLs still receive &pin= cleanly
+        assert_eq!(
+            normalize_lan_cover_url(
+                Some("http://192.168.50.99:28920/api/cover?albumId=alb-5"),
+                &ep,
+                "7391"
+            )
+            .as_deref(),
+            Some("http://192.168.50.99:28920/api/cover?albumId=alb-5&pin=7391")
+        );
     }
 }

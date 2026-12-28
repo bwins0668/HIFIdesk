@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use tauri::{AppHandle, Emitter};
 use tracing::{info, warn};
@@ -14,7 +15,7 @@ use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{AppUpdateCheckResult, AppUpdateProgressEvent};
 
-pub const CURRENT_APP_VERSION: &str = "16.0.0";
+pub const CURRENT_APP_VERSION: &str = "17.0.0";
 pub const GITHUB_OWNER: &str = "bwins0668";
 pub const GITHUB_REPO: &str = "HIFIdesk";
 pub const GITHUB_LATEST_RELEASE_API: &str =
@@ -22,7 +23,9 @@ pub const GITHUB_LATEST_RELEASE_API: &str =
 pub const GITHUB_RELEASES_LIST_API: &str =
     "https://api.github.com/repos/bwins0668/HIFIdesk/releases?per_page=5";
 pub const GITHUB_RELEASES_HTML_URL: &str = "https://github.com/bwins0668/HIFIdesk/releases";
+pub const MAX_RELEASE_JSON_BYTES: usize = 4 * 1024 * 1024;
 
+const RELEASE_JSON_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
 const FOOTER_MAGIC: &[u8; 8] = b"HRDSKPK1";
 const MIN_PORTABLE_EXE_BYTES: u64 = 1_048_576;
 
@@ -335,6 +338,49 @@ pub fn validate_downloaded_portable_exe(
     Ok(())
 }
 
+async fn read_bounded_json<T: DeserializeOwned>(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    parse_err_context: &str,
+) -> AppResult<T> {
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err(AppError::Network(format!(
+                "GitHub Release 响应体过大 ({cl} 字节，上限 {max_bytes} 字节)"
+            )));
+        }
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .and_then(|cl| usize::try_from(cl).ok())
+        .map(|cl| cl.min(max_bytes).min(64 * 1024))
+        .unwrap_or_else(|| max_bytes.min(8 * 1024));
+    let mut buf = Vec::with_capacity(initial_cap);
+
+    loop {
+        let next_chunk = tokio::time::timeout(RELEASE_JSON_CHUNK_TIMEOUT, resp.chunk())
+            .await
+            .map_err(|_| AppError::Network("读取 GitHub Release 响应超时".to_string()))?
+            .map_err(|e| AppError::Network(format!("读取 GitHub Release 响应流失败: {e}")))?;
+
+        let Some(chunk) = next_chunk else {
+            break;
+        };
+
+        match buf.len().checked_add(chunk.len()) {
+            Some(total) if total <= max_bytes => buf.extend_from_slice(&chunk),
+            _ => {
+                return Err(AppError::Network(format!(
+                    "GitHub Release 响应体超过最大允许大小 ({max_bytes} 字节)"
+                )));
+            }
+        }
+    }
+
+    serde_json::from_slice(&buf).map_err(|e| AppError::Parse(format!("{parse_err_context}: {e}")))
+}
+
 // ============================================================================
 // `UpdaterService`
 // ============================================================================
@@ -386,10 +432,12 @@ impl UpdaterService {
             .map_err(|e| AppError::Network(format!("连接 GitHub 检查更新失败: {e}")))?;
 
         if resp.status().is_success() {
-            return resp
-                .json::<GitHubRelease>()
-                .await
-                .map_err(|e| AppError::Parse(format!("解析 GitHub Release 元数据失败: {e}")));
+            return read_bounded_json::<GitHubRelease>(
+                resp,
+                MAX_RELEASE_JSON_BYTES,
+                "解析 GitHub Release 元数据失败",
+            )
+            .await;
         }
 
         if resp.status().as_u16() == 404 {
@@ -406,10 +454,12 @@ impl UpdaterService {
                     list_resp.status().as_u16()
                 )));
             }
-            let releases = list_resp
-                .json::<Vec<GitHubRelease>>()
-                .await
-                .map_err(|e| AppError::Parse(format!("解析 GitHub 发布列表失败: {e}")))?;
+            let releases: Vec<GitHubRelease> = read_bounded_json(
+                list_resp,
+                MAX_RELEASE_JSON_BYTES,
+                "解析 GitHub 发布列表失败",
+            )
+            .await?;
             return releases
                 .into_iter()
                 .find(|r| !r.draft)
@@ -957,5 +1007,179 @@ mod tests {
             validate_downloaded_portable_exe(&html_file, bad_bytes.len() as u64, None, &digest),
             Err(AppError::SecurityViolation(_))
         ));
+    }
+
+    async fn read_http_request_headers(stream: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+
+        let mut req_buf = [0u8; 1024];
+        let mut acc = Vec::new();
+        while acc.len() < 8192 {
+            match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut req_buf)).await {
+                Ok(Ok(0)) | Err(_) => break,
+                Ok(Ok(n)) => {
+                    acc.extend_from_slice(&req_buf[..n]);
+                    if acc.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Ok(Err(_)) => break,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_read_bounded_json_rejects_oversized_chunked_and_content_length() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("build loopback reqwest client");
+
+        // 1. Oversized Transfer-Encoding: chunked response without Content-Length must be rejected
+        let chunked_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind oversized chunked listener");
+        let chunked_addr = chunked_listener.local_addr().expect("chunked local addr");
+        let chunked_server = tokio::spawn(async move {
+            let Ok((mut stream, _)) = chunked_listener.accept().await else {
+                return;
+            };
+            read_http_request_headers(&mut stream).await;
+            let headers = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: application/json\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "Connection: close\r\n",
+                "\r\n"
+            );
+            if stream.write_all(headers.as_bytes()).await.is_err() {
+                return;
+            }
+            let chunk1 = format!("{{\"tag_name\":\"v17.0.0\",\"pad\":\"{}\",", "a".repeat(96));
+            let chunk1_len = chunk1.len();
+            let frame1 = format!("{chunk1_len:x}\r\n{chunk1}\r\n");
+            if stream.write_all(frame1.as_bytes()).await.is_err() {
+                return;
+            }
+            let _ = stream.flush().await;
+
+            let filler = "b".repeat(128);
+            let filler_len = filler.len();
+            let frame_fill = format!("{filler_len:x}\r\n{filler}\r\n");
+            for _ in 0..16 {
+                if stream.write_all(frame_fill.as_bytes()).await.is_err() {
+                    return;
+                }
+                let _ = stream.flush().await;
+            }
+            let tail = "\"draft\":false}";
+            let tail_len = tail.len();
+            let frame_tail = format!("{tail_len:x}\r\n{tail}\r\n0\r\n\r\n");
+            let _ = stream.write_all(frame_tail.as_bytes()).await;
+            let _ = stream.flush().await;
+        });
+
+        let resp = client
+            .get(format!("http://{chunked_addr}/releases/latest"))
+            .send()
+            .await
+            .expect("send oversized chunked request");
+        assert!(resp.status().is_success());
+        assert!(
+            resp.content_length().is_none(),
+            "chunked response must omit Content-Length"
+        );
+        let err = read_bounded_json::<GitHubRelease>(resp, 256, "test oversized chunked")
+            .await
+            .expect_err("oversized chunked release JSON must be rejected");
+        assert!(
+            matches!(err, AppError::Network(_)),
+            "expected AppError::Network for oversized chunked body, got: {err:?}"
+        );
+        let _ = chunked_server.await;
+
+        // 2. Oversized Content-Length header must be rejected upfront before reading body
+        let cl_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind oversized content-length listener");
+        let cl_addr = cl_listener.local_addr().expect("cl local addr");
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let cl_server = tokio::spawn(async move {
+            let Ok((mut stream, _)) = cl_listener.accept().await else {
+                return;
+            };
+            read_http_request_headers(&mut stream).await;
+            let headers = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: application/json\r\n",
+                "Content-Length: 4096\r\n",
+                "Connection: close\r\n",
+                "\r\n"
+            );
+            let _ = stream.write_all(headers.as_bytes()).await;
+            let _ = stream.flush().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), done_rx).await;
+        });
+
+        let cl_resp = client
+            .get(format!("http://{cl_addr}/releases/latest"))
+            .send()
+            .await
+            .expect("send oversized content-length request");
+        assert_eq!(cl_resp.content_length(), Some(4096));
+        let cl_err = read_bounded_json::<GitHubRelease>(cl_resp, 256, "test oversized cl")
+            .await
+            .expect_err("oversized Content-Length must be rejected upfront");
+        assert!(
+            matches!(cl_err, AppError::Network(_)),
+            "expected AppError::Network for oversized Content-Length, got: {cl_err:?}"
+        );
+        let _ = done_tx.send(());
+        let _ = cl_server.await;
+
+        // 3. Valid chunked JSON within cap must parse cleanly
+        let ok_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind valid chunked listener");
+        let ok_addr = ok_listener.local_addr().expect("ok local addr");
+        let ok_server = tokio::spawn(async move {
+            let Ok((mut stream, _)) = ok_listener.accept().await else {
+                return;
+            };
+            read_http_request_headers(&mut stream).await;
+            let headers = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: application/json\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "Connection: close\r\n",
+                "\r\n"
+            );
+            let part1 = r#"{"tag_name":"v17.0.0","#;
+            let part2 = r#""draft":false,"html_url":"https://github.com/bwins0668/HIFIdesk/releases/tag/v17.0.0","assets":[]}"#;
+            let len1 = part1.len();
+            let len2 = part2.len();
+            let payload = format!(
+                "{headers}{len1:x}\r\n{part1}\r\n{len2:x}\r\n{part2}\r\n0\r\n\r\n"
+            );
+            let _ = stream.write_all(payload.as_bytes()).await;
+            let _ = stream.flush().await;
+        });
+
+        let ok_resp = client
+            .get(format!("http://{ok_addr}/releases/latest"))
+            .send()
+            .await
+            .expect("send valid chunked request");
+        assert!(ok_resp.content_length().is_none());
+        let parsed = read_bounded_json::<GitHubRelease>(ok_resp, 512, "test valid chunked")
+            .await
+            .expect("valid chunked JSON under cap must succeed");
+        assert_eq!(parsed.tag_name, "v17.0.0");
+        assert!(!parsed.draft);
+        let _ = ok_server.await;
     }
 }

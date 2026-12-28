@@ -572,7 +572,7 @@ pub fn resolve_cue_audio_file(cue_dir: &Path, cue_path: &Path, declared_name: &s
         .unwrap_or(trimmed)
         .trim();
 
-    if !basename.is_empty() {
+    if !basename.is_empty() && basename != trimmed {
         let by_name = cue_dir.join(basename);
         if by_name.is_file() {
             return by_name;
@@ -584,8 +584,14 @@ pub fn resolve_cue_audio_file(cue_dir: &Path, cue_path: &Path, declared_name: &s
         .ok()
         .into_iter()
         .flatten()
-        .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .filter(|p| p.is_file())
+        .filter_map(|e| {
+            let entry = e.ok()?;
+            let is_file = entry
+                .file_type()
+                .ok()
+                .is_some_and(|ft| ft.is_file() || (ft.is_symlink() && entry.path().is_file()));
+            is_file.then(|| entry.path())
+        })
         .collect();
 
     // Step 2b: case-insensitive exact filename match (Unicode-aware).

@@ -1595,6 +1595,160 @@ struct AudioStateInner {
     lan_stream_resume_anchor_secs: f64,
 }
 
+/// Poller sleep interval when completely idle (no loaded source, no pending hotplug watch).
+pub const IDLE_POLL_INTERVAL_MS: u64 = 4_000;
+/// Poller sleep interval when idle while watching for USB DAC auto-switch or standby reconnect.
+pub const IDLE_HOTPLUG_POLL_INTERVAL_MS: u64 = 2_000;
+/// Poller sleep interval while paused with a loaded source (steady state).
+pub const PAUSED_POLL_INTERVAL_MS: u64 = 800;
+/// Minimum sleep floor during an active 3.0s WASAPI Exclusive pause-release countdown to prevent
+/// busy-spinning if wall-clock ms lags monotonic `Instant` by a few milliseconds.
+const PAUSED_RELEASE_MIN_SLEEP_MS: u64 = 25;
+
+/// 6-tuple fingerprint for deduplicating Windows SMTC and System Tray updates:
+/// `(is_playing, has_track, title, artist, album, cover_path)`.
+pub type SmtcTrayFingerprint = (bool, bool, String, String, String, Option<String>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PollerMode {
+    /// No loaded source in `libmpv`: zero FFI property reads (at most one post-stop drain).
+    Idle,
+    /// Loaded and settled source in paused state: 1 FFI property read (`pause`) + `drain_events()`.
+    Paused,
+    /// Active playback or source still loading (`!file_loaded`): full telemetry read.
+    ActiveOrLoading,
+}
+
+#[inline]
+pub fn classify_poller_mode(
+    has_loaded_source: bool,
+    is_playing: bool,
+    file_loaded: bool,
+) -> PollerMode {
+    if !has_loaded_source {
+        PollerMode::Idle
+    } else if file_loaded && !is_playing {
+        PollerMode::Paused
+    } else {
+        PollerMode::ActiveOrLoading
+    }
+}
+
+/// Number of synchronous `libmpv` property FFI reads performed per tick in each poller mode.
+#[inline]
+pub fn poller_mode_property_ffi_reads(mode: PollerMode) -> usize {
+    match mode {
+        PollerMode::Idle => 0,
+        PollerMode::Paused => 1,
+        PollerMode::ActiveOrLoading => 11,
+    }
+}
+
+#[inline]
+pub fn has_pending_hotplug_watch_fields(
+    auto_switch_usb_dac: bool,
+    configured_audio_device: &str,
+    active_audio_device: &str,
+    has_standby_device: bool,
+    has_fallback_reason: bool,
+) -> bool {
+    auto_switch_usb_dac
+        || (configured_audio_device != "auto"
+            && (active_audio_device != configured_audio_device
+                || has_standby_device
+                || has_fallback_reason))
+}
+
+#[inline]
+fn has_pending_hotplug_watch(st: &AudioStateInner) -> bool {
+    has_pending_hotplug_watch_fields(
+        st.auto_switch_usb_dac,
+        &st.playback.audio_device,
+        &st.playback.active_audio_device,
+        st.playback.standby_device_name.is_some(),
+        st.playback.device_fallback_reason.is_some(),
+    )
+}
+
+/// Compute the sleep duration for `PollerMode::Idle` or `PollerMode::Paused`.
+/// Returns `None` for `PollerMode::ActiveOrLoading` (caller delegates to
+/// `gapless_cue::compute_adaptive_poll_sleep`).
+pub fn compute_idle_or_paused_sleep(
+    mode: PollerMode,
+    pending_hotplug_watch: bool,
+    exclusive_release_countdown_active: bool,
+    remaining_to_release_deadline: Option<Duration>,
+) -> Option<Duration> {
+    match mode {
+        PollerMode::Idle => {
+            if pending_hotplug_watch {
+                Some(Duration::from_millis(IDLE_HOTPLUG_POLL_INTERVAL_MS))
+            } else {
+                Some(Duration::from_millis(IDLE_POLL_INTERVAL_MS))
+            }
+        }
+        PollerMode::Paused => {
+            let max_paused = Duration::from_millis(PAUSED_POLL_INTERVAL_MS);
+            if exclusive_release_countdown_active {
+                if let Some(remaining) = remaining_to_release_deadline {
+                    if remaining.is_zero() {
+                        Some(Duration::from_millis(PAUSED_RELEASE_MIN_SLEEP_MS))
+                    } else {
+                        Some(max_paused.min(remaining))
+                    }
+                } else {
+                    Some(max_paused)
+                }
+            } else {
+                Some(max_paused)
+            }
+        }
+        PollerMode::ActiveOrLoading => None,
+    }
+}
+
+/// Pure lookup against the 1-entry `(album_id, resolved_title)` SMTC album cache.
+/// - Returns `Some(String::new())` when `album_id` is empty or virtual (`ext::` / in-memory queue).
+/// - Returns `Some(cached_title)` on cache hit (skipping SQLite).
+/// - Returns `None` on cache miss (caller queries SQLite outside the lock and updates cache).
+pub fn smtc_album_cache_lookup(
+    cache: &Option<(String, String)>,
+    album_id: &str,
+) -> Option<String> {
+    if album_id.is_empty()
+        || is_in_memory_queue_track_id(album_id)
+        || album_id.starts_with("ext::")
+    {
+        return Some(String::new());
+    }
+    if let Some((ref cached_id, ref cached_title)) = *cache {
+        if cached_id == album_id {
+            return Some(cached_title.clone());
+        }
+    }
+    None
+}
+
+/// Pure dedup check for the 6-tuple SMTC/Tray fingerprint: updates `last_fingerprint` in-place
+/// and returns `true` ONLY when metadata or playback status actually changed.
+pub fn smtc_fingerprint_changed(
+    last_fingerprint: &mut Option<SmtcTrayFingerprint>,
+    candidate: &SmtcTrayFingerprint,
+) -> bool {
+    if last_fingerprint.as_ref() == Some(candidate) {
+        false
+    } else {
+        *last_fingerprint = Some(candidate.clone());
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PollTickOutcome {
+    next_sleep: Duration,
+    should_check_hotplug: bool,
+}
+
 /// Shared playback runtime state.
 ///
 /// # Lock Acquisition Hierarchy (Deadlock-Free Invariant)
@@ -1602,7 +1756,8 @@ struct AudioStateInner {
 ///    `with_engine`, drop it, then lock `state` (or copy fields out of `state`, drop it, then
 ///    lock `engine`).
 /// 2. `idle_release`, `sacd_server`, `unavailable_reason`, `prefetching_ids`, `taskbar_meta`,
-///    and `poller_thread` are pure leaf locks that never acquire any other mutex.
+///    `cached_smtc_album_title`, `last_smtc_tray_fingerprint`, and `poller_thread` are pure leaf
+///    locks that never acquire any other mutex.
 /// 3. All IPC callbacks (`emitter`, `progress_emitter`, `error_emitter`, `taskbar_thumb`) run
 ///    strictly after both `engine` and `state` guards have been dropped.
 struct AudioShared {
@@ -1626,10 +1781,13 @@ struct AudioShared {
     taskbar_meta: Mutex<(bool, String)>,
     smtc: Mutex<Option<Arc<SmtcController>>>,
     tray: Mutex<Option<Arc<TrayController>>>,
+    cached_smtc_album_title: Mutex<Option<(String, String)>>,
+    last_smtc_tray_fingerprint: Mutex<Option<SmtcTrayFingerprint>>,
     poller_thread: Mutex<Option<thread::Thread>>,
     sleep_guard: PlaybackSleepGuard,
     pro_audio_elevated: AtomicBool,
     running: AtomicBool,
+    needs_post_stop_drain: AtomicBool,
     state_gen: AtomicU64,
     load_seq: AtomicU64,
     soxr_unsupported: AtomicBool,
@@ -2044,10 +2202,13 @@ impl AudioService {
             taskbar_meta: Mutex::new((false, String::new())),
             smtc: Mutex::new(None),
             tray: Mutex::new(None),
+            cached_smtc_album_title: Mutex::new(None),
+            last_smtc_tray_fingerprint: Mutex::new(None),
             poller_thread: Mutex::new(None),
             sleep_guard: PlaybackSleepGuard::new(),
             pro_audio_elevated: AtomicBool::new(false),
             running: AtomicBool::new(true),
+            needs_post_stop_drain: AtomicBool::new(false),
             state_gen: AtomicU64::new(0),
             load_seq: AtomicU64::new(0),
             soxr_unsupported: AtomicBool::new(false),
@@ -2114,6 +2275,9 @@ impl AudioService {
         if let Ok(mut guard) = self.shared.smtc.lock() {
             *guard = Some(ctrl);
         }
+        if let Ok(mut fp) = self.shared.last_smtc_tray_fingerprint.lock() {
+            *fp = None;
+        }
         let snapshot = self.current_metadata_snapshot();
         sync_smtc_and_tray_from_state(&self.shared, &snapshot);
     }
@@ -2122,6 +2286,9 @@ impl AudioService {
     pub fn attach_tray(&self, ctrl: Arc<TrayController>) {
         if let Ok(mut guard) = self.shared.tray.lock() {
             *guard = Some(ctrl);
+        }
+        if let Ok(mut fp) = self.shared.last_smtc_tray_fingerprint.lock() {
+            *fp = None;
         }
         let snapshot = self.current_metadata_snapshot();
         sync_smtc_and_tray_from_state(&self.shared, &snapshot);
@@ -3218,6 +3385,9 @@ impl AudioService {
             .unwrap_or(false);
 
         self.shared.state_gen.fetch_add(1, Ordering::SeqCst);
+        self.shared
+            .needs_post_stop_drain
+            .store(true, Ordering::Release);
         if self.is_engine_available() {
             stop_and_drain_engine_with_anti_pop(&self.shared, should_anti_pop_drain)?;
         }
@@ -3614,6 +3784,7 @@ impl AudioService {
             self.shared.state_gen.fetch_add(1, Ordering::SeqCst);
             snapshot_playback_for_update(&self.shared, &st.playback)
         };
+        wake_poller(&self.shared);
         emit_state(&self.shared, &snapshot);
         emit_progress(&self.shared, &make_progress_event(&snapshot));
         Ok(snapshot)
@@ -4458,6 +4629,9 @@ impl AudioService {
                     st.file_loaded = false;
                     st.pending_seek_on_load_secs = None;
                     st.pending_restore_position_secs = if pos > 0.0 { Some(pos) } else { None };
+                    self.shared
+                        .needs_post_stop_drain
+                        .store(true, Ordering::Release);
                     None
                 }
             } else {
@@ -4472,6 +4646,7 @@ impl AudioService {
         }
 
         let snapshot = self.snapshot_current_for_update();
+        wake_poller(&self.shared);
         emit_state(&self.shared, &snapshot);
         Ok(snapshot)
     }
@@ -4538,6 +4713,7 @@ impl AudioService {
                 let _ = self.shared.db.save_settings(&settings);
             }
         }
+        wake_poller(&self.shared);
         emit_state(&self.shared, &snapshot);
         Ok(snapshot)
     }
@@ -4639,6 +4815,7 @@ impl AudioService {
                 self.shared.state_gen.fetch_add(1, Ordering::SeqCst);
                 snapshot_playback_for_update(&self.shared, &st.playback)
             };
+            wake_poller(&self.shared);
             emit_state(&self.shared, &snapshot);
             return Ok(snapshot);
         }
@@ -4687,6 +4864,7 @@ impl AudioService {
             snapshot_playback_for_update(&self.shared, &st.playback)
         };
 
+        wake_poller(&self.shared);
         emit_state(&self.shared, &snapshot);
         Ok(snapshot)
     }
@@ -4780,6 +4958,7 @@ impl AudioService {
                 self.shared.state_gen.fetch_add(1, Ordering::SeqCst);
             }
             let snapshot = self.snapshot_current_for_update();
+            wake_poller(&self.shared);
             emit_state(&self.shared, &snapshot);
             return Ok(snapshot);
         }
@@ -4819,6 +4998,7 @@ impl AudioService {
             self.shared.state_gen.fetch_add(1, Ordering::SeqCst);
             snapshot_playback_for_update(&self.shared, &st.playback)
         };
+        wake_poller(&self.shared);
         emit_state(&self.shared, &snapshot);
         Ok(snapshot)
     }
@@ -4908,6 +5088,7 @@ impl AudioService {
             let _ = self.shared.db.save_settings(&settings);
         }
 
+        wake_poller(&self.shared);
         emit_state(&self.shared, &snapshot);
         Ok(snapshot)
     }
@@ -5104,6 +5285,7 @@ impl AudioService {
         if should_reload_dop {
             return load_queue_index_with_offset(&self.shared, cur_index, false, Some(cur_pos));
         }
+        wake_poller(&self.shared);
         emit_state(&self.shared, &snapshot);
         Ok(snapshot)
     }
@@ -5318,6 +5500,7 @@ impl AudioService {
         if should_reload_dop {
             return load_queue_index_with_offset(&self.shared, cur_index, false, Some(cur_pos));
         }
+        wake_poller(&self.shared);
         emit_state(&self.shared, &snapshot);
         Ok(snapshot)
     }
@@ -5368,7 +5551,7 @@ fn stop_and_drain_engine_with_anti_pop(
     shared: &AudioShared,
     anti_pop_settle: bool,
 ) -> AppResult<()> {
-    with_engine(shared, |eng| {
+    let res = with_engine(shared, |eng| {
         let _ = eng.clear_appended_playlist();
         let _ = eng.set_paused(true);
         if anti_pop_settle {
@@ -5377,7 +5560,9 @@ fn stop_and_drain_engine_with_anti_pop(
         let res = eng.stop();
         let _ = eng.drain_events();
         res
-    })
+    });
+    shared.needs_post_stop_drain.store(true, Ordering::Release);
+    res
 }
 
 fn clear_gapless_lookahead(shared: &AudioShared) {
@@ -5515,6 +5700,7 @@ fn track_needs_materialization(track: &LocalTrack) -> bool {
 
 fn record_and_emit_playback_error(shared: &AudioShared, message: &str) {
     shared.idle_release.notify_stopped_or_track_changed();
+    shared.needs_post_stop_drain.store(true, Ordering::Release);
     shared.state_gen.fetch_add(1, Ordering::SeqCst);
     let snapshot = {
         let Ok(mut st) = shared.state.lock() else {
@@ -6599,6 +6785,7 @@ fn load_queue_index_internal(
         (snapshot_playback_for_update(shared, &st.playback), next_gen)
     };
 
+    shared.needs_post_stop_drain.store(false, Ordering::Release);
     wake_poller(shared);
     if !is_in_memory_queue_track_id(&track_album_id) && !track_album_id.starts_with("ext::") {
         let _ = shared.db.record_album_play(&track_album_id);
@@ -6862,6 +7049,7 @@ fn load_online_queue_index_with_offset(
         snapshot_playback_for_update(shared, &st.playback)
     };
 
+    shared.needs_post_stop_drain.store(false, Ordering::Release);
     wake_poller(shared);
     emit_state(shared, &snapshot);
     emit_progress(shared, &make_progress_event(&snapshot));
@@ -7122,6 +7310,7 @@ fn retry_current_load_after_error(
                 shared.state_gen.fetch_add(1, Ordering::SeqCst);
                 snapshot_playback_for_update(shared, &st.playback)
             };
+            shared.needs_post_stop_drain.store(false, Ordering::Release);
             wake_poller(shared);
             emit_state(shared, &snapshot);
         }
@@ -7270,6 +7459,7 @@ fn retry_lan_stream_after_disconnect(
                 shared.state_gen.fetch_add(1, Ordering::SeqCst);
                 snapshot_playback_for_update(shared, &st.playback)
             };
+            shared.needs_post_stop_drain.store(false, Ordering::Release);
             wake_poller(shared);
             emit_state(shared, &snapshot);
         }
@@ -7368,6 +7558,28 @@ fn sync_taskbar_thumb_from_progress(shared: &AudioShared, progress: &PlaybackPro
     }
 }
 
+fn resolve_smtc_album_title_for_shared(shared: &AudioShared, album_id: &str) -> String {
+    let cached = match shared.cached_smtc_album_title.lock() {
+        Ok(guard) => smtc_album_cache_lookup(&guard, album_id),
+        Err(poisoned) => smtc_album_cache_lookup(&poisoned.into_inner(), album_id),
+    };
+    if let Some(title) = cached {
+        return title;
+    }
+    let resolved = shared
+        .db
+        .get_local_album(album_id)
+        .ok()
+        .flatten()
+        .map(|a| a.title)
+        .unwrap_or_default();
+    match shared.cached_smtc_album_title.lock() {
+        Ok(mut guard) => *guard = Some((album_id.to_string(), resolved.clone())),
+        Err(poisoned) => *poisoned.into_inner() = Some((album_id.to_string(), resolved.clone())),
+    }
+    resolved
+}
+
 fn sync_smtc_and_tray_from_state(shared: &AudioShared, state: &PlaybackState) {
     let smtc = shared.smtc.lock().ok().and_then(|g| g.clone());
     let tray = shared.tray.lock().ok().and_then(|g| g.clone());
@@ -7388,19 +7600,7 @@ fn sync_smtc_and_tray_from_state(shared: &AudioShared, state: &PlaybackState) {
             (false, String::new(), String::new(), String::new(), None)
         }
     } else if let Some(ref tr) = state.current_track {
-        let album_title = if !is_in_memory_queue_track_id(&tr.album_id)
-            && !tr.album_id.starts_with("ext::")
-        {
-            shared
-                .db
-                .get_local_album(&tr.album_id)
-                .ok()
-                .flatten()
-                .map(|a| a.title)
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let album_title = resolve_smtc_album_title_for_shared(shared, &tr.album_id);
         (
             true,
             tr.title.clone(),
@@ -7412,9 +7612,31 @@ fn sync_smtc_and_tray_from_state(shared: &AudioShared, state: &PlaybackState) {
         (false, String::new(), String::new(), String::new(), None)
     };
 
+    let fingerprint: SmtcTrayFingerprint = (
+        state.is_playing,
+        has_track,
+        title,
+        artist,
+        album,
+        cover_path,
+    );
+
+    let changed = match shared.last_smtc_tray_fingerprint.lock() {
+        Ok(mut guard) => smtc_fingerprint_changed(&mut guard, &fingerprint),
+        Err(poisoned) => {
+            let mut guard = poisoned.into_inner();
+            smtc_fingerprint_changed(&mut guard, &fingerprint)
+        }
+    };
+    if !changed {
+        return;
+    }
+
+    let (is_playing, has_track, title, artist, album, cover_path) = fingerprint;
+
     if let Some(ctrl) = smtc {
         ctrl.update(SmtcMetadata {
-            is_playing: state.is_playing,
+            is_playing,
             has_track,
             title: title.clone(),
             artist: artist.clone(),
@@ -7423,7 +7645,7 @@ fn sync_smtc_and_tray_from_state(shared: &AudioShared, state: &PlaybackState) {
         });
     }
     if let Some(ctrl) = tray {
-        ctrl.update(state.is_playing, &title, &artist);
+        ctrl.update(is_playing, &title, &artist);
     }
 }
 
@@ -7549,24 +7771,44 @@ fn poll_loop(shared: Arc<AudioShared>) {
         .checked_sub(Duration::from_millis(250))
         .unwrap_or_else(Instant::now);
     let mut last_hotplug_check = Instant::now();
-    let mut next_sleep = Duration::from_millis(gapless_cue::DEFAULT_POLL_INTERVAL_MS);
+    let mut paused_countdown: Option<(u64, Instant)> = None;
+    let mut next_sleep = shared
+        .state
+        .lock()
+        .map(|st| {
+            let watch = has_pending_hotplug_watch(&st);
+            let mode = classify_poller_mode(
+                st.loaded_source.is_some(),
+                st.playback.is_playing,
+                st.file_loaded,
+            );
+            match mode {
+                PollerMode::ActiveOrLoading => Duration::ZERO,
+                PollerMode::Idle | PollerMode::Paused => {
+                    compute_idle_or_paused_sleep(mode, watch, false, None)
+                        .unwrap_or_else(|| Duration::from_millis(IDLE_POLL_INTERVAL_MS))
+                }
+            }
+        })
+        .unwrap_or_else(|_| Duration::from_millis(IDLE_POLL_INTERVAL_MS));
 
     while shared.running.load(Ordering::Acquire) {
-        os_guards.sync();
-        thread::park_timeout(next_sleep);
-        os_guards.sync();
+        if !next_sleep.is_zero() {
+            thread::park_timeout(next_sleep);
+        }
         if !shared.running.load(Ordering::Acquire) {
             break;
         }
-        next_sleep = poll_tick(&shared, &mut last_progress_emit);
-        os_guards.sync();
-        if last_hotplug_check.elapsed() >= Duration::from_secs(2)
+        let outcome = poll_tick(&shared, &mut last_progress_emit, &mut paused_countdown);
+        next_sleep = outcome.next_sleep;
+        if outcome.should_check_hotplug
+            && last_hotplug_check.elapsed() >= Duration::from_secs(2)
             && shared.running.load(Ordering::Acquire)
         {
             last_hotplug_check = Instant::now();
             hotplug_check_tick(&shared);
-            os_guards.sync();
         }
+        os_guards.sync();
     }
 }
 
@@ -7845,6 +8087,7 @@ fn hotplug_check_tick(shared: &Arc<AudioShared>) {
                 };
                 if had_loaded_handle {
                     shared.idle_release.notify_stopped_or_track_changed();
+                    shared.needs_post_stop_drain.store(true, Ordering::Release);
                     let preserved = live_pos
                         .filter(|p| p.is_finite() && *p >= 0.0)
                         .map(|abs_pos| (abs_pos - base_start_secs).max(0.0))
@@ -7946,11 +8189,385 @@ enum PostPollAction {
     },
 }
 
-fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Duration {
+/// Record pause snapshot (idempotently) and evaluate the 3-second WASAPI Exclusive release
+/// threshold. Returns `true` when the threshold fired and `st` transitioned to idle-released.
+fn notify_and_poll_idle_exclusive_release(shared: &AudioShared, st: &mut AudioStateInner) -> bool {
+    let now_ms = unix_now_ms();
+    if st.playback.is_audition {
+        if let Some(ref src) = st.loaded_source {
+            shared.idle_release.notify_paused(
+                now_ms,
+                src,
+                st.playback.position_secs,
+                0.0,
+                None,
+            );
+        }
+    } else if let Some(ref cur) = st.playback.current_track {
+        let base_start = if is_sacd_iso_track(cur) {
+            0.0
+        } else {
+            cur.start_secs.max(0.0)
+        };
+        let src_path = if !cur.file_path.trim().is_empty() {
+            cur.file_path.as_str()
+        } else {
+            st.loaded_disk_source
+                .as_deref()
+                .or(st.loaded_source.as_deref())
+                .unwrap_or("")
+        };
+        shared.idle_release.notify_paused(
+            now_ms,
+            src_path,
+            st.playback.position_secs,
+            base_start,
+            cur.end_secs,
+        );
+    }
+
+    if let Some(bookmark) = shared.idle_release.poll_should_release(
+        now_ms,
+        st.playback.wasapi_exclusive && st.effective_wasapi_exclusive,
+        st.playback.is_playing,
+    ) {
+        st.loaded_source = None;
+        st.file_loaded = false;
+        st.pending_seek_on_load_secs = None;
+        st.gapless_appended_index = None;
+        st.gapless_target_playlist_pos = None;
+        st.playback.is_playing = false;
+        if bookmark.position_secs.is_finite() && bookmark.position_secs >= 0.0 {
+            st.playback.position_secs = if st.playback.duration_secs > 0.0 {
+                bookmark.position_secs.min(st.playback.duration_secs)
+            } else {
+                bookmark.position_secs
+            };
+        }
+        st.playback.idle_exclusive_released = true;
+        refresh_signal_path(st);
+        true
+    } else {
+        false
+    }
+}
+
+fn suspend_exclusive_device_on_idle(
+    shared: &Arc<AudioShared>,
+    gen_before: u64,
+    full_snapshot: Option<&PlaybackState>,
+) {
+    info!("Pause-idle threshold reached; stopping mpv to release WASAPI Exclusive lock");
+    let should_emit = with_engine(shared, |eng| {
+        if !shared.idle_release.is_released()
+            || shared.state_gen.load(Ordering::SeqCst) != gen_before
+        {
+            return Ok(false);
+        }
+        let _ = eng.clear_appended_playlist();
+        let _ = eng.set_paused(true);
+        let _ = eng.stop();
+        let _ = eng.drain_events();
+        Ok(true)
+    })
+    .unwrap_or(true);
+    if should_emit {
+        shared.needs_post_stop_drain.store(true, Ordering::Release);
+        if let Some(snapshot) = full_snapshot {
+            emit_state(shared, snapshot);
+        }
+    }
+}
+
+fn poll_tick(
+    shared: &Arc<AudioShared>,
+    last_progress_emit: &mut Instant,
+    paused_countdown: &mut Option<(u64, Instant)>,
+) -> PollTickOutcome {
     let default_sleep = Duration::from_millis(gapless_cue::DEFAULT_POLL_INTERVAL_MS);
     let gen_before = shared.state_gen.load(Ordering::SeqCst);
+    let load_seq_now = shared.load_seq.load(Ordering::Acquire);
+    let release_exclusive_on_pause = shared.idle_release.is_enabled();
+    let pro_audio_active = shared.pro_audio_elevated.load(Ordering::Acquire);
 
-    let (
+    // Phase 1: Acquire `shared.state` briefly FIRST to classify Idle / Paused / ActiveOrLoading
+    // BEFORE locking `shared.engine` or executing synchronous `libmpv` FFI calls.
+    let (mode, pending_hotplug_watch) = {
+        let mut st = match shared.state.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return PollTickOutcome {
+                    next_sleep: default_sleep,
+                    should_check_hotplug: false,
+                };
+            }
+        };
+        let has_loaded = st.loaded_source.is_some();
+        if !has_loaded {
+            st.file_loaded = false;
+            st.playback.is_playing = false;
+        }
+        let watch = has_pending_hotplug_watch(&st);
+        let m = classify_poller_mode(has_loaded, st.playback.is_playing, st.file_loaded);
+        (m, watch)
+    };
+
+    // Fast-path A: Idle / Stopped (`!has_loaded_source`).
+    // Run `eng.drain_events()` at most ONCE after stop/unload; subsequent idle ticks execute
+    // ZERO `shared.engine` locks and ZERO `libmpv` FFI calls!
+    if mode == PollerMode::Idle {
+        *paused_countdown = None;
+        if shared.needs_post_stop_drain.load(Ordering::Acquire)
+            && shared.needs_post_stop_drain.swap(false, Ordering::AcqRel)
+        {
+            if let Ok(guard) = shared.engine.lock() {
+                if let Some(eng) = guard.as_ref() {
+                    let _ = eng.drain_events();
+                }
+            }
+        }
+        let idle_sleep = compute_idle_or_paused_sleep(
+            PollerMode::Idle,
+            pending_hotplug_watch,
+            false,
+            None,
+        )
+        .unwrap_or_else(|| Duration::from_millis(IDLE_POLL_INTERVAL_MS));
+        return PollTickOutcome {
+            next_sleep: idle_sleep,
+            should_check_hotplug: pending_hotplug_watch,
+        };
+    }
+
+    enum EnginePollSnapshot {
+        PausedSettled,
+        Full {
+            events: Vec<MpvEventKind>,
+            err_live_devices: Option<Vec<AudioDeviceInfo>>,
+            time_pos: Option<f64>,
+            mpv_duration: Option<f64>,
+            mpv_paused: Option<bool>,
+            paused_for_cache: bool,
+            playlist_pos: Option<u32>,
+            src_sr_mpv: Option<u32>,
+            src_fmt_mpv: Option<String>,
+            src_ch_mpv: Option<u16>,
+            codec_name: Option<String>,
+            out_sr_mpv: Option<u32>,
+            out_fmt_mpv: Option<String>,
+            out_ch_mpv: Option<u16>,
+            audio_bitrate_bps: Option<f64>,
+        },
+    }
+
+    let engine_snapshot = {
+        let guard = match shared.engine.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return PollTickOutcome {
+                    next_sleep: default_sleep,
+                    should_check_hotplug: true,
+                };
+            }
+        };
+        let Some(eng) = guard.as_ref() else {
+            let sleep = if mode == PollerMode::Paused {
+                Duration::from_millis(PAUSED_POLL_INTERVAL_MS)
+            } else {
+                default_sleep
+            };
+            return PollTickOutcome {
+                next_sleep: sleep,
+                should_check_hotplug: pending_hotplug_watch,
+            };
+        };
+
+        let events = eng.drain_events();
+        let mpv_paused = eng.get_property_bool("pause");
+
+        // Fast-path B check: when Paused with no external unpause and no lifecycle events,
+        // skip all heavy audio-format/time/bitrate FFI property reads (1 FFI read instead of 11).
+        let stay_paused_fast_path = mode == PollerMode::Paused
+            && mpv_paused != Some(false)
+            && !events
+                .iter()
+                .any(|ev| !matches!(ev, MpvEventKind::PropertyChange { .. }));
+
+        if stay_paused_fast_path {
+            EnginePollSnapshot::PausedSettled
+        } else {
+            let has_error_event = events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    MpvEventKind::EndFile {
+                        reason: MPV_END_FILE_REASON_ERROR,
+                        ..
+                    }
+                )
+            });
+            let err_live_devices = if has_error_event {
+                eng.list_audio_devices().ok()
+            } else {
+                None
+            };
+            let time_pos = eng.get_property_f64("time-pos");
+            let mpv_duration = eng.get_property_f64("duration");
+            let paused_for_cache = eng.get_property_bool("paused-for-cache").unwrap_or(false);
+            let playlist_pos = eng.get_property_u32("playlist-pos");
+            let src_sr_mpv = eng.get_property_u32("audio-params/samplerate");
+            let src_fmt_mpv = eng.get_property_string("audio-params/format");
+            let src_ch_mpv = eng.get_property_u16("audio-params/channel-count");
+            let codec_name = eng.get_property_string("audio-codec-name");
+            let out_sr_mpv = eng.get_property_u32("audio-out-params/samplerate");
+            let out_fmt_mpv = eng.get_property_string("audio-out-params/format");
+            let out_ch_mpv = eng.get_property_u16("audio-out-params/channel-count");
+            let audio_bitrate_bps = eng.get_property_f64("audio-bitrate");
+            EnginePollSnapshot::Full {
+                events,
+                err_live_devices,
+                time_pos,
+                mpv_duration,
+                mpv_paused,
+                paused_for_cache,
+                playlist_pos,
+                src_sr_mpv,
+                src_fmt_mpv,
+                src_ch_mpv,
+                codec_name,
+                out_sr_mpv,
+                out_fmt_mpv,
+                out_ch_mpv,
+                audio_bitrate_bps,
+            }
+        }
+    };
+
+    // Fast-path B: Paused (`has_loaded_source && file_loaded && !is_playing`).
+    if matches!(engine_snapshot, EnginePollSnapshot::PausedSettled) {
+        let (released_now, countdown_active, watch_now, snapshot_opt) = {
+            let mut st = match shared.state.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    return PollTickOutcome {
+                        next_sleep: Duration::from_millis(PAUSED_POLL_INTERVAL_MS),
+                        should_check_hotplug: true,
+                    };
+                }
+            };
+            if shared.state_gen.load(Ordering::SeqCst) != gen_before {
+                return PollTickOutcome {
+                    next_sleep: default_sleep,
+                    should_check_hotplug: true,
+                };
+            }
+            if st.loaded_source.is_none() {
+                st.file_loaded = false;
+                st.playback.is_playing = false;
+                *paused_countdown = None;
+                let watch = has_pending_hotplug_watch(&st);
+                let idle_sleep =
+                    compute_idle_or_paused_sleep(PollerMode::Idle, watch, false, None)
+                        .unwrap_or_else(|| Duration::from_millis(IDLE_POLL_INTERVAL_MS));
+                return PollTickOutcome {
+                    next_sleep: idle_sleep,
+                    should_check_hotplug: watch,
+                };
+            }
+
+            let mut paused_structural_changed = false;
+            if st.playback.pro_audio_active != pro_audio_active {
+                st.playback.pro_audio_active = pro_audio_active;
+                paused_structural_changed = true;
+            }
+
+            let released = if st.playback.idle_exclusive_released
+                || shared.idle_release.is_released()
+            {
+                false
+            } else if !st.playback.is_playing && st.loaded_source.is_some() {
+                notify_and_poll_idle_exclusive_release(shared, &mut st)
+            } else {
+                false
+            };
+
+            if released {
+                paused_structural_changed = true;
+            } else if refresh_signal_path(&mut st) {
+                paused_structural_changed = true;
+            }
+
+            let watch = has_pending_hotplug_watch(&st);
+            let active_countdown = !released
+                && release_exclusive_on_pause
+                && st.playback.wasapi_exclusive
+                && st.effective_wasapi_exclusive
+                && !st.playback.idle_exclusive_released
+                && !shared.idle_release.is_released();
+
+            let snap = if paused_structural_changed {
+                Some(snapshot_playback_for_update(shared, &st.playback))
+            } else {
+                None
+            };
+            (released, active_countdown, watch, snap)
+        };
+
+        if shared.state_gen.load(Ordering::SeqCst) != gen_before {
+            return PollTickOutcome {
+                next_sleep: default_sleep,
+                should_check_hotplug: true,
+            };
+        }
+
+        if released_now {
+            *paused_countdown = None;
+            suspend_exclusive_device_on_idle(shared, gen_before, snapshot_opt.as_ref());
+            *last_progress_emit = Instant::now();
+            let idle_sleep =
+                compute_idle_or_paused_sleep(PollerMode::Idle, watch_now, false, None)
+                    .unwrap_or_else(|| Duration::from_millis(IDLE_POLL_INTERVAL_MS));
+            return PollTickOutcome {
+                next_sleep: idle_sleep,
+                should_check_hotplug: watch_now,
+            };
+        }
+
+        if let Some(ref snapshot) = snapshot_opt {
+            emit_state(shared, snapshot);
+        }
+
+        let remaining = if countdown_active {
+            let started = match *paused_countdown {
+                Some((seq, inst)) if seq == load_seq_now => inst,
+                _ => {
+                    let now = Instant::now();
+                    *paused_countdown = Some((load_seq_now, now));
+                    now
+                }
+            };
+            let threshold = Duration::from_millis(shared.idle_release.threshold_ms());
+            Some(threshold.saturating_sub(started.elapsed()))
+        } else {
+            *paused_countdown = None;
+            None
+        };
+
+        let paused_sleep = compute_idle_or_paused_sleep(
+            PollerMode::Paused,
+            watch_now,
+            countdown_active,
+            remaining,
+        )
+        .unwrap_or_else(|| Duration::from_millis(PAUSED_POLL_INTERVAL_MS));
+
+        return PollTickOutcome {
+            next_sleep: paused_sleep,
+            should_check_hotplug: true,
+        };
+    }
+
+    *paused_countdown = None;
+    let EnginePollSnapshot::Full {
         events,
         err_live_devices,
         time_pos,
@@ -7966,65 +8583,17 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
         out_fmt_mpv,
         out_ch_mpv,
         audio_bitrate_bps,
-    ) = {
-        let guard = match shared.engine.lock() {
-            Ok(g) => g,
-            Err(_) => return default_sleep,
+    } = engine_snapshot
+    else {
+        return PollTickOutcome {
+            next_sleep: default_sleep,
+            should_check_hotplug: true,
         };
-        let Some(eng) = guard.as_ref() else {
-            return default_sleep;
-        };
-        let events = eng.drain_events();
-        let has_error_event = events.iter().any(|ev| {
-            matches!(
-                ev,
-                MpvEventKind::EndFile {
-                    reason: MPV_END_FILE_REASON_ERROR,
-                    ..
-                }
-            )
-        });
-        let err_live_devices = if has_error_event {
-            eng.list_audio_devices().ok()
-        } else {
-            None
-        };
-        let time_pos = eng.get_property_f64("time-pos");
-        let mpv_duration = eng.get_property_f64("duration");
-        let mpv_paused = eng.get_property_bool("pause");
-        let paused_for_cache = eng.get_property_bool("paused-for-cache").unwrap_or(false);
-        let playlist_pos = eng.get_property_u32("playlist-pos");
-        let src_sr_mpv = eng.get_property_u32("audio-params/samplerate");
-        let src_fmt_mpv = eng.get_property_string("audio-params/format");
-        let src_ch_mpv = eng.get_property_u16("audio-params/channel-count");
-        let codec_name = eng.get_property_string("audio-codec-name");
-        let out_sr_mpv = eng.get_property_u32("audio-out-params/samplerate");
-        let out_fmt_mpv = eng.get_property_string("audio-out-params/format");
-        let out_ch_mpv = eng.get_property_u16("audio-out-params/channel-count");
-        let audio_bitrate_bps = eng.get_property_f64("audio-bitrate");
-        (
-            events,
-            err_live_devices,
-            time_pos,
-            mpv_duration,
-            mpv_paused,
-            paused_for_cache,
-            playlist_pos,
-            src_sr_mpv,
-            src_fmt_mpv,
-            src_ch_mpv,
-            codec_name,
-            out_sr_mpv,
-            out_fmt_mpv,
-            out_ch_mpv,
-            audio_bitrate_bps,
-        )
     };
 
     let mut structural_changed = false;
     let mut progress_changed = false;
     let mut action = PostPollAction::None;
-    let pro_audio_active = shared.pro_audio_elevated.load(Ordering::Acquire);
 
     let (
         full_snapshot,
@@ -8033,10 +8602,17 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
         deferred_prefetch,
         wireless_lookahead_target,
         adaptive_sleep,
+        has_loaded_after,
+        watch_after,
     ) = {
         let mut st = match shared.state.lock() {
             Ok(g) => g,
-            Err(_) => return default_sleep,
+            Err(_) => {
+                return PollTickOutcome {
+                    next_sleep: default_sleep,
+                    should_check_hotplug: true,
+                };
+            }
         };
 
         if st.playback.pro_audio_active != pro_audio_active {
@@ -8047,7 +8623,10 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
         // Discard this engine snapshot if a control command (`stop`, `release_for_library_delete`,
         // `load_*`, `pause`, `resume`) mutated playback while we were outside the state lock.
         if shared.state_gen.load(Ordering::SeqCst) != gen_before {
-            return default_sleep;
+            return PollTickOutcome {
+                next_sleep: default_sleep,
+                should_check_hotplug: true,
+            };
         }
 
         // If no source is currently loaded (stopped / released), ignore late async mpv
@@ -8055,7 +8634,13 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
         if st.loaded_source.is_none() {
             st.file_loaded = false;
             st.playback.is_playing = false;
-            return default_sleep;
+            let watch = has_pending_hotplug_watch(&st);
+            let idle_sleep = compute_idle_or_paused_sleep(PollerMode::Idle, watch, false, None)
+                .unwrap_or_else(|| Duration::from_millis(IDLE_POLL_INTERVAL_MS));
+            return PollTickOutcome {
+                next_sleep: idle_sleep,
+                should_check_hotplug: watch,
+            };
         }
 
         // Detect seamless gapless transition inside libmpv's internal playlist (`loadfile <next> append`).
@@ -8449,6 +9034,7 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
                                 }
                                 ErrorRecoveryStep::Fail { message } => {
                                     shared.idle_release.notify_stopped_or_track_changed();
+                                    shared.needs_post_stop_drain.store(true, Ordering::Release);
                                     st.playback.is_playing = false;
                                     st.loaded_source = None;
                                     st.loaded_disk_source = None;
@@ -8819,60 +9405,7 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
             )
             && !eof_hit
         {
-            let now_ms = unix_now_ms();
-            if st.playback.is_audition {
-                if let Some(ref src) = st.loaded_source {
-                    shared.idle_release.notify_paused(
-                        now_ms,
-                        src,
-                        st.playback.position_secs,
-                        0.0,
-                        None,
-                    );
-                }
-            } else if let Some(ref cur) = st.playback.current_track {
-                let base_start = if is_sacd_iso_track(cur) {
-                    0.0
-                } else {
-                    cur.start_secs.max(0.0)
-                };
-                let src_path = if !cur.file_path.trim().is_empty() {
-                    cur.file_path.as_str()
-                } else {
-                    st.loaded_disk_source
-                        .as_deref()
-                        .or(st.loaded_source.as_deref())
-                        .unwrap_or("")
-                };
-                shared.idle_release.notify_paused(
-                    now_ms,
-                    src_path,
-                    st.playback.position_secs,
-                    base_start,
-                    cur.end_secs,
-                );
-            }
-
-            if let Some(bookmark) = shared.idle_release.poll_should_release(
-                now_ms,
-                st.playback.wasapi_exclusive && st.effective_wasapi_exclusive,
-                st.playback.is_playing,
-            ) {
-                st.loaded_source = None;
-                st.file_loaded = false;
-                st.pending_seek_on_load_secs = None;
-                st.gapless_appended_index = None;
-                st.gapless_target_playlist_pos = None;
-                st.playback.is_playing = false;
-                if bookmark.position_secs.is_finite() && bookmark.position_secs >= 0.0 {
-                    st.playback.position_secs = if st.playback.duration_secs > 0.0 {
-                        bookmark.position_secs.min(st.playback.duration_secs)
-                    } else {
-                        bookmark.position_secs
-                    };
-                }
-                st.playback.idle_exclusive_released = true;
-                refresh_signal_path(&mut st);
+            if notify_and_poll_idle_exclusive_release(shared, &mut st) {
                 structural_changed = true;
                 action = PostPollAction::ReleaseIdleExclusive;
             }
@@ -9110,6 +9643,8 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
         } else {
             None
         };
+        let has_loaded_now = st.loaded_source.is_some();
+        let watch_now = has_pending_hotplug_watch(&st);
         (
             snapshot_opt,
             progress_ev,
@@ -9117,11 +9652,16 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
             deferred_prefetch,
             wireless_lookahead_target,
             adaptive_sleep,
+            has_loaded_now,
+            watch_now,
         )
     };
 
     if shared.state_gen.load(Ordering::SeqCst) != gen_before {
-        return default_sleep;
+        return PollTickOutcome {
+            next_sleep: default_sleep,
+            should_check_hotplug: true,
+        };
     }
 
     if let Some(session) = periodic_session {
@@ -9209,38 +9749,28 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
                 let _ = eng.drain_events();
                 Ok(())
             });
+            shared.needs_post_stop_drain.store(true, Ordering::Release);
             if let Some(ref snapshot) = full_snapshot {
                 emit_state(shared, snapshot);
             }
             emit_progress(shared, &progress_event);
             *last_progress_emit = Instant::now();
             save_session_from_shared(shared);
-            return default_sleep;
+            return PollTickOutcome {
+                next_sleep: default_sleep,
+                should_check_hotplug: true,
+            };
         }
         PostPollAction::ReleaseIdleExclusive => {
-            info!(
-                "Pause-idle threshold reached; stopping mpv to release WASAPI Exclusive lock"
-            );
-            let should_emit = with_engine(shared, |eng| {
-                if !shared.idle_release.is_released()
-                    || shared.state_gen.load(Ordering::SeqCst) != gen_before
-                {
-                    return Ok(false);
-                }
-                let _ = eng.clear_appended_playlist();
-                let _ = eng.set_paused(true);
-                let _ = eng.stop();
-                let _ = eng.drain_events();
-                Ok(true)
-            })
-            .unwrap_or(true);
-            if should_emit {
-                if let Some(ref snapshot) = full_snapshot {
-                    emit_state(shared, snapshot);
-                }
-            }
+            suspend_exclusive_device_on_idle(shared, gen_before, full_snapshot.as_ref());
             *last_progress_emit = Instant::now();
-            return default_sleep;
+            let idle_sleep =
+                compute_idle_or_paused_sleep(PollerMode::Idle, watch_after, false, None)
+                    .unwrap_or_else(|| Duration::from_millis(IDLE_POLL_INTERVAL_MS));
+            return PollTickOutcome {
+                next_sleep: idle_sleep,
+                should_check_hotplug: watch_after,
+            };
         }
         PostPollAction::StopGracefully => {
             shared.load_seq.fetch_add(1, Ordering::SeqCst);
@@ -9262,7 +9792,12 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
             let stopped_snapshot = {
                 let mut st = match shared.state.lock() {
                     Ok(g) => g,
-                    Err(_) => return default_sleep,
+                    Err(_) => {
+                        return PollTickOutcome {
+                            next_sleep: default_sleep,
+                            should_check_hotplug: watch_after,
+                        };
+                    }
                 };
                 st.loaded_source = None;
                 st.loaded_disk_source = None;
@@ -9302,7 +9837,10 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
             emit_progress(shared, &make_progress_event(&stopped_snapshot));
             *last_progress_emit = Instant::now();
             save_session_from_shared(shared);
-            return default_sleep;
+            return PollTickOutcome {
+                next_sleep: default_sleep,
+                should_check_hotplug: watch_after,
+            };
         }
         PostPollAction::SeekTo(target_secs) => {
             debug!("Single-track loop seeking back to {:.3}s", target_secs);
@@ -9319,7 +9857,10 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
                 warn!("Auto-advance to index {} failed: {}", next_idx, err);
             }
             *last_progress_emit = Instant::now();
-            return default_sleep;
+            return PollTickOutcome {
+                next_sleep: default_sleep,
+                should_check_hotplug: true,
+            };
         }
         PostPollAction::LoadOnlineIndex(next_idx) => {
             debug!("Auto-advancing online queue to index {}", next_idx);
@@ -9327,7 +9868,10 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
                 warn!("Auto-advance online queue to index {} failed: {}", next_idx, err);
             }
             *last_progress_emit = Instant::now();
-            return default_sleep;
+            return PollTickOutcome {
+                next_sleep: default_sleep,
+                should_check_hotplug: true,
+            };
         }
         PostPollAction::RetryLoad {
             target_device,
@@ -9338,7 +9882,10 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
                 target_device, target_exclusive
             );
             retry_current_load_after_error(shared, &target_device, target_exclusive);
-            return default_sleep;
+            return PollTickOutcome {
+                next_sleep: default_sleep,
+                should_check_hotplug: true,
+            };
         }
         PostPollAction::RetryLanStream {
             target_device,
@@ -9361,7 +9908,10 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
                 backoff_ms,
                 resume_secs,
             );
-            return default_sleep;
+            return PollTickOutcome {
+                next_sleep: default_sleep,
+                should_check_hotplug: true,
+            };
         }
         PostPollAction::EmitError(msg) => {
             if let Some(ref snapshot) = full_snapshot {
@@ -9370,7 +9920,10 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
             emit_progress(shared, &progress_event);
             *last_progress_emit = Instant::now();
             emit_error(shared, &msg);
-            return default_sleep;
+            return PollTickOutcome {
+                next_sleep: default_sleep,
+                should_check_hotplug: watch_after,
+            };
         }
         PostPollAction::SeamlessCueAdvance {
             next_index,
@@ -9386,12 +9939,20 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
             let (updated, ids_opt) = {
                 let mut st = match shared.state.lock() {
                     Ok(g) => g,
-                    Err(_) => return default_sleep,
+                    Err(_) => {
+                        return PollTickOutcome {
+                            next_sleep: default_sleep,
+                            should_check_hotplug: true,
+                        };
+                    }
                 };
                 if shared.state_gen.load(Ordering::SeqCst) != gen_before
                     || st.loaded_source.is_none()
                 {
-                    return default_sleep;
+                    return PollTickOutcome {
+                        next_sleep: default_sleep,
+                        should_check_hotplug: true,
+                    };
                 }
                 let mut ids = None;
                 if let Some(next_track) = st.playback.queue.get(next_index).cloned() {
@@ -9468,7 +10029,20 @@ fn poll_tick(shared: &Arc<AudioShared>, last_progress_emit: &mut Instant) -> Dur
         }
     }
 
-    adaptive_sleep
+    if !has_loaded_after {
+        let idle_sleep =
+            compute_idle_or_paused_sleep(PollerMode::Idle, watch_after, false, None)
+                .unwrap_or_else(|| Duration::from_millis(IDLE_POLL_INTERVAL_MS));
+        PollTickOutcome {
+            next_sleep: idle_sleep,
+            should_check_hotplug: watch_after,
+        }
+    } else {
+        PollTickOutcome {
+            next_sleep: adaptive_sleep,
+            should_check_hotplug: true,
+        }
+    }
 }
 
 fn pick_shuffle_index(rng_state: &mut u64, len: usize, current: usize) -> usize {
@@ -10309,6 +10883,367 @@ mod mpv_stream_tests {
                 "clear_queue() must reset pending_restore_position_secs"
             );
             assert!(st.playback.queue.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_v170_poller_mode_classification_sleep_and_zero_spin_idle() {
+        // 1. Exhaustive classification across all 8 `(has_loaded_source, is_playing, file_loaded)` combinations.
+        assert_eq!(classify_poller_mode(false, false, false), PollerMode::Idle);
+        assert_eq!(classify_poller_mode(false, false, true), PollerMode::Idle);
+        assert_eq!(classify_poller_mode(false, true, false), PollerMode::Idle);
+        assert_eq!(classify_poller_mode(false, true, true), PollerMode::Idle);
+        assert_eq!(classify_poller_mode(true, false, true), PollerMode::Paused);
+        assert_eq!(
+            classify_poller_mode(true, false, false),
+            PollerMode::ActiveOrLoading
+        );
+        assert_eq!(
+            classify_poller_mode(true, true, false),
+            PollerMode::ActiveOrLoading
+        );
+        assert_eq!(
+            classify_poller_mode(true, true, true),
+            PollerMode::ActiveOrLoading
+        );
+
+        // Verify FFI property read budgets per mode.
+        assert_eq!(poller_mode_property_ffi_reads(PollerMode::Idle), 0);
+        assert_eq!(poller_mode_property_ffi_reads(PollerMode::Paused), 1);
+        assert_eq!(
+            poller_mode_property_ffi_reads(PollerMode::ActiveOrLoading),
+            11
+        );
+
+        // 2. Hotplug watch classification.
+        assert!(has_pending_hotplug_watch_fields(
+            true, "auto", "auto", false, false
+        ));
+        assert!(!has_pending_hotplug_watch_fields(
+            false, "auto", "auto", false, false
+        ));
+        assert!(!has_pending_hotplug_watch_fields(
+            false,
+            "wasapi/{dac}",
+            "wasapi/{dac}",
+            false,
+            false
+        ));
+        assert!(has_pending_hotplug_watch_fields(
+            false,
+            "wasapi/{dac}",
+            "auto",
+            false,
+            false
+        ));
+        assert!(has_pending_hotplug_watch_fields(
+            false,
+            "wasapi/{dac}",
+            "wasapi/{dac}",
+            true,
+            false
+        ));
+        assert!(has_pending_hotplug_watch_fields(
+            false,
+            "wasapi/{dac}",
+            "wasapi/{dac}",
+            false,
+            true
+        ));
+
+        // 3. Adaptive sleep intervals for Idle / Paused / ActiveOrLoading.
+        let idle_sleep =
+            compute_idle_or_paused_sleep(PollerMode::Idle, false, false, None).expect("idle sleep");
+        assert_eq!(idle_sleep, Duration::from_millis(4_000));
+
+        let idle_hotplug_sleep =
+            compute_idle_or_paused_sleep(PollerMode::Idle, true, false, None)
+                .expect("idle hotplug sleep");
+        assert_eq!(idle_hotplug_sleep, Duration::from_millis(2_000));
+
+        let paused_sleep = compute_idle_or_paused_sleep(PollerMode::Paused, false, false, None)
+            .expect("paused sleep");
+        assert_eq!(paused_sleep, Duration::from_millis(800));
+
+        // Crisp 3.0s WASAPI Exclusive release countdown clamping: min(800ms, remaining).
+        assert_eq!(
+            compute_idle_or_paused_sleep(
+                PollerMode::Paused,
+                false,
+                true,
+                Some(Duration::from_millis(2_400)),
+            ),
+            Some(Duration::from_millis(800))
+        );
+        assert_eq!(
+            compute_idle_or_paused_sleep(
+                PollerMode::Paused,
+                false,
+                true,
+                Some(Duration::from_millis(320)),
+            ),
+            Some(Duration::from_millis(320))
+        );
+        assert_eq!(
+            compute_idle_or_paused_sleep(PollerMode::Paused, false, true, Some(Duration::ZERO)),
+            Some(Duration::from_millis(PAUSED_RELEASE_MIN_SLEEP_MS))
+        );
+        assert_eq!(
+            compute_idle_or_paused_sleep(PollerMode::ActiveOrLoading, false, false, None),
+            None
+        );
+
+        // 4. Direct `poll_tick` integration test without requiring `libmpv-2.dll`.
+        let db = Database::new_in_memory().expect("in-memory db");
+        let svc = AudioService::new(db);
+        // Stop background poller thread cleanly so synchronous `poll_tick` calls are deterministic.
+        svc.shared.running.store(false, Ordering::SeqCst);
+        wake_poller(&svc.shared);
+        if let Ok(mut guard) = svc.poller.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
+
+        let mut last_emit = Instant::now();
+        let mut paused_countdown: Option<(u64, Instant)> = None;
+
+        // Idle without hotplug watch -> 4000ms sleep, hotplug skipped, post-stop drain runs at most once.
+        {
+            let mut st = svc.shared.state.lock().expect("state lock");
+            st.loaded_source = None;
+            st.auto_switch_usb_dac = false;
+            st.playback.audio_device = "auto".to_string();
+            st.playback.active_audio_device = "auto".to_string();
+            st.playback.standby_device_name = None;
+            st.playback.device_fallback_reason = None;
+        }
+        svc.shared
+            .needs_post_stop_drain
+            .store(true, Ordering::Release);
+        let tick1 = poll_tick(&svc.shared, &mut last_emit, &mut paused_countdown);
+        assert_eq!(tick1.next_sleep, Duration::from_millis(4_000));
+        assert!(!tick1.should_check_hotplug);
+        assert!(
+            !svc.shared.needs_post_stop_drain.load(Ordering::Acquire),
+            "first idle tick must clear needs_post_stop_drain"
+        );
+
+        let tick2 = poll_tick(&svc.shared, &mut last_emit, &mut paused_countdown);
+        assert_eq!(tick2.next_sleep, Duration::from_millis(4_000));
+        assert!(!tick2.should_check_hotplug);
+        assert!(!svc.shared.needs_post_stop_drain.load(Ordering::Acquire));
+
+        // Idle with pending hotplug watch (`auto_switch_usb_dac = true`) -> 2000ms sleep & hotplug enabled.
+        {
+            let mut st = svc.shared.state.lock().expect("state lock");
+            st.auto_switch_usb_dac = true;
+        }
+        let tick_watch = poll_tick(&svc.shared, &mut last_emit, &mut paused_countdown);
+        assert_eq!(tick_watch.next_sleep, Duration::from_millis(2_000));
+        assert!(tick_watch.should_check_hotplug);
+
+        // Idle with offline standby DAC -> 2000ms sleep & hotplug enabled.
+        {
+            let mut st = svc.shared.state.lock().expect("state lock");
+            st.auto_switch_usb_dac = false;
+            st.playback.audio_device = "wasapi/{fiio-k9}".to_string();
+            st.playback.active_audio_device = "auto".to_string();
+            st.playback.standby_device_name = Some("FiiO K9".to_string());
+        }
+        let tick_standby = poll_tick(&svc.shared, &mut last_emit, &mut paused_countdown);
+        assert_eq!(tick_standby.next_sleep, Duration::from_millis(2_000));
+        assert!(tick_standby.should_check_hotplug);
+    }
+
+    #[test]
+    fn test_v170_smtc_tray_dedup_and_album_cache_benchmark() {
+        struct DedupHarness {
+            album_cache: Option<(String, String)>,
+            last_fp: Option<SmtcTrayFingerprint>,
+            db_queries: usize,
+            smtc_updates: usize,
+        }
+
+        impl DedupHarness {
+            fn dispatch(
+                &mut self,
+                is_playing: bool,
+                album_id: &str,
+                title: &str,
+                artist: &str,
+                cover: Option<&str>,
+            ) {
+                let album_title = match smtc_album_cache_lookup(&self.album_cache, album_id) {
+                    Some(hit) => hit,
+                    None => {
+                        self.db_queries += 1;
+                        let fetched = format!("Album::{album_id}");
+                        self.album_cache = Some((album_id.to_string(), fetched.clone()));
+                        fetched
+                    }
+                };
+                let fp: SmtcTrayFingerprint = (
+                    is_playing,
+                    true,
+                    title.to_string(),
+                    artist.to_string(),
+                    album_title,
+                    cover.map(str::to_string),
+                );
+                if smtc_fingerprint_changed(&mut self.last_fp, &fp) {
+                    self.smtc_updates += 1;
+                }
+            }
+        }
+
+        let mut harness = DedupHarness {
+            album_cache: None,
+            last_fp: None,
+            db_queries: 0,
+            smtc_updates: 0,
+        };
+
+        // 100 consecutive volume / loop-mode / RAM-preload state updates on the same track.
+        for _ in 0..100 {
+            harness.dispatch(
+                true,
+                "alb-beethoven-9",
+                "Symphony No. 9",
+                "Berlin Philharmonic",
+                Some(r"E:\Music\cover.jpg"),
+            );
+        }
+        assert_eq!(
+            harness.db_queries, 1,
+            "100 consecutive non-metadata updates must execute exactly 1 DB album query"
+        );
+        assert_eq!(
+            harness.smtc_updates, 1,
+            "100 consecutive non-metadata updates must execute exactly 1 SMTC/Tray update"
+        );
+
+        let idle_sleep =
+            compute_idle_or_paused_sleep(PollerMode::Idle, false, false, None).expect("idle");
+        let paused_sleep =
+            compute_idle_or_paused_sleep(PollerMode::Paused, false, false, None).expect("paused");
+        eprintln!(
+            "[BENCH-V17-POLLER] idle_ffi_reads={} (before=11) paused_ffi_reads={} (before=11) idle_sleep_ms={} (before={}) paused_sleep_ms={} (before={}) 100x_updates_db_queries={} (before=100) 100x_updates_smtc_calls={} (before=100)",
+            poller_mode_property_ffi_reads(PollerMode::Idle),
+            poller_mode_property_ffi_reads(PollerMode::Paused),
+            idle_sleep.as_millis(),
+            gapless_cue::DEFAULT_POLL_INTERVAL_MS,
+            paused_sleep.as_millis(),
+            gapless_cue::DEFAULT_POLL_INTERVAL_MS,
+            harness.db_queries,
+            harness.smtc_updates,
+        );
+
+        // Play/pause toggle updates SMTC without any extra DB query (cache hit on same album_id).
+        harness.dispatch(
+            false,
+            "alb-beethoven-9",
+            "Symphony No. 9",
+            "Berlin Philharmonic",
+            Some(r"E:\Music\cover.jpg"),
+        );
+        assert_eq!(harness.db_queries, 1);
+        assert_eq!(harness.smtc_updates, 2);
+
+        // Cover change updates SMTC without any extra DB query.
+        harness.dispatch(
+            false,
+            "alb-beethoven-9",
+            "Symphony No. 9",
+            "Berlin Philharmonic",
+            Some(r"E:\Music\cover_hd.jpg"),
+        );
+        assert_eq!(harness.db_queries, 1);
+        assert_eq!(harness.smtc_updates, 3);
+
+        // Switching to a new album triggers 1 new DB query + 1 SMTC update.
+        harness.dispatch(
+            true,
+            "alb-mahler-5",
+            "Symphony No. 5",
+            "Vienna Philharmonic",
+            None,
+        );
+        assert_eq!(harness.db_queries, 2);
+        assert_eq!(harness.smtc_updates, 4);
+
+        // Virtual / empty album IDs never trigger SQLite lookups.
+        assert_eq!(
+            smtc_album_cache_lookup(&harness.album_cache, ""),
+            Some(String::new())
+        );
+        assert_eq!(
+            smtc_album_cache_lookup(&harness.album_cache, "ext::temp"),
+            Some(String::new())
+        );
+        assert_eq!(
+            smtc_album_cache_lookup(&harness.album_cache, "dap::usb::1"),
+            Some(String::new())
+        );
+        assert_eq!(
+            smtc_album_cache_lookup(&harness.album_cache, "optical::disc1"),
+            Some(String::new())
+        );
+
+        // End-to-end check on AudioService + SmtcController::noop().
+        let db = Database::new_in_memory().expect("in-memory db");
+        let svc = AudioService::new(db);
+        svc.attach_smtc(SmtcController::noop());
+        let mut pb = PlaybackState {
+            is_playing: true,
+            current_track: Some(LocalTrack {
+                id: "trk-1".to_string(),
+                album_id: "alb-dedup-1".to_string(),
+                title: "Adagio".to_string(),
+                artist: "Chamber Ensemble".to_string(),
+                cover_path: Some(r"E:\Music\adagio.jpg".to_string()),
+                ..Default::default()
+            }),
+            ..PlaybackState::default()
+        };
+        for vol in 0u8..100u8 {
+            pb.volume = vol;
+            pb.loop_mode = if vol % 2 == 0 {
+                "list".to_string()
+            } else {
+                "one".to_string()
+            };
+            pb.ram_preload_active = vol % 3 == 0;
+            sync_smtc_and_tray_from_state(&svc.shared, &pb);
+        }
+        {
+            let cached = svc
+                .shared
+                .cached_smtc_album_title
+                .lock()
+                .expect("album cache lock");
+            assert_eq!(
+                cached.as_ref().map(|(id, _)| id.as_str()),
+                Some("alb-dedup-1")
+            );
+        }
+        {
+            let fp = svc
+                .shared
+                .last_smtc_tray_fingerprint
+                .lock()
+                .expect("fp lock");
+            assert_eq!(
+                fp.as_ref(),
+                Some(&(
+                    true,
+                    true,
+                    "Adagio".to_string(),
+                    "Chamber Ensemble".to_string(),
+                    String::new(),
+                    Some(r"E:\Music\adagio.jpg".to_string()),
+                ))
+            );
         }
     }
 }

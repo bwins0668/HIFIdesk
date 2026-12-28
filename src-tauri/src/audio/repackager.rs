@@ -830,6 +830,11 @@ fn parse_dff_container(path: &Path) -> AppResult<DffContainerInfo> {
     if dsd_data_size == 0 || dsd_data_offset.saturating_add(dsd_data_size) > file_size {
         return Err(AppError::Parse("DFF DSD 音频数据区块为空或已截断".to_string()));
     }
+    if dsd_data_size % (channels as u64) != 0 {
+        return Err(AppError::Parse(format!(
+            "DFF DSD 音频数据长度（{dsd_data_size} 字节）未按 {channels} 声道整数对齐"
+        )));
+    }
 
     let valid_bytes_per_channel = dsd_data_size / (channels as u64);
     if valid_bytes_per_channel == 0 {
@@ -1517,6 +1522,18 @@ fn encode_flac_utf8_number(v: u64, out: &mut Vec<u8>) {
     }
 }
 
+const FLAC_RESIDUAL_MIN: i64 = -(i32::MAX as i64); // -2_147_483_647 (RFC 9639 §9.2.5 forbids -2^31)
+const FLAC_RESIDUAL_MAX: i64 = i32::MAX as i64; // 2_147_483_647
+const FLAC_MAX_FOLDED_RESIDUAL: u64 = 0xFFFF_FFFE;
+
+/// RFC 9639 §9.2.5 requires every coded FLAC residual to lie in `-2_147_483_647..=2_147_483_647`
+/// (must not equal `-2^31`, i.e. zigzag-folded value `<= 0xFFFF_FFFE`) so external decoders
+/// (`libFLAC`, FFmpeg, `libmpv`) never reject 32-bit PCM or 33-bit side-channel frames.
+#[inline]
+fn residual_fits_rfc9639(r: i64) -> bool {
+    (FLAC_RESIDUAL_MIN..=FLAC_RESIDUAL_MAX).contains(&r)
+}
+
 #[inline]
 fn zigzag_encode(r: i64) -> Option<u64> {
     if r >= 0 {
@@ -1569,6 +1586,9 @@ fn plan_single_rice_partition(
     let mut sum_folded = 0u128;
 
     for &r in slice {
+        if !residual_fits_rfc9639(r) {
+            return None;
+        }
         if r < min_r {
             min_r = r;
         }
@@ -1576,6 +1596,9 @@ fn plan_single_rice_partition(
             max_r = r;
         }
         let f = zigzag_encode(r)?;
+        if f > FLAC_MAX_FOLDED_RESIDUAL {
+            return None;
+        }
         if f > max_folded {
             max_folded = f;
         }
@@ -1603,16 +1626,22 @@ fn plan_single_rice_partition(
             (63 - mean.leading_zeros()).min(max_k)
         };
         let lo_k = k_min.max(k_est.saturating_sub(2));
-        let hi_k = (k_est + 2).min(max_k);
+        let hi_k = k_est.saturating_add(2).min(max_k);
 
         let mut eval_k = |k: u32| {
             let mut bits = param_bits as u64;
             let k_u64 = k as u64;
             for &r in slice {
+                if !residual_fits_rfc9639(r) {
+                    return;
+                }
                 let Some(f) = zigzag_encode(r) else {
                     return;
                 };
-                bits = bits.saturating_add((f >> k) + 1 + k_u64);
+                if f > FLAC_MAX_FOLDED_RESIDUAL {
+                    return;
+                }
+                bits = bits.saturating_add((f >> k).saturating_add(1).saturating_add(k_u64));
                 if let Some((_, cur_best)) = best {
                     if bits >= cur_best as u64 {
                         return;
@@ -1644,6 +1673,15 @@ fn plan_optimal_residuals(
     predictor_order: usize,
     max_budget_bits: usize,
 ) -> Option<ResidualPlan> {
+    if block_size > residuals.len()
+        || predictor_order > block_size
+        || residuals[predictor_order..block_size]
+            .iter()
+            .any(|&r| !residual_fits_rfc9639(r))
+    {
+        return None;
+    }
+
     let mut best_plan: Option<ResidualPlan> = None;
 
     for p_order in 0u32..=3u32 {
@@ -1833,13 +1871,20 @@ fn plan_subframe(samples: &[i64], subframe_bps: u16) -> PlannedSubframe {
         let mut overflow = false;
         match order {
             0 => {
-                res_buf[..n].copy_from_slice(&eff_samples);
+                for i in 0..n {
+                    let v = eff_samples[i];
+                    if !residual_fits_rfc9639(v) {
+                        overflow = true;
+                        break;
+                    }
+                    res_buf[i] = v;
+                }
             }
             1 => {
                 for i in 1..n {
                     match eff_samples[i].checked_sub(eff_samples[i - 1]) {
-                        Some(v) => res_buf[i] = v,
-                        None => {
+                        Some(v) if residual_fits_rfc9639(v) => res_buf[i] = v,
+                        _ => {
                             overflow = true;
                             break;
                         }
@@ -1849,11 +1894,11 @@ fn plan_subframe(samples: &[i64], subframe_bps: u16) -> PlannedSubframe {
             2 => {
                 for i in 2..n {
                     let pred = eff_samples[i - 1]
-                        .wrapping_mul(2)
-                        .wrapping_sub(eff_samples[i - 2]);
-                    match eff_samples[i].checked_sub(pred) {
-                        Some(v) => res_buf[i] = v,
-                        None => {
+                        .checked_mul(2)
+                        .and_then(|v| v.checked_sub(eff_samples[i - 2]));
+                    match pred.and_then(|p| eff_samples[i].checked_sub(p)) {
+                        Some(v) if residual_fits_rfc9639(v) => res_buf[i] = v,
+                        _ => {
                             overflow = true;
                             break;
                         }
@@ -1863,12 +1908,16 @@ fn plan_subframe(samples: &[i64], subframe_bps: u16) -> PlannedSubframe {
             3 => {
                 for i in 3..n {
                     let pred = eff_samples[i - 1]
-                        .wrapping_mul(3)
-                        .wrapping_sub(eff_samples[i - 2].wrapping_mul(3))
-                        .wrapping_add(eff_samples[i - 3]);
-                    match eff_samples[i].checked_sub(pred) {
-                        Some(v) => res_buf[i] = v,
-                        None => {
+                        .checked_mul(3)
+                        .and_then(|v| {
+                            eff_samples[i - 2]
+                                .checked_mul(3)
+                                .and_then(|t| v.checked_sub(t))
+                        })
+                        .and_then(|v| v.checked_add(eff_samples[i - 3]));
+                    match pred.and_then(|p| eff_samples[i].checked_sub(p)) {
+                        Some(v) if residual_fits_rfc9639(v) => res_buf[i] = v,
+                        _ => {
                             overflow = true;
                             break;
                         }
@@ -1878,13 +1927,21 @@ fn plan_subframe(samples: &[i64], subframe_bps: u16) -> PlannedSubframe {
             4 => {
                 for i in 4..n {
                     let pred = eff_samples[i - 1]
-                        .wrapping_mul(4)
-                        .wrapping_sub(eff_samples[i - 2].wrapping_mul(6))
-                        .wrapping_add(eff_samples[i - 3].wrapping_mul(4))
-                        .wrapping_sub(eff_samples[i - 4]);
-                    match eff_samples[i].checked_sub(pred) {
-                        Some(v) => res_buf[i] = v,
-                        None => {
+                        .checked_mul(4)
+                        .and_then(|v| {
+                            eff_samples[i - 2]
+                                .checked_mul(6)
+                                .and_then(|t| v.checked_sub(t))
+                        })
+                        .and_then(|v| {
+                            eff_samples[i - 3]
+                                .checked_mul(4)
+                                .and_then(|t| v.checked_add(t))
+                        })
+                        .and_then(|v| v.checked_sub(eff_samples[i - 4]));
+                    match pred.and_then(|p| eff_samples[i].checked_sub(p)) {
+                        Some(v) if residual_fits_rfc9639(v) => res_buf[i] = v,
+                        _ => {
                             overflow = true;
                             break;
                         }
@@ -1991,17 +2048,33 @@ fn plan_subframe(samples: &[i64], subframe_bps: u16) -> PlannedSubframe {
                     continue;
                 }
 
-                // Compute exact quantized LPC residuals & verify lossless reconstruction round-trip.
+                // Compute exact quantized LPC residuals, verify lossless reconstruction round-trip,
+                // and enforce RFC 9639 §9.2.5 signed 32-bit residual bounds.
                 let mut exact_ok = true;
                 for i in m..n {
                     let mut sum: i64 = 0;
                     for (j, &c) in coeffs[..m].iter().enumerate() {
-                        sum = sum.wrapping_add(c.wrapping_mul(eff_samples[i - 1 - j]));
+                        let Some(prod) = c.checked_mul(eff_samples[i - 1 - j]) else {
+                            exact_ok = false;
+                            break;
+                        };
+                        let Some(next_sum) = sum.checked_add(prod) else {
+                            exact_ok = false;
+                            break;
+                        };
+                        sum = next_sum;
+                    }
+                    if !exact_ok {
+                        break;
                     }
                     let pred = sum >> qlp_shift;
-                    let residual = eff_samples[i].wrapping_sub(pred);
-                    if residual.wrapping_add(pred) != eff_samples[i]
-                        || zigzag_encode(residual).is_none()
+                    let Some(residual) = eff_samples[i].checked_sub(pred) else {
+                        exact_ok = false;
+                        break;
+                    };
+                    if !residual_fits_rfc9639(residual)
+                        || residual.checked_add(pred) != Some(eff_samples[i])
+                        || zigzag_encode(residual).map_or(true, |f| f > FLAC_MAX_FOLDED_RESIDUAL)
                     {
                         exact_ok = false;
                         break;
@@ -3051,6 +3124,23 @@ where
 // Public Album Repackage Executor
 // ============================================================================
 
+fn rescan_album_folder_after_repackage(db: &Database, folder_path: &str, converted_count: u32) {
+    if converted_count == 0 || folder_path.trim().is_empty() {
+        return;
+    }
+    let folder = Path::new(folder_path);
+    if folder.is_dir() {
+        let scanner = LibraryService::new(db.clone());
+        if let Err(err) = scanner.scan_album_folder(folder) {
+            warn!(
+                "Post-repackage incremental scan skipped for '{}': {}",
+                folder.display(),
+                err
+            );
+        }
+    }
+}
+
 /// Execute bit-exact lossless container repackaging (`dffToDsf`, `wavToFlac`, `flacToWav`)
 /// for an album's eligible standalone tracks, performing mandatory post-write readback hash
 /// verification before every atomic `.part` -> final rename and refreshing the SQLite library.
@@ -3274,6 +3364,8 @@ where
                 break;
             }
             Err(err) => {
+                // Ensure SQLite reflects any tracks already converted/replaced before surfacing error.
+                rescan_album_folder_after_repackage(db, &album.folder_path, converted_count);
                 on_progress(RepackageProgressEvent {
                     running: false,
                     album_id: album.id.clone(),
@@ -3292,19 +3384,7 @@ where
     }
 
     // Incrementally re-scan the album folder so SQLite immediately reflects new/replaced files.
-    if converted_count > 0 && !album.folder_path.trim().is_empty() {
-        let folder = Path::new(&album.folder_path);
-        if folder.is_dir() {
-            let scanner = LibraryService::new(db.clone());
-            if let Err(err) = scanner.scan_album_folder(folder) {
-                warn!(
-                    "Post-repackage incremental scan skipped for '{}': {}",
-                    folder.display(),
-                    err
-                );
-            }
-        }
-    }
+    rescan_album_folder_after_repackage(db, &album.folder_path, converted_count);
 
     on_progress(RepackageProgressEvent {
         running: false,
@@ -3928,5 +4008,547 @@ mod tests {
         assert_eq!(purity.format, "WAV");
         assert_eq!(purity.container_bit_depth, 24);
         assert_eq!(purity.effective_bit_depth, 24);
+    }
+
+    struct TestFlacBitInspector<'a> {
+        data: &'a [u8],
+        bit_pos: usize,
+    }
+
+    impl<'a> TestFlacBitInspector<'a> {
+        fn new(data: &'a [u8], byte_offset: usize) -> Self {
+            Self {
+                data,
+                bit_pos: byte_offset * 8,
+            }
+        }
+
+        fn remaining_bits(&self) -> usize {
+            (self.data.len() * 8).saturating_sub(self.bit_pos)
+        }
+
+        fn read_bits(&mut self, n: u32) -> u64 {
+            let mut val = 0u64;
+            for _ in 0..n {
+                let byte = self.data[self.bit_pos / 8];
+                let bit = (byte >> (7 - (self.bit_pos % 8))) & 1;
+                val = (val << 1) | (bit as u64);
+                self.bit_pos += 1;
+            }
+            val
+        }
+
+        fn read_signed_bits(&mut self, n: u32) -> i64 {
+            if n == 0 {
+                return 0;
+            }
+            let raw = self.read_bits(n);
+            if n >= 64 {
+                return raw as i64;
+            }
+            let shift = 64 - n;
+            ((raw << shift) as i64) >> shift
+        }
+
+        fn read_unary_zeros(&mut self) -> u64 {
+            let mut zeros = 0u64;
+            while self.read_bits(1) == 0 {
+                zeros += 1;
+            }
+            zeros
+        }
+
+        fn align_byte(&mut self) {
+            let rem = self.bit_pos % 8;
+            if rem != 0 {
+                let pad = self.read_bits((8 - rem) as u32);
+                assert_eq!(pad, 0, "FLAC frame tail alignment bits must be zero");
+            }
+        }
+    }
+
+    fn assert_flac_file_has_zero_out_of_i32_residuals(flac_bytes: &[u8]) -> usize {
+        assert_eq!(&flac_bytes[0..4], b"fLaC");
+        let mut pos = 4usize;
+        let mut stream_bps: u32 = 0;
+        loop {
+            let hdr = flac_bytes[pos];
+            let is_last = (hdr & 0x80) != 0;
+            let block_type = hdr & 0x7F;
+            let len = ((flac_bytes[pos + 1] as usize) << 16)
+                | ((flac_bytes[pos + 2] as usize) << 8)
+                | (flac_bytes[pos + 3] as usize);
+            pos += 4;
+            if block_type == 0 && len == 34 {
+                let packed = u64::from_be_bytes(
+                    flac_bytes[pos + 10..pos + 18].try_into().unwrap(),
+                );
+                stream_bps = (((packed >> 36) & 0x1F) as u32) + 1;
+            }
+            pos += len;
+            if is_last {
+                break;
+            }
+        }
+        assert!(stream_bps > 0, "STREAMINFO must declare valid bit depth");
+
+        let mut br = TestFlacBitInspector::new(flac_bytes, pos);
+        let mut frame_count = 0usize;
+
+        while br.remaining_bits() > 0 {
+            let b0 = br.read_bits(8) as u8;
+            let b1 = br.read_bits(8) as u8;
+            assert_eq!(b0, 0xFF, "FLAC sync byte 0");
+            assert_eq!(b1 & 0xFE, 0xF8, "FLAC sync byte 1");
+
+            let b2 = br.read_bits(8) as u8;
+            let bs_code = b2 >> 4;
+            let sr_code = b2 & 0x0F;
+
+            let b3 = br.read_bits(8) as u8;
+            let ch_assign = b3 >> 4;
+            let ss_code = (b3 >> 1) & 0x07;
+
+            let first = br.read_bits(8) as u8;
+            let extra_utf8 = if first < 0x80 {
+                0
+            } else if (first & 0xE0) == 0xC0 {
+                1
+            } else if (first & 0xF0) == 0xE0 {
+                2
+            } else if (first & 0xF8) == 0xF0 {
+                3
+            } else if (first & 0xFC) == 0xF8 {
+                4
+            } else if (first & 0xFE) == 0xFC {
+                5
+            } else {
+                6
+            };
+            for _ in 0..extra_utf8 {
+                let _ = br.read_bits(8);
+            }
+
+            let block_size: usize = match bs_code {
+                1 => 192,
+                2..=5 => 576usize << (bs_code - 2),
+                6 => (br.read_bits(8) as usize) + 1,
+                7 => (br.read_bits(16) as usize) + 1,
+                8..=15 => 256usize << (bs_code - 8),
+                _ => panic!("unexpected FLAC bs_code {bs_code}"),
+            };
+            match sr_code {
+                12 => {
+                    let _ = br.read_bits(8);
+                }
+                13 | 14 => {
+                    let _ = br.read_bits(16);
+                }
+                _ => {}
+            }
+            let _crc8 = br.read_bits(8);
+
+            let channels: usize = if ch_assign <= 7 {
+                (ch_assign as usize) + 1
+            } else {
+                2
+            };
+            let frame_bps: u32 = match ss_code {
+                0 => stream_bps,
+                1 => 8,
+                2 => 12,
+                4 => 16,
+                5 => 20,
+                6 => 24,
+                7 => 32,
+                _ => panic!("unexpected FLAC ss_code {ss_code}"),
+            };
+
+            for ch in 0..channels {
+                let subframe_bps = match (ch_assign, ch) {
+                    (8, 1) | (9, 0) | (10, 1) => frame_bps + 1,
+                    _ => frame_bps,
+                };
+                assert_eq!(br.read_bits(1), 0, "subframe pad bit must be 0");
+                let sf_type = br.read_bits(6) as u8;
+                let has_wasted = br.read_bits(1) != 0;
+                let wasted = if has_wasted {
+                    (br.read_unary_zeros() as u32) + 1
+                } else {
+                    0
+                };
+                let eff_bps = subframe_bps - wasted;
+
+                match sf_type {
+                    0 => {
+                        let _ = br.read_signed_bits(eff_bps);
+                    }
+                    1 => {
+                        for _ in 0..block_size {
+                            let _ = br.read_signed_bits(eff_bps);
+                        }
+                    }
+                    8..=12 | 32..=63 => {
+                        let order = if sf_type <= 12 {
+                            (sf_type - 8) as usize
+                        } else {
+                            (sf_type - 31) as usize
+                        };
+                        for _ in 0..order {
+                            let _ = br.read_signed_bits(eff_bps);
+                        }
+                        if sf_type >= 32 {
+                            let qlp_prec = (br.read_bits(4) as u32) + 1;
+                            let _qlp_shift = br.read_signed_bits(5);
+                            for _ in 0..order {
+                                let _ = br.read_signed_bits(qlp_prec);
+                            }
+                        }
+
+                        let coding_method = br.read_bits(2) as u8;
+                        let (param_bits, escape_code): (u32, u64) = match coding_method {
+                            0 => (4, 15),
+                            1 => (5, 31),
+                            other => panic!("unexpected coding_method {other}"),
+                        };
+                        let partition_order = br.read_bits(4) as u32;
+                        let num_parts = 1usize << partition_order;
+                        let part_samples = block_size / num_parts;
+                        for p in 0..num_parts {
+                            let count = if p == 0 {
+                                part_samples - order
+                            } else {
+                                part_samples
+                            };
+                            let param = br.read_bits(param_bits);
+                            if param == escape_code {
+                                let esc_bps = br.read_bits(5) as u32;
+                                if esc_bps > 0 {
+                                    for _ in 0..count {
+                                        let r = br.read_signed_bits(esc_bps);
+                                        assert!(
+                                            residual_fits_rfc9639(r),
+                                            "escaped residual {r} exceeds RFC 9639 §9.2.5 range"
+                                        );
+                                    }
+                                }
+                            } else {
+                                let k = param as u32;
+                                for _ in 0..count {
+                                    let q = br.read_unary_zeros();
+                                    let rem = if k == 0 { 0 } else { br.read_bits(k) };
+                                    let folded = q
+                                        .checked_shl(k)
+                                        .expect("rice folded shift overflow")
+                                        | rem;
+                                    assert!(
+                                        folded <= FLAC_MAX_FOLDED_RESIDUAL,
+                                        "folded Rice residual 0x{folded:X} exceeds RFC 9639 §9.2.5 bound 0xFFFFFFFE"
+                                    );
+                                    let r = ((folded >> 1) as i64) ^ -((folded & 1) as i64);
+                                    assert!(
+                                        residual_fits_rfc9639(r),
+                                        "Rice residual {r} exceeds RFC 9639 §9.2.5 range"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    other => panic!("unexpected FLAC subframe type {other}"),
+                }
+            }
+
+            br.align_byte();
+            let _crc16 = br.read_bits(16);
+            frame_count += 1;
+        }
+
+        assert_eq!(br.bit_pos, flac_bytes.len() * 8);
+        frame_count
+    }
+
+    #[test]
+    fn wav_to_flac_32bit_full_scale_alternating_stereo_guards_i32_residuals_and_roundtrips() {
+        // 1. Direct unit checks on RFC 9639 §9.2.5 exact residual bounds (-2^31 + 1 ..= 2^31 - 1).
+        assert!(residual_fits_rfc9639(-(i32::MAX as i64)));
+        assert!(residual_fits_rfc9639(i32::MAX as i64));
+        assert!(
+            !residual_fits_rfc9639(i32::MIN as i64),
+            "RFC 9639 §9.2.5 forbids -2^31 (-2_147_483_648) as a coded residual"
+        );
+        assert!(!residual_fits_rfc9639((i32::MAX as i64) + 1));
+
+        let out_of_range = [0i64, (i32::MAX as i64) + 1, 0, 0];
+        assert!(plan_optimal_residuals(&out_of_range, 4, 0, usize::MAX).is_none());
+        let forbidden_i32_min = [i32::MIN as i64, 0, 0, 0, 0, 0, 0, 0];
+        assert!(plan_single_rice_partition(&forbidden_i32_min, 5, 30).is_none());
+        let valid_min_residual = [-(i32::MAX as i64), 0, 0, 0, 0, 0, 0, 0];
+        assert!(plan_single_rice_partition(&valid_min_residual, 5, 30).is_some());
+
+        // An unpredictable 33-bit full-scale side channel must reject overflowing Fixed/LPC
+        // predictors and fall back cleanly to Verbatim (never emitting >32-bit residuals).
+        let mut lfsr: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut side_33_unpredictable = Vec::with_capacity(256);
+        for _ in 0..256 {
+            lfsr ^= lfsr << 13;
+            lfsr ^= lfsr >> 7;
+            lfsr ^= lfsr << 17;
+            let sample = if (lfsr & 1) == 0 {
+                (i32::MAX as i64) - (i32::MIN as i64)
+            } else {
+                (i32::MIN as i64) - (i32::MAX as i64)
+            };
+            side_33_unpredictable.push(sample);
+        }
+        let planned_side = plan_subframe(&side_33_unpredictable, 33);
+        match &planned_side.kind {
+            ChosenSubframeKind::Verbatim | ChosenSubframeKind::Constant(_) => {}
+            ChosenSubframeKind::Fixed { order, residuals, .. }
+            | ChosenSubframeKind::Lpc { order, residuals, .. } => {
+                for &r in &residuals[*order..] {
+                    assert!(residual_fits_rfc9639(r));
+                }
+            }
+        }
+        assert!(
+            matches!(planned_side.kind, ChosenSubframeKind::Verbatim),
+            "unpredictable full-scale 33-bit side channel must fall back cleanly to Verbatim"
+        );
+
+        // 2. End-to-end 32-bit full-scale alternating stereo WAV -> FLAC roundtrip (5000 frames:
+        //    first 4096 frames pure alternating [i32::MAX, i32::MIN] L/R; remaining 904 frames
+        //    pseudorandom full-scale extremes so BOTH Fixed/LPC guards and Verbatim fallback run).
+        let dir = tempdir().unwrap();
+        let db = Database::new_in_memory().unwrap();
+        let total_frames = 5_000usize;
+        let mut pcm32 = Vec::with_capacity(total_frames * 8);
+        let mut prng: u64 = 0xD1B5_4A32_D192_ED03;
+        for i in 0..total_frames {
+            let (l, r): (i32, i32) = if i < 4096 {
+                if i % 2 == 0 {
+                    (i32::MAX, i32::MIN)
+                } else {
+                    (i32::MIN, i32::MAX)
+                }
+            } else {
+                prng = prng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let l_val = if (prng >> 63) == 0 { i32::MAX } else { i32::MIN };
+                prng = prng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let r_val = if (prng >> 63) == 0 { i32::MIN } else { i32::MAX };
+                (l_val, r_val)
+            };
+            pcm32.extend_from_slice(&l.to_le_bytes());
+            pcm32.extend_from_slice(&r.to_le_bytes());
+        }
+
+        let wav32_path = dir.path().join("01 - FullScale32.wav");
+        write_test_wav(&wav32_path, 48_000, 2, 32, false, &pcm32);
+
+        let track = LocalTrack {
+            id: "trk-wav-32".to_string(),
+            album_id: "alb-wav-32".to_string(),
+            disc_no: 1,
+            track_no: 1,
+            title: "Full Scale 32-bit".to_string(),
+            artist: "RFC Tester".to_string(),
+            file_path: wav32_path.to_string_lossy().into_owned(),
+            cue_path: None,
+            start_secs: 0.0,
+            end_secs: None,
+            duration_secs: (total_frames as f64) / 48_000.0,
+            format: "WAV".to_string(),
+            sample_rate: 48_000,
+            bit_depth: 32,
+            channels: 2,
+            bitrate_kbps: 3072,
+            is_favorite: false,
+            cover_path: None,
+            ..Default::default()
+        };
+        seed_album_and_tracks(
+            &db,
+            "alb-wav-32",
+            "32-bit PCM Test",
+            "RFC Tester",
+            dir.path(),
+            None,
+            vec![track],
+        );
+
+        let control = RepackageControl::new();
+        let res = execute_album_repackage(
+            &db,
+            RepackageExecuteRequest {
+                album_id: "alb-wav-32".to_string(),
+                mode: "wavToFlac".to_string(),
+                track_ids: None,
+                replace_source: false,
+            },
+            &control,
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(res.converted_count, 1);
+        let outcome = &res.outcomes[0];
+        assert_eq!(outcome.source_hash, outcome.verified_output_hash);
+
+        let flac_path = Path::new(&outcome.output_path);
+        let flac_bytes = fs::read(flac_path).unwrap();
+        let inspected_frames = assert_flac_file_has_zero_out_of_i32_residuals(&flac_bytes);
+        assert_eq!(inspected_frames, 2);
+
+        let mut decoded = Vec::new();
+        let (spec, decoded_frames) = stream_lossless_pcm_le_range(flac_path, 0, None, |chunk| {
+            decoded.extend_from_slice(chunk);
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(spec.bits_per_sample, 32);
+        assert_eq!(decoded_frames, total_frames as u64);
+        assert_eq!(decoded, pcm32);
+    }
+
+    #[test]
+    fn parse_dff_container_rejects_unaligned_channel_data_size() {
+        let dir = tempdir().unwrap();
+
+        // 2-channel stereo DFF with 101 DSD bytes (101 % 2 != 0) must be rejected with AppError::Parse.
+        let unaligned_stereo = dir.path().join("unaligned_stereo.dff");
+        write_test_dff(&unaligned_stereo, 2_822_400, 2, b"DSD ", &[0x55u8; 101]);
+        let stereo_err = parse_dff_container(&unaligned_stereo).unwrap_err();
+        assert!(
+            matches!(stereo_err, AppError::Parse(_)),
+            "expected AppError::Parse for unaligned stereo DFF, got: {stereo_err:?}"
+        );
+
+        // 6-channel 5.1 DFF with 100 DSD bytes (100 % 6 != 0) must also be rejected.
+        let unaligned_multi = dir.path().join("unaligned_6ch.dff");
+        write_test_dff(&unaligned_multi, 2_822_400, 6, b"DSD ", &[0xAAu8; 100]);
+        let multi_err = parse_dff_container(&unaligned_multi).unwrap_err();
+        assert!(
+            matches!(multi_err, AppError::Parse(_)),
+            "expected AppError::Parse for unaligned 6-ch DFF, got: {multi_err:?}"
+        );
+    }
+
+    #[test]
+    fn execute_album_repackage_rescans_db_when_batch_fails_after_partial_replacement() {
+        let dir = tempdir().unwrap();
+        let db = Database::new_in_memory().unwrap();
+
+        // Track 1: valid 16-bit PCM WAV that converts & replaces source on disk.
+        let frames = 2_048usize;
+        let mut pcm16 = Vec::with_capacity(frames * 4);
+        for i in 0..frames {
+            let s = ((i as i32 * 31) % 20_000 - 10_000) as i16;
+            pcm16.extend_from_slice(&s.to_le_bytes());
+            pcm16.extend_from_slice(&(-s).to_le_bytes());
+        }
+        let wav1_path = dir.path().join("01 - ValidTrack.wav");
+        write_test_wav(&wav1_path, 44_100, 2, 16, false, &pcm16);
+
+        // Track 2: 32-bit IEEE float WAV that causes repackage_wav_to_flac to return Err.
+        let float_pcm: Vec<u8> = [0.25f32, -0.25f32]
+            .iter()
+            .cycle()
+            .take(256)
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let wav2_path = dir.path().join("02 - FloatFail.wav");
+        write_test_wav(&wav2_path, 44_100, 2, 32, true, &float_pcm);
+
+        let tracks = vec![
+            LocalTrack {
+                id: "trk-part-1".to_string(),
+                album_id: "alb-partial-rescan".to_string(),
+                disc_no: 1,
+                track_no: 1,
+                title: "ValidTrack".to_string(),
+                artist: "Rescan Artist".to_string(),
+                file_path: wav1_path.to_string_lossy().into_owned(),
+                cue_path: None,
+                start_secs: 0.0,
+                end_secs: None,
+                duration_secs: (frames as f64) / 44_100.0,
+                format: "WAV".to_string(),
+                sample_rate: 44_100,
+                bit_depth: 16,
+                channels: 2,
+                bitrate_kbps: 1411,
+                is_favorite: false,
+                cover_path: None,
+                ..Default::default()
+            },
+            LocalTrack {
+                id: "trk-part-2".to_string(),
+                album_id: "alb-partial-rescan".to_string(),
+                disc_no: 1,
+                track_no: 2,
+                title: "FloatFail".to_string(),
+                artist: "Rescan Artist".to_string(),
+                file_path: wav2_path.to_string_lossy().into_owned(),
+                cue_path: None,
+                start_secs: 0.0,
+                end_secs: None,
+                duration_secs: 0.01,
+                format: "WAV".to_string(),
+                sample_rate: 44_100,
+                bit_depth: 32,
+                channels: 2,
+                bitrate_kbps: 2822,
+                is_favorite: false,
+                cover_path: None,
+                ..Default::default()
+            },
+        ];
+        seed_album_and_tracks(
+            &db,
+            "alb-partial-rescan",
+            "Partial Failure Album",
+            "Rescan Artist",
+            dir.path(),
+            None,
+            tracks,
+        );
+
+        let control = RepackageControl::new();
+        let err = execute_album_repackage(
+            &db,
+            RepackageExecuteRequest {
+                album_id: "alb-partial-rescan".to_string(),
+                mode: "wavToFlac".to_string(),
+                track_ids: None,
+                replace_source: true,
+            },
+            &control,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains(FLOAT_WAV_REJECT_MSG));
+
+        let flac1_path = dir.path().join("01 - ValidTrack.flac");
+        assert!(flac1_path.is_file(), "track 1 FLAC output must exist");
+        assert!(
+            !wav1_path.exists(),
+            "track 1 source WAV must have been replaced"
+        );
+
+        // SQLite must have been rescanned immediately so it points to the new FLAC, not deleted WAV.
+        let db_tracks = db.get_album_tracks("alb-partial-rescan").unwrap();
+        assert!(
+            db_tracks.iter().any(|t| {
+                Path::new(&t.file_path).file_name()
+                    == Some(std::ffi::OsStr::new("01 - ValidTrack.flac"))
+            }),
+            "SQLite must reflect replaced track 1 FLAC after mid-batch failure"
+        );
+        assert!(
+            !db_tracks.iter().any(|t| {
+                Path::new(&t.file_path).file_name()
+                    == Some(std::ffi::OsStr::new("01 - ValidTrack.wav"))
+            }),
+            "SQLite must not retain stale path to deleted track 1 WAV"
+        );
     }
 }

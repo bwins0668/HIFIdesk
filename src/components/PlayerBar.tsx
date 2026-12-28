@@ -259,6 +259,8 @@ const SleepTimerPopover: React.FC<SleepTimerPopoverProps> = ({
           s.cueSplitModalOpen ||
           s.editionDiffModalOpen ||
           s.purityModalOpen ||
+          s.repackageModalOpen ||
+          s.tagFilenameModalOpen ||
           s.batchPurityModalOpen ||
           s.duplicateEditionsModalOpen ||
           s.coverRematchModalOpen ||
@@ -395,6 +397,30 @@ const SleepTimerPopover: React.FC<SleepTimerPopoverProps> = ({
   );
 };
 
+const StaticWaveformTrack = React.memo(function StaticWaveformTrack({
+  bars,
+  barClassName,
+}: {
+  bars: number[];
+  barClassName: string;
+}) {
+  return (
+    <div className="relative w-full h-full flex items-center justify-between">
+      {bars.map((peak, idx) => {
+        const heightPx = Math.round((2 + peak * 8) * 10) / 10;
+        return (
+          <span
+            key={idx}
+            className={`w-[2px] shrink-0 rounded-full ${barClassName}`}
+            style={{ height: `${heightPx}px` }}
+          />
+        );
+      })}
+    </div>
+  );
+});
+StaticWaveformTrack.displayName = 'StaticWaveformTrack';
+
 interface PlaybackSeekSectionProps {
   hasTrack: boolean;
   trackKey: string;
@@ -472,6 +498,9 @@ const PlaybackSeekSection = React.memo<PlaybackSeekSectionProps>(
       : clampedLivePos;
     const progressPct =
       duration > 0 ? Math.min(100, Math.max(0, (displayedPos / duration) * 100)) : 0;
+    const clampedPct = Number.isFinite(progressPct)
+      ? Math.min(100, Math.max(0, progressPct))
+      : 0;
 
     const activeTrackId = !isAudition ? currentTrack?.id ?? null : null;
     const showAbLoopOverlay = Boolean(
@@ -565,32 +594,29 @@ const PlaybackSeekSection = React.memo<PlaybackSeekSectionProps>(
           }`}
         >
           {waveformBars ? (
-            <div className="relative w-full h-[11px] px-0.5 flex items-center">
+            <div
+              data-waveform-dual-layer="true"
+              className="relative w-full h-[11px] px-0.5 flex items-center"
+            >
               <div className="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 h-[1px] bg-white/[0.06]">
                 <div
                   className="h-full bg-[#D4A853]/75 relative"
-                  style={{ width: `${progressPct}%` }}
+                  style={{ width: `${clampedPct}%` }}
                 >
                   {duration > 0 && (
                     <span className="absolute right-0 top-1/2 -translate-y-1/2 translate-x-1/2 w-2 h-2 rounded-full bg-[#DFB968] opacity-0 group-hover:opacity-100 transition-opacity" />
                   )}
                 </div>
               </div>
-              <div className="relative w-full h-full flex items-center justify-between">
-                {waveformBars.map((peak, idx) => {
-                  const barPct = ((idx + 0.5) / waveformBars.length) * 100;
-                  const isPlayed = progressPct > 0 && barPct <= progressPct;
-                  const heightPx = Math.round((2 + peak * 8) * 10) / 10;
-                  return (
-                    <span
-                      key={idx}
-                      className={`w-[2px] shrink-0 rounded-full transition-colors duration-150 ${
-                        isPlayed ? 'bg-[#D4A853]' : 'bg-white/[0.13]'
-                      }`}
-                      style={{ height: `${heightPx}px` }}
-                    />
-                  );
-                })}
+              <StaticWaveformTrack bars={waveformBars} barClassName="bg-white/[0.13]" />
+              <div
+                data-waveform-played-clip="true"
+                className="pointer-events-none absolute inset-0 px-0.5 flex items-center"
+                style={{
+                  clipPath: `inset(0 ${(100 - clampedPct).toFixed(3)}% 0 0)`,
+                }}
+              >
+                <StaticWaveformTrack bars={waveformBars} barClassName="bg-[#D4A853]" />
               </div>
             </div>
           ) : (

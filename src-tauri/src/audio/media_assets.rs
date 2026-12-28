@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -31,6 +32,9 @@ const APPLEDOUBLE_MAGIC: [u8; 4] = [0x00, 0x05, 0x16, 0x07];
 const PDF_MAGIC: [u8; 5] = *b"%PDF-";
 const LRCLIB_BASE_URL: &str = "https://lrclib.net";
 const LRCLIB_TIMEOUT_SECS: u64 = 4;
+const LRCLIB_POOL_MAX_IDLE_PER_HOST: usize = 4;
+const LRCLIB_POOL_IDLE_TIMEOUT_SECS: u64 = 30;
+const MAX_LRCLIB_JSON_BYTES: usize = 2 * 1024 * 1024;
 const LRCLIB_USER_AGENT: &str = "HiResDesk/9.0.0";
 const LRCLIB_DURATION_TOLERANCE_SECS: f64 = 4.0;
 pub const LYRICS_CACHE_MISS_TTL_SECS: i64 = 7 * 24 * 60 * 60;
@@ -1621,6 +1625,46 @@ pub async fn fetch_online_lyrics_lrclib_with_cache_dir(
     .await
 }
 
+static LRCLIB_HTTP_CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+static LRCLIB_LOOPBACK_HTTP_CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+
+fn build_lrclib_http_client(is_loopback: bool) -> Option<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .pool_max_idle_per_host(LRCLIB_POOL_MAX_IDLE_PER_HOST)
+        .pool_idle_timeout(Duration::from_secs(LRCLIB_POOL_IDLE_TIMEOUT_SECS))
+        .connect_timeout(Duration::from_secs(LRCLIB_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(LRCLIB_TIMEOUT_SECS))
+        .user_agent(LRCLIB_USER_AGENT);
+    if is_loopback {
+        builder = builder.no_proxy();
+    }
+    builder.build().ok()
+}
+
+fn is_loopback_lrclib_url(base_url: &str) -> bool {
+    let trimmed = base_url.trim().to_ascii_lowercase();
+    trimmed.starts_with("http://127.0.0.1")
+        || trimmed.starts_with("https://127.0.0.1")
+        || trimmed.starts_with("http://localhost")
+        || trimmed.starts_with("https://localhost")
+        || trimmed.starts_with("http://[::1]")
+        || trimmed.starts_with("https://[::1]")
+}
+
+/// Return a process-wide pooled `reqwest::Client` for LRCLIB lookups, reusing idle TCP/TLS
+/// sessions across requests. Loopback URLs use a dedicated `.no_proxy()` pool.
+pub(crate) fn shared_lrclib_client(is_loopback: bool) -> Option<&'static reqwest::Client> {
+    if is_loopback {
+        LRCLIB_LOOPBACK_HTTP_CLIENT
+            .get_or_init(|| build_lrclib_http_client(true))
+            .as_ref()
+    } else {
+        LRCLIB_HTTP_CLIENT
+            .get_or_init(|| build_lrclib_http_client(false))
+            .as_ref()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fetch_online_lyrics_lrclib_with_endpoint(
     db: &Database,
@@ -1721,16 +1765,8 @@ async fn fetch_online_lyrics_lrclib_with_endpoint(
         }
     }
 
-    let mut client_builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(LRCLIB_TIMEOUT_SECS))
-        .connect_timeout(Duration::from_secs(LRCLIB_TIMEOUT_SECS))
-        .user_agent(LRCLIB_USER_AGENT);
-    if base_url.starts_with("http://127.0.0.1") || base_url.starts_with("http://localhost") {
-        client_builder = client_builder.no_proxy();
-    }
-    let client = client_builder
-        .build()
-        .map_err(|e| AppError::Network(format!("初始化歌词请求客户端失败: {e}")))?;
+    let client = shared_lrclib_client(is_loopback_lrclib_url(base_url))
+        .ok_or_else(|| AppError::Network("初始化歌词请求客户端失败".to_string()))?;
 
     let api_base = base_url.trim_end_matches('/');
     let mut candidates: Vec<LrclibRecord> = Vec::new();
@@ -1759,7 +1795,13 @@ async fn fetch_online_lyrics_lrclib_with_endpoint(
             let status = resp.status();
             if status.is_success() {
                 got_server_response = true;
-                if let Ok(rec) = resp.json::<LrclibRecord>().await {
+                if let Ok(rec) = crate::artwork::read_bounded_json::<LrclibRecord>(
+                    resp,
+                    MAX_LRCLIB_JSON_BYTES,
+                    Duration::from_secs(LRCLIB_TIMEOUT_SECS),
+                )
+                .await
+                {
                     let exact_slice = [rec];
                     if let Some(accepted) = select_best_lrclib_candidate(
                         &exact_slice,
@@ -1801,7 +1843,13 @@ async fn fetch_online_lyrics_lrclib_with_endpoint(
                 let status = resp.status();
                 if status.is_success() {
                     got_server_response = true;
-                    if let Ok(list) = resp.json::<Vec<LrclibRecord>>().await {
+                    if let Ok(list) = crate::artwork::read_bounded_json::<Vec<LrclibRecord>>(
+                        resp,
+                        MAX_LRCLIB_JSON_BYTES,
+                        Duration::from_secs(LRCLIB_TIMEOUT_SECS),
+                    )
+                    .await
+                    {
                         candidates.extend(list);
                     }
                 } else if status.as_u16() == 404 {
@@ -3948,5 +3996,115 @@ mod tests {
         assert_eq!(logs[4].tool_hint, "Rip Log");
         assert_eq!(logs[4].summary_badge, "存在异常记录");
         assert!(logs[4].content.contains("民歌蔡琴"));
+    }
+
+    #[tokio::test]
+    async fn shared_lrclib_client_reuses_pool_and_rejects_oversized_chunked_json() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let remote_a = shared_lrclib_client(false).expect("remote lrclib client");
+        let remote_b = shared_lrclib_client(false).expect("remote lrclib client second call");
+        assert!(std::ptr::eq(remote_a, remote_b));
+
+        let loop_a = shared_lrclib_client(true).expect("loopback lrclib client");
+        let loop_b = shared_lrclib_client(true).expect("loopback lrclib client second call");
+        assert!(std::ptr::eq(loop_a, loop_b));
+        assert!(!std::ptr::eq(remote_a, loop_a));
+
+        assert!(is_loopback_lrclib_url("http://127.0.0.1:8080"));
+        assert!(is_loopback_lrclib_url("http://localhost:8080"));
+        assert!(is_loopback_lrclib_url("http://[::1]:8080"));
+        assert!(!is_loopback_lrclib_url("https://lrclib.net"));
+
+        let dir = tempdir().expect("tempdir");
+        let cache_dir = dir.path().join("lyrics_cache");
+        let db = Database::new_in_memory().expect("in-memory db");
+
+        // Loopback mock server emitting chunked JSON > MAX_LRCLIB_JSON_BYTES without Content-Length
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 2048];
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                if sock.write_all(hdr.as_bytes()).await.is_ok() {
+                    let prefix: &[u8] = if req_str.starts_with("GET /api/search") {
+                        b"[{\"id\":2,\"trackName\":\"Big\",\"plainLyrics\":\""
+                    } else {
+                        b"{\"id\":1,\"trackName\":\"Big\",\"plainLyrics\":\""
+                    };
+                    let _ = sock
+                        .write_all(format!("{:x}\r\n", prefix.len()).as_bytes())
+                        .await;
+                    let _ = sock.write_all(prefix).await;
+                    let _ = sock.write_all(b"\r\n").await;
+
+                    let chunk = vec![b'x'; 32 * 1024];
+                    let len_line = format!("{:x}\r\n", chunk.len());
+                    // 70 * 32 KiB = 2.24 MiB > 2 MiB MAX_LRCLIB_JSON_BYTES
+                    for _ in 0..70 {
+                        if sock.write_all(len_line.as_bytes()).await.is_err()
+                            || sock.write_all(&chunk).await.is_err()
+                            || sock.write_all(b"\r\n").await.is_err()
+                        {
+                            break;
+                        }
+                    }
+
+                    let suffix: &[u8] = if req_str.starts_with("GET /api/search") {
+                        b"\"}]"
+                    } else {
+                        b"\"}"
+                    };
+                    let _ = sock
+                        .write_all(format!("{:x}\r\n", suffix.len()).as_bytes())
+                        .await;
+                    let _ = sock.write_all(suffix).await;
+                    let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+                }
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let res = fetch_online_lyrics_lrclib_with_endpoint(
+            &db,
+            "trk-oversized",
+            None,
+            None,
+            "Big",
+            "Artist",
+            "Album",
+            180.0,
+            true,
+            &cache_dir,
+            &format!("http://{addr}"),
+        )
+        .await
+        .expect("oversized chunked lrclib responses must fail cleanly as cache miss");
+        assert!(res.synced_lyrics.is_empty());
+        assert!(res.plain_lyrics.is_none());
+
+        // Direct bounded JSON verification against the 3rd chunked response with a 2 KiB cap
+        let resp = loop_a
+            .get(format!("http://{addr}/direct-cap-check"))
+            .send()
+            .await
+            .expect("send direct cap check");
+        let err = crate::artwork::read_bounded_json::<LrclibRecord>(
+            resp,
+            2048,
+            Duration::from_secs(LRCLIB_TIMEOUT_SECS),
+        )
+        .await
+        .expect_err("oversized chunked LrclibRecord must be rejected");
+        assert!(err.contains("exceeded limit"), "unexpected error: {err}");
+
+        let _ = server.await;
     }
 }

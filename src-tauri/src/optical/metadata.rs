@@ -11,6 +11,8 @@ use crate::optical::win_ioctl::{CdTextMetadata, RawCdToc, RawTocTrack};
 const RED_BOOK_PREGAP_FRAMES: u32 = 150;
 const CDDA_FRAMES_PER_SECOND: u32 = 75;
 const MUSICBRAINZ_TIMEOUT_SECS: u64 = 8;
+const MAX_OPTICAL_METADATA_HTTP_BYTES: usize = 4 * 1024 * 1024;
+const OPTICAL_METADATA_HTTP_CHUNK_TIMEOUT: Duration = Duration::from_secs(12);
 const MUSICBRAINZ_USER_AGENT: &str = "HiResDesk/5.0 (https://github.com/bwins0668/HIFIdesk)";
 const MB_BASE64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._";
@@ -450,13 +452,21 @@ async fn get_musicbrainz_json_with_retry_attempts(
             .await;
 
         match resp_res {
-            Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
-                Ok(json) => return Some(json),
-                Err(err) => {
-                    warn!("Failed to decode MusicBrainz JSON from {}: {}", url, err);
-                    return None;
+            Ok(resp) if resp.status().is_success() => {
+                match crate::artwork::read_bounded_json::<Value>(
+                    resp,
+                    MAX_OPTICAL_METADATA_HTTP_BYTES,
+                    OPTICAL_METADATA_HTTP_CHUNK_TIMEOUT,
+                )
+                .await
+                {
+                    Ok(json) => return Some(json),
+                    Err(err) => {
+                        warn!("Failed to decode MusicBrainz JSON from {}: {}", url, err);
+                        return None;
+                    }
                 }
-            },
+            }
             Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
                 debug!("MusicBrainz returned 404 for {}", url);
                 return None;
@@ -684,16 +694,20 @@ async fn fetch_gnudb_disc_metadata(
         audio_tracks.len()
     );
 
-    let query_body = client
+    let query_resp = client
         .get(&query_url)
         .timeout(Duration::from_secs(6))
         .header(reqwest::header::USER_AGENT, MUSICBRAINZ_USER_AGENT)
         .send()
         .await
-        .ok()?
-        .text()
-        .await
         .ok()?;
+    let query_body = crate::artwork::read_bounded_text(
+        query_resp,
+        MAX_OPTICAL_METADATA_HTTP_BYTES,
+        Duration::from_secs(8),
+    )
+    .await
+    .ok()?;
 
     let mut lines = query_body.lines().map(str::trim).filter(|l| !l.is_empty());
     let first_line = lines.next()?;
@@ -711,16 +725,20 @@ async fn fetch_gnudb_disc_metadata(
     let read_url = format!(
         "http://gnudb.gnudb.org/~cddb/cddb.cgi?cmd=cddb+read+{cat}+{matched_id}&hello=user+hiresdesk+HiResDesk+5.0&proto=6"
     );
-    let read_body = client
+    let read_resp = client
         .get(&read_url)
         .timeout(Duration::from_secs(6))
         .header(reqwest::header::USER_AGENT, MUSICBRAINZ_USER_AGENT)
         .send()
         .await
-        .ok()?
-        .text()
-        .await
         .ok()?;
+    let read_body = crate::artwork::read_bounded_text(
+        read_resp,
+        MAX_OPTICAL_METADATA_HTTP_BYTES,
+        Duration::from_secs(8),
+    )
+    .await
+    .ok()?;
 
     parse_cddb_xmcd_record(&read_body, &disc_id, &freedb_id, toc, cdtext)
 }

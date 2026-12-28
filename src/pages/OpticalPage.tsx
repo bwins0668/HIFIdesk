@@ -503,6 +503,73 @@ const OpticalTrackRow = React.memo<OpticalTrackRowProps>(
   },
 );
 
+const TOP_MODAL_DOM_SELECTOR =
+  '[data-top-modal="true"], [role="dialog"][aria-modal="true"]';
+
+function isTopMostModal(selfEl: HTMLElement | null): boolean {
+  if (!selfEl) return true;
+  const modals = Array.from(
+    document.querySelectorAll<HTMLElement>(TOP_MODAL_DOM_SELECTOR),
+  );
+  if (modals.length <= 1) return true;
+  if (
+    typeof document.elementsFromPoint === 'function' &&
+    window.innerWidth > 0 &&
+    window.innerHeight > 0
+  ) {
+    const hitStack = document.elementsFromPoint(
+      Math.floor(window.innerWidth / 2),
+      Math.floor(window.innerHeight / 2),
+    );
+    for (const node of hitStack) {
+      if (node instanceof HTMLElement && node.matches(TOP_MODAL_DOM_SELECTOR)) {
+        return node === selfEl || selfEl.contains(node);
+      }
+    }
+  }
+  let topEl = modals[0];
+  let topZ = Number.parseInt(window.getComputedStyle(topEl).zIndex, 10) || 0;
+  for (let i = 1; i < modals.length; i += 1) {
+    const candidate = modals[i];
+    const z = Number.parseInt(window.getComputedStyle(candidate).zIndex, 10) || 0;
+    if (z >= topZ) {
+      topEl = candidate;
+      topZ = z;
+    }
+  }
+  return topEl === selfEl || selfEl.contains(topEl);
+}
+
+function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (target instanceof HTMLElement) {
+    const tag = target.tagName;
+    if (
+      tag === 'INPUT' ||
+      tag === 'TEXTAREA' ||
+      tag === 'SELECT' ||
+      target.isContentEditable
+    ) {
+      return true;
+    }
+  }
+  if (
+    typeof document !== 'undefined' &&
+    document.activeElement instanceof HTMLElement
+  ) {
+    const active = document.activeElement;
+    const tag = active.tagName;
+    if (
+      tag === 'INPUT' ||
+      tag === 'TEXTAREA' ||
+      tag === 'SELECT' ||
+      active.isContentEditable
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // ============================================================================
 // Disc Metadata Editor Modal
 // ============================================================================
@@ -534,17 +601,13 @@ const OpticalMetaEditorModal: React.FC<OpticalMetaEditorModalProps> = ({
     })),
   );
   const [saving, setSaving] = useState(false);
+  const modalRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        const modals = document.querySelectorAll<HTMLElement>(
-          '[data-top-modal="true"], [role="dialog"][aria-modal="true"]',
-        );
-        for (let i = 0; i < modals.length; i += 1) {
-          const z = Number.parseInt(window.getComputedStyle(modals[i]).zIndex, 10) || 0;
-          if (z > 50) return;
-        }
+        if (e.defaultPrevented) return;
+        if (!isTopMostModal(modalRef.current)) return;
         e.preventDefault();
         e.stopPropagation();
         if (!saving) {
@@ -606,6 +669,7 @@ const OpticalMetaEditorModal: React.FC<OpticalMetaEditorModalProps> = ({
 
   return (
     <div
+      ref={modalRef}
       role="dialog"
       aria-modal="true"
       data-top-modal="true"
@@ -850,6 +914,7 @@ const OpticalArtworkLightbox: React.FC<OpticalArtworkLightboxProps> = ({
     Math.min(Math.max(0, initialIndex), Math.max(0, items.length - 1)),
   );
   const [zoomed, setZoomed] = useState(false);
+  const modalRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setIndex((prev) =>
@@ -871,22 +936,29 @@ const OpticalArtworkLightbox: React.FC<OpticalArtworkLightboxProps> = ({
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      const modals = document.querySelectorAll<HTMLElement>(
-        '[data-top-modal="true"], [role="dialog"][aria-modal="true"]',
-      );
-      for (let i = 0; i < modals.length; i += 1) {
-        const z = Number.parseInt(window.getComputedStyle(modals[i]).zIndex, 10) || 0;
-        if (z > 50) return;
-      }
+      if (e.defaultPrevented) return;
+      if (!isTopMostModal(modalRef.current)) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
         onClose();
-      } else if (e.key === 'ArrowLeft' || e.key === '[') {
+      } else if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !isEditableEventTarget(e.target) &&
+        (e.key === 'ArrowLeft' || e.key === '[')
+      ) {
         e.preventDefault();
         e.stopPropagation();
         goPrev();
-      } else if (e.key === 'ArrowRight' || e.key === ']') {
+      } else if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !isEditableEventTarget(e.target) &&
+        (e.key === 'ArrowRight' || e.key === ']')
+      ) {
         e.preventDefault();
         e.stopPropagation();
         goNext();
@@ -901,6 +973,7 @@ const OpticalArtworkLightbox: React.FC<OpticalArtworkLightboxProps> = ({
 
   return (
     <div
+      ref={modalRef}
       role="dialog"
       aria-modal="true"
       data-top-modal="true"

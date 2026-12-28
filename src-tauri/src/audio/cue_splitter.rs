@@ -1678,6 +1678,8 @@ struct FlacBitReader<R: Read> {
     crc8: u8,
     crc16: u16,
     track_crc8: bool,
+    /// Number of complete audio frames decoded so far (used to recognize trailing tag footers).
+    frames_decoded: u64,
 }
 
 impl<R: Read> FlacBitReader<R> {
@@ -1692,7 +1694,18 @@ impl<R: Read> FlacBitReader<R> {
             crc8: 0,
             crc16: 0,
             track_crc8: false,
+            frames_decoded: 0,
         }
+    }
+
+    fn matches_remaining_magic(&mut self, expected_tail: &[u8]) -> AppResult<bool> {
+        for &want in expected_tail {
+            match self.next_byte_opt(false)? {
+                Some(got) if got == want => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 
     fn begin_frame(&mut self) {
@@ -1952,6 +1965,11 @@ fn decode_flac_residual<R: Read>(
                     .checked_shl(rice_param)
                     .ok_or_else(|| AppError::Parse("FLAC Rice 折叠值左移溢出".to_string()))?;
                 let folded = shifted | r;
+                if folded > 0xFFFF_FFFE {
+                    return Err(AppError::Parse(format!(
+                        "FLAC Rice 折叠残差越界（RFC 9639 §9.2.5 上限 0xFFFFFFFE，实际 0x{folded:X}）"
+                    )));
+                }
                 // RFC 9639 §9.2.5 zigzag decode: 0->0, 1->-1, 2->1, 3->-2, 4->2, ...
                 *slot = ((folded >> 1) as i64) ^ -((folded & 1) as i64);
             }
@@ -2125,6 +2143,19 @@ fn decode_next_flac_frame<R: Read>(
     };
     let b1 = reader.read_byte_for_frame()?;
     if b0 != 0xFF || (b1 & 0xFE) != 0xF8 {
+        if !stream_info.has_known_total_samples && reader.frames_decoded > 0 {
+            // Recognize legacy trailing ID3v1 (`TAG`), APEv2 (`APETAGEX`), or ID3 (`ID3`) footers
+            // appended after valid FLAC audio frames (common on unknown-total-samples rips) as clean EOF.
+            let is_trailing_tag_footer = match [b0, b1] {
+                [b'T', b'A'] => reader.matches_remaining_magic(b"G")?,
+                [b'I', b'D'] => reader.matches_remaining_magic(b"3")?,
+                [b'A', b'P'] => reader.matches_remaining_magic(b"ETAGEX")?,
+                _ => false,
+            };
+            if is_trailing_tag_footer {
+                return Ok(None);
+            }
+        }
         return Err(AppError::Parse(format!(
             "FLAC 帧同步码无效: 0x{b0:02X}{b1:02X}"
         )));
@@ -2282,6 +2313,7 @@ fn decode_next_flac_frame<R: Read>(
         _ => unreachable!(),
     }
 
+    reader.frames_decoded = reader.frames_decoded.saturating_add(1);
     Ok(Some(block_size))
 }
 
@@ -2693,6 +2725,37 @@ fn split_aiff_group<F: Fn(CueSplitProgressEvent)>(
     Ok(())
 }
 
+fn write_empty_flac_split_track<F: Fn(CueSplitProgressEvent)>(
+    track: &PlannedTrack,
+    out_spec: &WavOutputSpec,
+    ctx: &mut SplitExecCtx<'_, F>,
+) -> AppResult<()> {
+    let final_path = ctx.resolve_safe_output_path(&track.output_filename);
+    let writer = AtomicWavWriter::create(final_path, out_spec.clone(), Some(0))?;
+    let (written_path, written_bytes) = writer.finalize(
+        &track.title,
+        &track.artist,
+        ctx.album_title,
+        track.track_no,
+        track.disc_no,
+    )?;
+    ctx.files_written
+        .push(written_path.to_string_lossy().into_owned());
+    ctx.bytes_written = ctx.bytes_written.saturating_add(written_bytes);
+    ctx.tracks_done = ctx.tracks_done.saturating_add(1);
+    ctx.emit_progress(
+        true,
+        &track.title,
+        0.0,
+        false,
+        format!(
+            "已完成 {:02}/{}：{}",
+            ctx.tracks_done, ctx.tracks_total, track.output_filename
+        ),
+    );
+    Ok(())
+}
+
 fn split_flac_group<F: Fn(CueSplitProgressEvent)>(
     group: &PlannedFileGroup,
     flac: &FlacSourceInfo,
@@ -2731,21 +2794,13 @@ fn split_flac_group<F: Fn(CueSplitProgressEvent)>(
 
     // Handle any leading zero-length tracks immediately so they never stall progress.
     while track_idx < group.tracks.len() {
+        if ctx.control.is_cancelled() {
+            ctx.cancelled = true;
+            return Ok(());
+        }
         let t = &group.tracks[track_idx];
         if !t.write_until_eof && t.end_frame <= t.start_frame {
-            let final_path = ctx.resolve_safe_output_path(&t.output_filename);
-            let writer = AtomicWavWriter::create(final_path, out_spec.clone(), Some(0))?;
-            let (written_path, written_bytes) = writer.finalize(
-                &t.title,
-                &t.artist,
-                ctx.album_title,
-                t.track_no,
-                t.disc_no,
-            )?;
-            ctx.files_written
-                .push(written_path.to_string_lossy().into_owned());
-            ctx.bytes_written = ctx.bytes_written.saturating_add(written_bytes);
-            ctx.tracks_done = ctx.tracks_done.saturating_add(1);
+            write_empty_flac_split_track(t, &out_spec, ctx)?;
             track_idx += 1;
         } else {
             break;
@@ -2772,6 +2827,20 @@ fn split_flac_group<F: Fn(CueSplitProgressEvent)>(
 
         while track_idx < group.tracks.len() {
             let track = &group.tracks[track_idx];
+
+            // Handle any mid-album zero-length track immediately before checking frame boundaries
+            // so consecutive zero-length entries never stall or get dropped at frame/EOF edges.
+            if !track.write_until_eof && track.end_frame <= track.start_frame && active_writer.is_none()
+            {
+                if ctx.control.is_cancelled() {
+                    ctx.cancelled = true;
+                    return Ok(());
+                }
+                write_empty_flac_split_track(track, &out_spec, ctx)?;
+                track_idx += 1;
+                frames_since_progress_emit = 0;
+                continue;
+            }
 
             // Entire decoded frame precedes this track's start boundary (e.g., HTOA pre-gap).
             if frame_end <= track.start_frame {
@@ -2898,7 +2967,36 @@ fn split_flac_group<F: Fn(CueSplitProgressEvent)>(
         }
     }
 
-    // Finalize the trailing active track on stream EOF (e.g., `write_until_eof` or exact EOF).
+    // Reject frame-boundary truncated FLAC streams when STREAMINFO declares total_samples so
+    // truncated images (even with zero MD5) can never silently produce incomplete tracks.
+    let expected_known_end: u64 = if flac.has_known_total_samples {
+        group
+            .tracks
+            .iter()
+            .map(|t| {
+                if t.write_until_eof {
+                    flac.total_samples
+                } else {
+                    t.end_frame
+                }
+            })
+            .max()
+            .unwrap_or(0)
+            .min(flac.total_samples)
+    } else {
+        0
+    };
+    if !ctx.cancelled && flac.has_known_total_samples && current_frame_pos < expected_known_end {
+        if let Some(writer) = active_writer.take() {
+            writer.abort();
+        }
+        return Err(AppError::Parse(format!(
+            "FLAC 音频流意外提前结束：已解码 {current_frame_pos} 采样帧，少于 STREAMINFO 声明的 {expected_known_end} 帧"
+        )));
+    }
+
+    // Finalize the trailing active track on stream EOF (e.g., `write_until_eof`, exact EOF, or
+    // truncated unknown-length stream) and advance `track_idx` past it.
     if let Some(writer) = active_writer.take() {
         if let Some(track) = group.tracks.get(track_idx) {
             let (written_path, written_bytes) = writer.finalize(
@@ -2922,9 +3020,22 @@ fn split_flac_group<F: Fn(CueSplitProgressEvent)>(
                     ctx.tracks_done, ctx.tracks_total, track.output_filename
                 ),
             );
+            track_idx += 1;
         } else {
             writer.abort();
         }
+    }
+
+    // Finalize any remaining zero-length or post-EOF clamped tracks (matching WAV/AIFF splitters)
+    // so truncated streams or trailing zero-length CUE entries never drop tracks or leave temp files.
+    while track_idx < group.tracks.len() {
+        if ctx.control.is_cancelled() {
+            ctx.cancelled = true;
+            return Ok(());
+        }
+        let track = &group.tracks[track_idx];
+        write_empty_flac_split_track(track, &out_spec, ctx)?;
+        track_idx += 1;
     }
 
     Ok(())
@@ -3245,6 +3356,7 @@ where
 
             let mut current_frame: u64 = 0;
             let mut frames_emitted: u64 = 0;
+            let mut stopped_by_callback = false;
 
             while current_frame < effective_end {
                 let Some(block_size) =
@@ -3291,6 +3403,7 @@ where
                     }
 
                     if stopped {
+                        stopped_by_callback = true;
                         break;
                     }
                 }
@@ -3300,6 +3413,15 @@ where
                 {
                     break;
                 }
+            }
+
+            if !stopped_by_callback
+                && flac.has_known_total_samples
+                && current_frame < effective_end
+            {
+                return Err(AppError::Parse(format!(
+                    "FLAC 音频流意外提前结束：已解码 {current_frame} 采样帧，少于预期 {effective_end} 帧"
+                )));
             }
 
             Ok((spec, frames_emitted))
@@ -4232,5 +4354,303 @@ FILE "CancelTest.wav" WAVE
             b"EXISTING_DEST_DATA",
             "pre-existing destination must remain 100% untouched on abort"
         );
+    }
+
+    fn build_two_frame_unknown_length_flac() -> (Vec<u8>, Vec<u8>) {
+        // 2 FLAC frames * 512 samples = 1024 samples @ 44.1 kHz stereo 16-bit with
+        // STREAMINFO.total_samples == 0 (`!has_known_total_samples`).
+        let mut flac_bytes = build_flac_streaminfo_block(44_100, 2, 16, 512, 0);
+        let mut expected_pcm = Vec::with_capacity(1024 * 4);
+
+        for frame_no in 0..2u64 {
+            let mut bw = TestFlacBitWriter::new();
+            bw.write_bits(0xFFF8, 16);
+            bw.write_bits((9 << 4) | 9, 8); // bs_code=9 (512 samples), sr_code=9 (44100 Hz)
+            bw.write_bits((1 << 4) | (4 << 1), 8); // 2ch independent, 16-bit
+            bw.write_bits(frame_no, 8);
+            let crc8 = TestFlacBitWriter::crc8(&bw.bytes);
+            bw.write_bits(crc8 as u64, 8);
+
+            let mut left_vals = Vec::with_capacity(512);
+            let mut right_vals = Vec::with_capacity(512);
+            for i in 0..512usize {
+                let idx = (frame_no as usize) * 512 + i;
+                let l = (((idx as i32) * 23) % 20_000 - 10_000) as i16;
+                let r = (((idx as i32) * 37) % 20_000 - 10_000) as i16;
+                left_vals.push(l);
+                right_vals.push(r);
+                expected_pcm.extend_from_slice(&l.to_le_bytes());
+                expected_pcm.extend_from_slice(&r.to_le_bytes());
+            }
+
+            // Ch0 Verbatim
+            bw.write_bits(0, 1);
+            bw.write_bits(1, 6);
+            bw.write_bits(0, 1);
+            for &l in &left_vals {
+                bw.write_signed_bits(l as i64, 16);
+            }
+
+            // Ch1 Verbatim
+            bw.write_bits(0, 1);
+            bw.write_bits(1, 6);
+            bw.write_bits(0, 1);
+            for &r in &right_vals {
+                bw.write_signed_bits(r as i64, 16);
+            }
+
+            bw.align_zero();
+            let crc16 = TestFlacBitWriter::crc16(&bw.bytes);
+            bw.write_bits(crc16 as u64, 16);
+            flac_bytes.extend_from_slice(&bw.bytes);
+        }
+
+        (flac_bytes, expected_pcm)
+    }
+
+    #[test]
+    fn test_flac_unknown_total_samples_with_trailing_apev2_and_id3v1_footers() {
+        let (base_flac, expected_pcm) = build_two_frame_unknown_length_flac();
+
+        // Case 1: Appended APEv2 (`APETAGEX`) 32-byte footer.
+        {
+            let tmp = TempDir::new().expect("tempdir apev2");
+            let mut flac_with_ape = base_flac.clone();
+            let mut ape_footer = [0u8; 32];
+            ape_footer[0..8].copy_from_slice(b"APETAGEX");
+            ape_footer[8..12].copy_from_slice(&2000u32.to_le_bytes());
+            ape_footer[12..16].copy_from_slice(&32u32.to_le_bytes());
+            flac_with_ape.extend_from_slice(&ape_footer);
+
+            let flac_path = tmp.path().join("ApeFooter.flac");
+            let cue_path = tmp.path().join("ApeFooter.cue");
+            fs::write(&flac_path, &flac_with_ape).expect("write ape flac");
+
+            let cue_text = r#"PERFORMER "Footer Artist"
+TITLE "APEv2 Footer Album"
+FILE "ApeFooter.flac" WAVE
+  TRACK 01 AUDIO
+    TITLE "Track One"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE "Track Two"
+    INDEX 01 00:00:01
+"#;
+            fs::write(&cue_path, cue_text).expect("write ape cue");
+
+            let control = CueSplitControl::new();
+            let res = execute_cue_split(&cue_path, None, &control, |_| {})
+                .expect("split FLAC with unknown total_samples + APEv2 footer");
+            assert!(!res.cancelled);
+            assert_eq!(res.tracks_split, 2);
+            assert_eq!(res.files_written.len(), 2);
+
+            let d0 = extract_wav_data_chunk(Path::new(&res.files_written[0]));
+            let d1 = extract_wav_data_chunk(Path::new(&res.files_written[1]));
+            assert_eq!(d0.len(), 588 * 4);
+            assert_eq!(d1.len(), (1024 - 588) * 4);
+            assert_eq!(d0, expected_pcm[0..588 * 4]);
+            assert_eq!(d1, expected_pcm[588 * 4..1024 * 4]);
+        }
+
+        // Case 2: Appended 128-byte ID3v1 (`TAG`) footer.
+        {
+            let tmp = TempDir::new().expect("tempdir id3v1");
+            let mut flac_with_id3v1 = base_flac.clone();
+            let mut id3v1 = [0u8; 128];
+            id3v1[0..3].copy_from_slice(b"TAG");
+            id3v1[3..15].copy_from_slice(b"Legacy Title");
+            flac_with_id3v1.extend_from_slice(&id3v1);
+
+            let flac_path = tmp.path().join("Id3v1Footer.flac");
+            let cue_path = tmp.path().join("Id3v1Footer.cue");
+            fs::write(&flac_path, &flac_with_id3v1).expect("write id3v1 flac");
+
+            let cue_text = r#"PERFORMER "Footer Artist"
+TITLE "ID3v1 Footer Album"
+FILE "Id3v1Footer.flac" WAVE
+  TRACK 01 AUDIO
+    TITLE "Track One"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE "Track Two"
+    INDEX 01 00:00:01
+"#;
+            fs::write(&cue_path, cue_text).expect("write id3v1 cue");
+
+            let control = CueSplitControl::new();
+            let res = execute_cue_split(&cue_path, None, &control, |_| {})
+                .expect("split FLAC with unknown total_samples + ID3v1 TAG footer");
+            assert!(!res.cancelled);
+            assert_eq!(res.tracks_split, 2);
+            assert_eq!(res.files_written.len(), 2);
+
+            let d0 = extract_wav_data_chunk(Path::new(&res.files_written[0]));
+            let d1 = extract_wav_data_chunk(Path::new(&res.files_written[1]));
+            assert_eq!(d0.len(), 588 * 4);
+            assert_eq!(d1.len(), (1024 - 588) * 4);
+            assert_eq!(d0, expected_pcm[0..588 * 4]);
+            assert_eq!(d1, expected_pcm[588 * 4..1024 * 4]);
+        }
+
+        // Case 3: Corrupt FLAC with `TAG` right at frame 0 (0 decoded audio frames) must still error.
+        {
+            let tmp = TempDir::new().expect("tempdir zero-frame tag");
+            let mut bad_flac = build_flac_streaminfo_block(44_100, 2, 16, 512, 0);
+            let mut id3v1 = [0u8; 128];
+            id3v1[0..3].copy_from_slice(b"TAG");
+            bad_flac.extend_from_slice(&id3v1);
+
+            let flac_path = tmp.path().join("NoAudioFrames.flac");
+            fs::write(&flac_path, &bad_flac).expect("write bad flac");
+            let err = stream_lossless_pcm_le_range(&flac_path, 0, None, |_| Ok(true)).unwrap_err();
+            assert!(matches!(err, AppError::Parse(_)));
+        }
+
+        // Case 4: Mid-album zero-length track + trailing post-EOF clamped track finalize cleanly
+        // with zero dropped tracks and zero leftover `.part` temp files.
+        {
+            let tmp = TempDir::new().expect("tempdir zero-length tracks");
+            let mut flac_with_id3 = base_flac;
+            flac_with_id3.extend_from_slice(b"ID3\x04\x00\x00\x00\x00\x00\x00");
+
+            let flac_path = tmp.path().join("ZeroLen.flac");
+            let cue_path = tmp.path().join("ZeroLen.cue");
+            fs::write(&flac_path, &flac_with_id3).expect("write zero-len flac");
+
+            let cue_text = r#"PERFORMER "Edge Tester"
+TITLE "Zero Length Safety"
+FILE "ZeroLen.flac" WAVE
+  TRACK 01 AUDIO
+    TITLE "First"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE "MidZero"
+    INDEX 01 00:00:01
+  TRACK 03 AUDIO
+    TITLE "Third"
+    INDEX 01 00:00:01
+  TRACK 04 AUDIO
+    TITLE "PostEofZero"
+    INDEX 01 00:00:03
+"#;
+            fs::write(&cue_path, cue_text).expect("write zero-len cue");
+
+            let control = CueSplitControl::new();
+            let res = execute_cue_split(&cue_path, None, &control, |_| {})
+                .expect("split FLAC with mid-album and trailing zero-length tracks");
+            assert_eq!(res.tracks_split, 4);
+            assert_eq!(res.files_written.len(), 4);
+
+            let d0 = extract_wav_data_chunk(Path::new(&res.files_written[0]));
+            let d1 = extract_wav_data_chunk(Path::new(&res.files_written[1]));
+            let d2 = extract_wav_data_chunk(Path::new(&res.files_written[2]));
+            let d3 = extract_wav_data_chunk(Path::new(&res.files_written[3]));
+            assert_eq!(d0.len(), 588 * 4);
+            assert_eq!(d1.len(), 0);
+            assert_eq!(d2.len(), (1024 - 588) * 4);
+            assert_eq!(d3.len(), 0);
+            assert_eq!(d0, expected_pcm[0..588 * 4]);
+            assert_eq!(d2, expected_pcm[588 * 4..1024 * 4]);
+
+            let out_dir = Path::new(&res.output_dir);
+            let leftover_parts: Vec<_> = fs::read_dir(out_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+                .collect();
+            assert!(leftover_parts.is_empty(), "no .part files may remain");
+        }
+    }
+
+    #[test]
+    fn test_flac_rejects_frame_boundary_truncation_and_rfc9639_forbidden_folded_residual() {
+        // 1. Frame-boundary truncated FLAC declaring total_samples = 1536 (zero MD5) with only
+        //    1024 samples encoded must return Err(AppError::Parse) in both stream & CUE split.
+        {
+            let tmp = TempDir::new().expect("tempdir truncated flac");
+            let (base_unknown_flac, _) = build_two_frame_unknown_length_flac();
+            // Replace STREAMINFO block (first 42 bytes: 4B magic + 4B header + 34B body) with total_samples = 1536.
+            let mut truncated = build_flac_streaminfo_block(44_100, 2, 16, 512, 1536);
+            truncated.extend_from_slice(&base_unknown_flac[42..]);
+
+            let flac_path = tmp.path().join("TruncatedKnownLen.flac");
+            let cue_path = tmp.path().join("TruncatedKnownLen.cue");
+            fs::write(&flac_path, &truncated).expect("write truncated flac");
+
+            let stream_err =
+                stream_lossless_pcm_le_range(&flac_path, 0, None, |_| Ok(true)).unwrap_err();
+            assert!(
+                matches!(stream_err, AppError::Parse(_)),
+                "expected AppError::Parse for truncated known-length FLAC stream, got: {stream_err:?}"
+            );
+
+            let cue_text = r#"PERFORMER "Trunc Test"
+TITLE "Truncated Known Length"
+FILE "TruncatedKnownLen.flac" WAVE
+  TRACK 01 AUDIO
+    TITLE "Track One"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE "Track Two"
+    INDEX 01 00:00:01
+"#;
+            fs::write(&cue_path, cue_text).expect("write truncated cue");
+            let control = CueSplitControl::new();
+            let split_out = tmp.path().join("TruncOut");
+            let split_err = execute_cue_split(&cue_path, Some(&split_out), &control, |_| {})
+                .unwrap_err();
+            assert!(
+                matches!(split_err, AppError::Parse(_)),
+                "expected AppError::Parse for truncated known-length FLAC split, got: {split_err:?}"
+            );
+            let leftover_parts: Vec<_> = fs::read_dir(&split_out)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+                .collect();
+            assert!(leftover_parts.is_empty(), "aborted split must leave no .part files");
+        }
+
+        // 2. RFC 9639 §9.2.5 forbids folded Rice residual 0xFFFF_FFFF (-2^31): decoder must reject.
+        {
+            let tmp = TempDir::new().expect("tempdir forbidden residual");
+            let mut bad_flac = build_flac_streaminfo_block(44_100, 1, 32, 16, 16);
+            let mut bw = TestFlacBitWriter::new();
+            bw.write_bits(0xFFF8, 16);
+            bw.write_bits(0x69, 8); // bs_code=6 (8-bit bs-1), sr_code=9 (44100 Hz)
+            bw.write_bits(7 << 1, 8); // ch_assign=0 (mono), ss_code=7 (32-bit)
+            bw.write_bits(0, 8); // frame 0
+            bw.write_bits(15, 8); // block_size - 1 = 15 (16 samples)
+            let crc8 = TestFlacBitWriter::crc8(&bw.bytes);
+            bw.write_bits(crc8 as u64, 8);
+
+            // Subframe 0: FIXED order 0, RICE2 k=30, first residual folded = 0xFFFF_FFFF (q=3, r=0x3FFF_FFFF)
+            bw.write_bits(0, 1);
+            bw.write_bits(8, 6);
+            bw.write_bits(0, 1);
+            bw.write_bits(1, 2); // RICE2
+            bw.write_bits(0, 4); // partition_order = 0
+            bw.write_bits(30, 5); // k = 30
+            bw.write_unary_zeros(3);
+            bw.write_bits(0x3FFF_FFFF, 30);
+            for _ in 1..16 {
+                bw.write_unary_zeros(0);
+                bw.write_bits(0, 30);
+            }
+
+            bw.align_zero();
+            let crc16 = TestFlacBitWriter::crc16(&bw.bytes);
+            bw.write_bits(crc16 as u64, 16);
+            bad_flac.extend_from_slice(&bw.bytes);
+
+            let flac_path = tmp.path().join("ForbiddenResidual.flac");
+            fs::write(&flac_path, &bad_flac).expect("write forbidden residual flac");
+            let err = stream_lossless_pcm_le_range(&flac_path, 0, None, |_| Ok(true)).unwrap_err();
+            assert!(
+                matches!(err, AppError::Parse(_)),
+                "expected AppError::Parse for folded residual 0xFFFF_FFFF, got: {err:?}"
+            );
+        }
     }
 }

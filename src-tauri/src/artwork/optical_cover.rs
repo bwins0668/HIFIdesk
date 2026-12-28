@@ -9,7 +9,10 @@ use serde_json::Value;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::artwork::{wait_musicbrainz_rate_slot, ArtworkService};
+use crate::artwork::{
+    read_bounded_bytes, read_bounded_json, wait_musicbrainz_rate_slot, ArtworkService,
+    ARTWORK_HTTP_CHUNK_TIMEOUT, MAX_ARTWORK_JSON_BYTES,
+};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 
@@ -403,51 +406,14 @@ fn build_caa_candidate_urls_with_base(
 /// Stream an HTTP response body up to `max_bytes` with a 12-second per-chunk timeout.
 /// Immediately rejects oversized `Content-Length` headers and aborts chunked streams the
 /// instant accumulated bytes would exceed `max_bytes`.
-async fn read_bounded_response_bytes(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-) -> Option<Vec<u8>> {
-    if resp.content_length().is_some_and(|len| len > max_bytes as u64) {
-        return None;
-    }
-
-    let initial_cap = resp
-        .content_length()
-        .and_then(|len| usize::try_from(len).ok())
-        .map(|len| len.min(max_bytes).min(256 * 1024))
-        .unwrap_or(0);
-    let mut buf = Vec::with_capacity(initial_cap);
-
-    loop {
-        let chunk_opt = match tokio::time::timeout(
-            Duration::from_secs(DOWNLOAD_TIMEOUT_SECS),
-            resp.chunk(),
-        )
-        .await
-        {
-            Ok(Ok(c)) => c,
-            Ok(Err(err)) => {
-                debug!("Optical cover stream read error: {err}");
-                return None;
-            }
-            Err(_) => {
-                debug!("Optical cover stream chunk timed out after {DOWNLOAD_TIMEOUT_SECS}s");
-                return None;
-            }
-        };
-
-        let Some(chunk) = chunk_opt else {
-            break;
-        };
-
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            debug!("Optical cover stream exceeded {max_bytes} byte limit; aborting download");
-            return None;
+async fn read_bounded_response_bytes(resp: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
+    match read_bounded_bytes(resp, max_bytes, Duration::from_secs(DOWNLOAD_TIMEOUT_SECS)).await {
+        Ok(bytes) => Some(bytes),
+        Err(err) => {
+            debug!("Optical cover bounded stream read rejected: {err}");
+            None
         }
-        buf.extend_from_slice(&chunk);
     }
-
-    Some(buf)
 }
 
 async fn fetch_caa_cover_with_base(
@@ -558,7 +524,13 @@ async fn fetch_sibling_caa_release_mbids(
         Ok(r) if r.status().is_success() => r,
         _ => return Vec::new(),
     };
-    let Ok(json) = resp.json::<Value>().await else {
+    let Ok(json) = read_bounded_json::<Value>(
+        resp,
+        MAX_ARTWORK_JSON_BYTES,
+        ARTWORK_HTTP_CHUNK_TIMEOUT,
+    )
+    .await
+    else {
         return Vec::new();
     };
     let Some(releases) = json.get("releases").and_then(Value::as_array) else {

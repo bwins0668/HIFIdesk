@@ -3153,14 +3153,6 @@ fn fast_lexical_path_key(raw: &str) -> String {
     }
 }
 
-fn canonical_path_key(path: &Path) -> String {
-    if path.as_os_str().is_empty() {
-        return String::new();
-    }
-    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    fast_lexical_path_key(&resolved.to_string_lossy())
-}
-
 fn lookup_physical_file_size(
     raw_file_path: &str,
     fast_key: &str,
@@ -3177,15 +3169,11 @@ fn lookup_physical_file_size(
         }
     }
     let p = Path::new(raw_file_path);
-    let canon_key = canonical_path_key(p);
-    if !canon_key.is_empty() {
-        if let Some(&sz) = probe_size_map.get(&canon_key) {
-            if sz > 0 {
-                return sz;
-            }
-        }
-    }
-    fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+    fs::metadata(p)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .unwrap_or(0)
 }
 
 fn measure_album_folder_audio_bytes(
@@ -3208,15 +3196,16 @@ fn measure_album_folder_audio_bytes(
             if e.depth() == 0 {
                 return true;
             }
+            let ft = e.file_type();
             if let Some(name) = e.file_name().to_str() {
-                if e.file_type().is_dir() && is_junk_directory_name(name) {
+                if ft.is_dir() && is_junk_directory_name(name) {
                     return false;
                 }
-                if e.file_type().is_file() && is_junk_filename(name) {
+                if ft.is_file() && is_junk_filename(name) {
                     return false;
                 }
             }
-            if e.file_type().is_dir() {
+            if ft.is_dir() {
                 let sub_key = fast_lexical_path_key(&e.path().to_string_lossy());
                 if let Some(owner_id) = all_folder_keys.get(&sub_key) {
                     if owner_id != &album.id {
